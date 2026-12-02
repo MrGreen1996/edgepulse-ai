@@ -1,0 +1,10 @@
+# Telegram Bot & Async Redis FSM (Python 3.14 wheel-verified)
+aiogram>=3.25.0,<4.0
+redis[hiredis]>=5.0.0,<6.0
+httpx>=0.28.0,<1.0
+pydantic>=2.12.0,<3.0
+pydantic-settings>=2.12.0,<3.0
+python-dotenv>=1.0.0,<2.0
+phonenumbers>=9.0.0,<10.0
+pytest>=9.0.0,<10.0
+pytest-asyncio>=1.0.0,<2.0

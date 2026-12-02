@@ -1,0 +1,3226 @@
+===== FILE: frontend/next.config.ts =====
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  reactStrictMode: true,
+  poweredByHeader: false,
+  images: {
+    remotePatterns: [
+      {
+        protocol: "https",
+        hostname: "**.supabase.co",
+      },
+    ],
+  },
+};
+
+export default nextConfig;
+
+===== FILE: frontend/package.json =====
+{
+  "name": "edgepulse-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -H 127.0.0.1 -p 3020",
+    "build": "next build",
+    "start": "next start -H 127.0.0.1 -p 3020",
+    "lint": "next lint"
+  },
+  "dependencies": {
+    "@fontsource/inter": "^5.2.5",
+    "@fontsource/jetbrains-mono": "^5.2.5",
+    "@fontsource/vazirmatn": "^5.2.5",
+    "@twa-dev/sdk": "^8.0.2",
+    "clsx": "^2.1.1",
+    "framer-motion": "^12.6.0",
+    "lucide-react": "^0.487.0",
+    "next": "^15.3.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tailwind-merge": "^3.2.0",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "autoprefixer": "^10.4.21",
+    "postcss": "^8.5.3",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.8.2"
+  }
+}
+
+===== FILE: frontend/postcss.config.mjs =====
+const config = {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {},
+  },
+};
+
+export default config;
+
+===== FILE: frontend/src/app/auth/magic/page.tsx =====
+"use client";
+
+import { AlertTriangle, Loader2 } from "lucide-react";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { apiClient } from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { useAppStore } from "@/stores/appStore";
+
+function MagicLoginContent() {
+  const router = useRouter();
+  const params = useSearchParams();
+  const locale = useAppStore((s) => s.locale);
+  const setSession = useAppStore((s) => s.setSession);
+  const refreshDashboard = useAppStore((s) => s.refreshDashboard);
+
+  const t = dictionary[locale];
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    const token = params.get("token");
+    if (!token) {
+      setErrorMsg(t.auth.magicFailed);
+      return;
+    }
+
+    let active = true;
+    apiClient
+      .magicLogin(token)
+      .then(async (resp) => {
+        if (!active) return;
+        setSession(resp.data.access_token, resp.data.refresh_token, resp.data.user);
+        await refreshDashboard();
+        router.replace("/");
+      })
+      .catch((err) => {
+        if (!active) return;
+        setErrorMsg(err instanceof Error ? err.message : t.auth.magicFailed);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [params, router, setSession, refreshDashboard, t.auth.magicFailed]);
+
+  return (
+    <div className="min-h-screen bg-[#090D16] flex items-center justify-center p-4">
+      <Card className="w-full max-w-md text-center space-y-4 py-8">
+        {!errorMsg ? (
+          <>
+            <Loader2 className="w-8 h-8 text-emerald-400 animate-spin mx-auto" />
+            <p className="text-sm text-slate-200">{t.auth.magicLoggingIn}</p>
+          </>
+        ) : (
+          <>
+            <AlertTriangle className="w-8 h-8 text-red-400 mx-auto" />
+            <p className="text-sm text-red-300">{errorMsg}</p>
+            <Link href="/login">
+              <Button variant="outline">{t.auth.backToLogin}</Button>
+            </Link>
+          </>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+export default function MagicLoginPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-[#090D16] flex items-center justify-center">
+          <Loader2 className="w-8 h-8 text-cyan-400 animate-spin" />
+        </div>
+      }
+    >
+      <MagicLoginContent />
+    </Suspense>
+  );
+}
+
+===== FILE: frontend/src/app/globals.css =====
+@import "@fontsource/vazirmatn/400.css";
+@import "@fontsource/vazirmatn/500.css";
+@import "@fontsource/vazirmatn/700.css";
+@import "@fontsource/inter/400.css";
+@import "@fontsource/inter/500.css";
+@import "@fontsource/inter/600.css";
+@import "@fontsource/inter/700.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/500.css";
+@import "@fontsource/jetbrains-mono/600.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --ep-canvas: #090D16;
+  --ep-surface: rgba(17, 24, 39, 0.8);
+  --ep-border: #1E293B;
+}
+
+html,
+body {
+  background-color: #090D16;
+  color: #F8FAFC;
+  min-height: 100%;
+  overflow-x: hidden;
+}
+
+.font-num {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.glass-card {
+  background: rgba(17, 24, 39, 0.8);
+  backdrop-filter: blur(12px);
+  border: 1px solid #1E293B;
+}
+
+/* Subtle institutional scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #090D16;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1E293B;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}
+
+===== FILE: frontend/src/app/journal/page.tsx =====
+"use client";
+
+import { RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+
+import { TradeDrawer } from "@/components/journal/TradeDrawer";
+import { AppShell } from "@/components/layout/AppShell";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { apiClient, TradeSummary } from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { formatDateTime, formatMoney, formatPrice, formatR } from "@/lib/utils";
+import { useAppStore } from "@/stores/appStore";
+
+export default function JournalPage() {
+  const locale = useAppStore((s) => s.locale);
+  const selectedAccountId = useAppStore((s) => s.selectedAccountId);
+  const lastEventAt = useAppStore((s) => s.lastEventAt);
+  const user = useAppStore((s) => s.user);
+  const t = dictionary[locale];
+
+  const [symbol, setSymbol] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+  const [directionFilter, setDirectionFilter] = useState("");
+  const [rows, setRows] = useState<TradeSummary[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [selectedTradeId, setSelectedTradeId] = useState<string | null>(null);
+
+  const fetchTrades = useCallback(
+    async (cursor?: string | null, append = false) => {
+      if (!user) return;
+      setLoading(true);
+      try {
+        const res = await apiClient.listTrades({
+          account_id: selectedAccountId || undefined,
+          symbol: symbol.trim() || undefined,
+          status: statusFilter || undefined,
+          direction: directionFilter || undefined,
+          cursor: cursor || undefined,
+          limit: 30,
+        });
+        setRows((prev) => (append ? [...prev, ...res.data] : res.data));
+        setHasMore(Boolean(res.meta.has_more));
+        setNextCursor((res.meta.next_cursor as string | null) || null);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [user, selectedAccountId, symbol, statusFilter, directionFilter],
+  );
+
+  useEffect(() => {
+    void fetchTrades(null, false);
+  }, [fetchTrades, lastEventAt]);
+
+  return (
+    <AppShell>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-xl font-bold text-slate-100">{t.journal.title}</h1>
+        <Button variant="outline" size="sm" onClick={() => void fetchTrades(null, false)}>
+          <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+        </Button>
+      </div>
+
+      <Card className="p-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <Input
+            placeholder={t.journal.filtersSymbol}
+            value={symbol}
+            onChange={(e) => setSymbol(e.target.value)}
+            dir="ltr"
+          />
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-200"
+          >
+            <option value="">{t.journal.allStatuses}</option>
+            <option value="OPEN">OPEN</option>
+            <option value="CLOSED">CLOSED</option>
+            <option value="PENDING">PENDING</option>
+            <option value="CANCELLED">CANCELLED</option>
+          </select>
+          <select
+            value={directionFilter}
+            onChange={(e) => setDirectionFilter(e.target.value)}
+            className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-200"
+          >
+            <option value="">{t.journal.allDirections}</option>
+            <option value="BUY">BUY</option>
+            <option value="SELL">SELL</option>
+          </select>
+        </div>
+      </Card>
+
+      <Card className="p-0 overflow-hidden">
+        {rows.length === 0 ? (
+          <div className="py-12 text-center text-sm text-slate-400">{t.journal.empty}</div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-start text-xs">
+              <thead className="bg-[#090D16]/70 text-slate-400 border-b border-[#1E293B]">
+                <tr>
+                  <th className="py-3 px-4 text-start">{t.journal.symbol}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.direction}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.status}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.entryExit}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.rrTriple}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.mfeMae}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.pnl}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.syncBadge}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#1E293B]">
+                {rows.map((tr) => (
+                  <tr
+                    key={tr.id}
+                    onClick={() => setSelectedTradeId(tr.id)}
+                    className="hover:bg-slate-800/40 transition-colors cursor-pointer"
+                  >
+                    <td className="py-3 px-4">
+                      <div className="font-semibold text-slate-100">{tr.symbol}</div>
+                      <div className="font-num text-[11px] text-slate-500">
+                        #{tr.broker_ticket} • {formatDateTime(tr.open_time, locale)}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4">
+                      <Badge tone={tr.direction === "BUY" ? "emerald" : "crimson"}>
+                        {tr.direction}
+                      </Badge>
+                    </td>
+                    <td className="py-3 px-4">
+                      <Badge tone={tr.status === "OPEN" ? "cyan" : "neutral"}>{tr.status}</Badge>
+                    </td>
+                    <td className="py-3 px-4 font-num text-slate-300">
+                      {formatPrice(tr.actual_entry_price)} → {formatPrice(tr.exit_price)}
+                    </td>
+                    <td className="py-3 px-4 font-num text-slate-300">
+                      {formatR(tr.rr_planned)} / {formatR(tr.rr_realized)} /{" "}
+                      {formatR(tr.rr_max_potential)}
+                    </td>
+                    <td className="py-3 px-4 font-num text-slate-300">
+                      +{tr.mfe_pips || "0"} / -{tr.mae_pips || "0"}
+                    </td>
+                    <td
+                      className={`py-3 px-4 font-num font-semibold ${
+                        Number(tr.net_pnl || 0) >= 0 ? "text-emerald-400" : "text-red-400"
+                      }`}
+                    >
+                      {formatMoney(tr.net_pnl, "")}
+                    </td>
+                    <td className="py-3 px-4">
+                      <Badge tone={tr.journal_completed ? "emerald" : "amber"}>
+                        {tr.journal_completed ? t.journal.synced : t.journal.pendingJournal}
+                      </Badge>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      {hasMore && nextCursor && (
+        <div className="flex justify-center">
+          <Button
+            variant="outline"
+            disabled={loading}
+            onClick={() => void fetchTrades(nextCursor, true)}
+          >
+            Load More
+          </Button>
+        </div>
+      )}
+
+      <TradeDrawer
+        tradeId={selectedTradeId}
+        onClose={() => setSelectedTradeId(null)}
+        onSaved={() => void fetchTrades(null, false)}
+      />
+    </AppShell>
+  );
+}
+
+===== FILE: frontend/src/app/layout.tsx =====
+import type { Metadata } from "next";
+
+import { Providers } from "@/components/Providers";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: "EdgePulse AI | Institutional Trading Journal",
+  description:
+    "Omnichannel automated trading journal, quantitative analytics, and MetaTrader bridge.",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html lang="fa" dir="rtl" className="dark">
+      <body className="bg-[#090D16] text-slate-100 antialiased font-sans">
+        <Providers>{children}</Providers>
+      </body>
+    </html>
+  );
+}
+
+===== FILE: frontend/src/app/login/page.tsx =====
+"use client";
+
+import { motion } from "framer-motion";
+import { Cpu, Globe, Loader2, Lock } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { apiClient } from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { useAppStore } from "@/stores/appStore";
+
+export default function LoginPage() {
+  const router = useRouter();
+  const locale = useAppStore((s) => s.locale);
+  const setLocale = useAppStore((s) => s.setLocale);
+  const setSession = useAppStore((s) => s.setSession);
+  const refreshDashboard = useAppStore((s) => s.refreshDashboard);
+
+  const t = dictionary[locale];
+  const [identifier, setIdentifier] = useState("");
+  const [password, setPassword] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const resp = await apiClient.login(identifier.trim(), password);
+      setSession(resp.data.access_token, resp.data.refresh_token, resp.data.user);
+      await refreshDashboard();
+      router.replace("/");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Authentication failed");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#090D16] flex flex-col items-center justify-center p-4">
+      <div className="absolute top-4 end-4">
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => setLocale(locale === "fa" ? "en" : "fa")}
+          className="font-num"
+        >
+          <Globe className="w-3.5 h-3.5 text-cyan-400" />
+          <span>{locale === "fa" ? "EN" : "FA"}</span>
+        </Button>
+      </div>
+
+      <motion.div
+        initial={{ opacity: 0, y: 14 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.3 }}
+        className="w-full max-w-md"
+      >
+        <Card className="p-6 sm:p-8 space-y-6">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-500/20 to-cyan-500/20 border border-emerald-500/40 flex items-center justify-center">
+              <Cpu className="w-6 h-6 text-emerald-400" />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold text-slate-100">{t.auth.loginTitle}</h1>
+              <p className="text-xs text-slate-400">{t.auth.loginSubtitle}</p>
+            </div>
+          </div>
+
+          {errorMsg && (
+            <div className="rounded-xl border border-red-500/40 bg-red-500/15 px-3.5 py-2.5 text-xs text-red-300">
+              {errorMsg}
+            </div>
+          )}
+
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+              <label className="block text-xs text-slate-300 mb-1.5">{t.auth.identifier}</label>
+              <Input
+                value={identifier}
+                onChange={(e) => setIdentifier(e.target.value)}
+                required
+                autoComplete="username"
+                dir="ltr"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-300 mb-1.5">{t.auth.password}</label>
+              <Input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                autoComplete="current-password"
+                dir="ltr"
+              />
+            </div>
+
+            <Button type="submit" disabled={loading} className="w-full" size="lg">
+              {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
+              <span>{t.auth.signIn}</span>
+            </Button>
+          </form>
+
+          <p className="text-xs text-slate-400 leading-relaxed text-center pt-2 border-t border-[#1E293B]">
+            {t.auth.telegramHint}
+          </p>
+        </Card>
+      </motion.div>
+    </div>
+  );
+}
+
+===== FILE: frontend/src/app/miniapp/page.tsx =====
+"use client";
+
+import { Activity, CheckCircle2, Loader2, ShieldAlert } from "lucide-react";
+import Link from "next/link";
+import { useEffect, useState } from "react";
+
+import { TraderHud } from "@/components/dashboard/TraderHud";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { apiClient, getAccessToken } from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { formatMoney, formatR } from "@/lib/utils";
+import { useAppStore } from "@/stores/appStore";
+
+export default function MiniAppPage() {
+  const locale = useAppStore((s) => s.locale);
+  const user = useAppStore((s) => s.user);
+  const summary = useAppStore((s) => s.summary);
+  const trades = useAppStore((s) => s.trades);
+  const loadingData = useAppStore((s) => s.loadingData);
+  const setSession = useAppStore((s) => s.setSession);
+  const refreshDashboard = useAppStore((s) => s.refreshDashboard);
+  const wsStatus = useAppStore((s) => s.wsStatus);
+
+  const t = dictionary[locale];
+  const [authState, setAuthState] = useState<"loading" | "ready" | "error">("loading");
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [taggingId, setTaggingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    async function initMiniApp() {
+      try {
+        const sdkModule = await import("@twa-dev/sdk");
+        const WebApp = sdkModule.default;
+        WebApp.ready();
+        WebApp.expand();
+        const initData = WebApp.initData;
+
+        if (initData) {
+          const resp = await apiClient.telegramMiniAppAuth(initData);
+          if (!active) return;
+          setSession(resp.data.access_token, resp.data.refresh_token, resp.data.user);
+          await refreshDashboard();
+          setAuthState("ready");
+          return;
+        }
+      } catch (err) {
+        if (!active) return;
+        setErrMsg(err instanceof Error ? err.message : t.miniapp.fallbackNotice);
+      }
+
+      if (!active) return;
+      if (getAccessToken()) {
+        await refreshDashboard();
+        setAuthState("ready");
+      } else {
+        setAuthState("error");
+      }
+    }
+
+    void initMiniApp();
+    return () => {
+      active = false;
+    };
+  }, [setSession, refreshDashboard, t.miniapp.fallbackNotice]);
+
+  const handleQuickTag = async (
+    tradeId: string,
+    payload: { htf_bias?: "BULLISH" | "BEARISH"; emotion_before?: string[] },
+  ) => {
+    setTaggingId(tradeId);
+    try {
+      await apiClient.patchTradeJournal(tradeId, {
+        ...payload,
+        completed_via: "TELEGRAM",
+      });
+      await refreshDashboard();
+    } finally {
+      setTaggingId(null);
+    }
+  };
+
+  if (authState === "loading") {
+    return (
+      <div className="min-h-screen bg-[#090D16] flex flex-col items-center justify-center p-4 gap-3">
+        <Loader2 className="w-7 h-7 text-cyan-400 animate-spin" />
+        <p className="text-xs text-slate-300">{t.miniapp.authenticating}</p>
+      </div>
+    );
+  }
+
+  if (authState === "error" && !user) {
+    return (
+      <div className="min-h-screen bg-[#090D16] flex items-center justify-center p-4">
+        <Card className="w-full max-w-sm text-center space-y-4">
+          <ShieldAlert className="w-8 h-8 text-amber-400 mx-auto" />
+          <p className="text-sm text-slate-200">{errMsg || t.miniapp.fallbackNotice}</p>
+          <Link href="/login">
+            <Button className="w-full">{t.auth.backToLogin}</Button>
+          </Link>
+        </Card>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#090D16] p-3 pb-10 space-y-4 max-w-lg mx-auto">
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-base font-bold text-slate-100">{t.miniapp.title}</h1>
+          <p className="text-[11px] text-slate-400">{user?.username}</p>
+        </div>
+        <Badge tone={wsStatus === "connected" ? "emerald" : "amber"}>
+          <Activity className="w-3 h-3" />
+          <span>{t.ws[wsStatus]}</span>
+        </Badge>
+      </div>
+
+      <TraderHud summary={summary} loading={loadingData} />
+
+      <div className="space-y-3">
+        {trades.length === 0 ? (
+          <Card className="text-center text-xs text-slate-400 py-8">{t.journal.empty}</Card>
+        ) : (
+          trades.map((tr) => (
+            <Card key={tr.id} className="p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <span className="font-bold text-sm text-slate-100">{tr.symbol}</span>
+                  <Badge tone={tr.direction === "BUY" ? "emerald" : "crimson"}>
+                    {tr.direction}
+                  </Badge>
+                  <Badge tone="neutral">{tr.status}</Badge>
+                </div>
+                <span
+                  className={`font-num text-sm font-bold ${
+                    Number(tr.net_pnl || 0) >= 0 ? "text-emerald-400" : "text-red-400"
+                  }`}
+                >
+                  {tr.status === "CLOSED" ? formatMoney(tr.net_pnl, "") : formatR(tr.rr_planned)}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={taggingId === tr.id}
+                  onClick={() => handleQuickTag(tr.id, { htf_bias: "BULLISH" })}
+                >
+                  HTF Bullish
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={taggingId === tr.id}
+                  onClick={() => handleQuickTag(tr.id, { htf_bias: "BEARISH" })}
+                >
+                  HTF Bearish
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={taggingId === tr.id}
+                  onClick={() => handleQuickTag(tr.id, { emotion_before: ["CALM"] })}
+                >
+                  Calm
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={taggingId === tr.id}
+                  onClick={() => handleQuickTag(tr.id, { emotion_before: ["FOMO"] })}
+                >
+                  FOMO
+                </Button>
+                {tr.journal_completed && (
+                  <Badge tone="emerald">
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>{t.journal.synced}</span>
+                  </Badge>
+                )}
+              </div>
+            </Card>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+===== FILE: frontend/src/app/page.tsx =====
+"use client";
+
+import { ArrowUpRight } from "lucide-react";
+import Link from "next/link";
+import { useState } from "react";
+
+import { KpiGrid } from "@/components/dashboard/KpiGrid";
+import { SetupWizard } from "@/components/dashboard/SetupWizard";
+import { TraderHud } from "@/components/dashboard/TraderHud";
+import { TradeDrawer } from "@/components/journal/TradeDrawer";
+import { AppShell } from "@/components/layout/AppShell";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { dictionary } from "@/lib/i18n";
+import { formatDateTime, formatMoney, formatR } from "@/lib/utils";
+import { useAppStore } from "@/stores/appStore";
+
+export default function CommandCenterPage() {
+  const locale = useAppStore((s) => s.locale);
+  const summary = useAppStore((s) => s.summary);
+  const trades = useAppStore((s) => s.trades);
+  const loadingData = useAppStore((s) => s.loadingData);
+  const refreshDashboard = useAppStore((s) => s.refreshDashboard);
+
+  const t = dictionary[locale];
+  const [selectedTradeId, setSelectedTradeId] = useState<string | null>(null);
+
+  return (
+    <AppShell>
+      <div className="flex items-center justify-between">
+        <h1 className="text-xl font-bold text-slate-100">{t.nav.commandCenter}</h1>
+        <Link href="/journal">
+          <Button variant="outline" size="sm">
+            <span>{t.nav.journal}</span>
+            <ArrowUpRight className="w-4 h-4" />
+          </Button>
+        </Link>
+      </div>
+
+      <TraderHud summary={summary} loading={loadingData} />
+      <KpiGrid summary={summary} loading={loadingData} />
+
+      {summary && summary.total_trades === 0 ? (
+        <SetupWizard />
+      ) : (
+        <Card className="p-0 overflow-hidden">
+          <div className="px-5 py-4 border-b border-[#1E293B] flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-100">{t.journal.title}</h2>
+            <span className="font-num text-xs text-slate-400">{trades.length}</span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-start text-xs">
+              <thead className="bg-[#090D16]/70 text-slate-400 border-b border-[#1E293B]">
+                <tr>
+                  <th className="py-3 px-4 text-start">{t.journal.symbol}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.direction}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.status}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.rrTriple}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.pnl}</th>
+                  <th className="py-3 px-4 text-start">{t.journal.syncBadge}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#1E293B]">
+                {trades.map((tr) => (
+                  <tr
+                    key={tr.id}
+                    onClick={() => setSelectedTradeId(tr.id)}
+                    className="hover:bg-slate-800/40 transition-colors cursor-pointer"
+                  >
+                    <td className="py-3 px-4">
+                      <div className="font-semibold text-slate-100">{tr.symbol}</div>
+                      <div className="font-num text-[11px] text-slate-500">
+                        {formatDateTime(tr.open_time, locale)}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4">
+                      <Badge tone={tr.direction === "BUY" ? "emerald" : "crimson"}>
+                        {tr.direction}
+                      </Badge>
+                    </td>
+                    <td className="py-3 px-4">
+                      <Badge tone={tr.status === "OPEN" ? "cyan" : "neutral"}>{tr.status}</Badge>
+                    </td>
+                    <td className="py-3 px-4 font-num text-slate-300">
+                      {formatR(tr.rr_planned)} / {formatR(tr.rr_realized)} /{" "}
+                      {formatR(tr.rr_max_potential)}
+                    </td>
+                    <td
+                      className={`py-3 px-4 font-num font-semibold ${
+                        Number(tr.net_pnl || 0) >= 0 ? "text-emerald-400" : "text-red-400"
+                      }`}
+                    >
+                      {formatMoney(tr.net_pnl, "")}
+                    </td>
+                    <td className="py-3 px-4">
+                      <Badge tone={tr.journal_completed ? "emerald" : "amber"}>
+                        {tr.journal_completed ? t.journal.synced : t.journal.pendingJournal}
+                      </Badge>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+
+      <TradeDrawer
+        tradeId={selectedTradeId}
+        onClose={() => setSelectedTradeId(null)}
+        onSaved={() => void refreshDashboard()}
+      />
+    </AppShell>
+  );
+}
+
+===== FILE: frontend/src/app/settings/page.tsx =====
+"use client";
+
+import { Bell, Check, Copy, KeyRound, Plus, RefreshCw, Shield } from "lucide-react";
+import { useEffect, useState } from "react";
+
+import { AppShell } from "@/components/layout/AppShell";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { apiClient, NotificationPrefs, TradingAccount } from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { useAppStore } from "@/stores/appStore";
+
+const CHANNELS = ["TELEGRAM", "WEB", "MT_PANEL", "FCM"] as const;
+
+export default function SettingsPage() {
+  const locale = useAppStore((s) => s.locale);
+  const refreshDashboard = useAppStore((s) => s.refreshDashboard);
+  const t = dictionary[locale];
+
+  const [accounts, setAccounts] = useState<TradingAccount[]>([]);
+  const [revealedToken, setRevealedToken] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const [brokerName, setBrokerName] = useState("");
+  const [accountNumber, setAccountNumber] = useState("");
+  const [platform, setPlatform] = useState("MT5");
+
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [pwMessage, setPwMessage] = useState<string | null>(null);
+
+  const [prefs, setPrefs] = useState<NotificationPrefs | null>(null);
+  const [prefsSaved, setPrefsSaved] = useState(false);
+
+  const loadAll = async () => {
+    const [acctRes, prefRes] = await Promise.all([
+      apiClient.getAccounts(),
+      apiClient.getNotificationPrefs(),
+    ]);
+    setAccounts(acctRes.data);
+    setPrefs(prefRes.data);
+  };
+
+  useEffect(() => {
+    void loadAll();
+  }, []);
+
+  const handleCopy = async (txt: string) => {
+    await navigator.clipboard.writeText(txt);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleRotate = async (accountId: string) => {
+    const res = await apiClient.rotateAccountToken(accountId);
+    setRevealedToken(res.data.ea_api_token);
+    await loadAll();
+  };
+
+  const handleAddAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await apiClient.createAccount({
+      broker_name: brokerName.trim(),
+      account_number: accountNumber.trim(),
+      platform,
+      currency: "USD",
+      account_type: "personal",
+      initial_balance: 0,
+    });
+    if (res.data.ea_api_token) setRevealedToken(res.data.ea_api_token);
+    setBrokerName("");
+    setAccountNumber("");
+    await loadAll();
+    await refreshDashboard();
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwMessage(null);
+    try {
+      await apiClient.changePassword(currentPassword, newPassword);
+      setCurrentPassword("");
+      setNewPassword("");
+      setPwMessage("OK");
+    } catch (err) {
+      setPwMessage(err instanceof Error ? err.message : "Error");
+    }
+  };
+
+  const toggleChannel = (
+    group: "risk_alerts_channels" | "trade_qna_channels" | "debrief_channels",
+    channel: string,
+  ) => {
+    if (!prefs) return;
+    const current = prefs[group];
+    const next = current.includes(channel)
+      ? current.filter((c) => c !== channel)
+      : [...current, channel];
+    setPrefs({ ...prefs, [group]: next });
+  };
+
+  const handleSavePrefs = async () => {
+    if (!prefs) return;
+    setPrefsSaved(false);
+    const res = await apiClient.updateNotificationPrefs({
+      risk_alerts_channels: prefs.risk_alerts_channels,
+      trade_qna_channels: prefs.trade_qna_channels,
+      debrief_channels: prefs.debrief_channels,
+      scalper_throttle_enabled: prefs.scalper_throttle_enabled,
+    });
+    setPrefs(res.data);
+    setPrefsSaved(true);
+  };
+
+  return (
+    <AppShell>
+      <h1 className="text-xl font-bold text-slate-100">{t.settings.title}</h1>
+
+      {revealedToken && (
+        <Card className="border-emerald-500/40 bg-emerald-500/10 space-y-2">
+          <div className="text-xs font-semibold text-emerald-300">{t.settings.newTokenWarning}</div>
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#090D16] rounded-xl px-3 py-2 border border-[#1E293B]">
+            <code className="font-num text-xs text-emerald-300 break-all" dir="ltr">
+              {revealedToken}
+            </code>
+            <Button size="sm" variant="outline" onClick={() => void handleCopy(revealedToken)}>
+              {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copied ? t.settings.copied : t.settings.copy}</span>
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {/* Trading Accounts & EA Tokens */}
+      <Card className="space-y-4">
+        <div className="flex items-center gap-2">
+          <KeyRound className="w-4 h-4 text-cyan-400" />
+          <h2 className="text-sm font-semibold text-slate-100">{t.settings.accountsTitle}</h2>
+        </div>
+
+        <div className="space-y-3">
+          {accounts.map((acc) => (
+            <div
+              key={acc.id}
+              className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-4 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-sm text-slate-100">{acc.broker_name}</span>
+                  <Badge tone="cyan">{acc.platform}</Badge>
+                  <span className="font-num text-xs text-slate-400">{acc.account_number}</span>
+                </div>
+                <div className="text-xs text-slate-400 font-num">
+                  {t.settings.tokenPrefix}: {acc.ea_api_token_prefix}...
+                </div>
+              </div>
+              <Button variant="outline" size="sm" onClick={() => void handleRotate(acc.id)}>
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>{t.settings.rotateToken}</span>
+              </Button>
+            </div>
+          ))}
+        </div>
+
+        <form
+          onSubmit={handleAddAccount}
+          className="pt-4 border-t border-[#1E293B] grid grid-cols-1 sm:grid-cols-4 gap-3"
+        >
+          <Input
+            placeholder={t.settings.broker}
+            value={brokerName}
+            onChange={(e) => setBrokerName(e.target.value)}
+            required
+          />
+          <Input
+            placeholder={t.settings.accountNo}
+            value={accountNumber}
+            onChange={(e) => setAccountNumber(e.target.value)}
+            required
+            dir="ltr"
+          />
+          <select
+            value={platform}
+            onChange={(e) => setPlatform(e.target.value)}
+            className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-200"
+          >
+            <option value="MT5">MT5</option>
+            <option value="MT4">MT4</option>
+          </select>
+          <Button type="submit" variant="secondary">
+            <Plus className="w-4 h-4" />
+            <span>{t.settings.createAccount}</span>
+          </Button>
+        </form>
+      </Card>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Change Password */}
+        <Card className="space-y-4">
+          <div className="flex items-center gap-2">
+            <Shield className="w-4 h-4 text-emerald-400" />
+            <h2 className="text-sm font-semibold text-slate-100">{t.settings.passwordTitle}</h2>
+          </div>
+
+          <form onSubmit={handleChangePassword} className="space-y-3">
+            <Input
+              type="password"
+              placeholder={t.settings.currentPassword}
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              required
+              dir="ltr"
+            />
+            <Input
+              type="password"
+              placeholder={t.settings.newPassword}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              minLength={8}
+              required
+              dir="ltr"
+            />
+            {pwMessage && (
+              <div className="text-xs text-cyan-300 font-num">{pwMessage}</div>
+            )}
+            <Button type="submit" variant="primary" size="sm">
+              {t.settings.updatePassword}
+            </Button>
+          </form>
+        </Card>
+
+        {/* Notification Hub */}
+        <Card className="space-y-4">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-amber-400" />
+            <h2 className="text-sm font-semibold text-slate-100">{t.settings.notifTitle}</h2>
+          </div>
+
+          {prefs && (
+            <div className="space-y-4 text-xs">
+              {(
+                [
+                  ["risk_alerts_channels", t.settings.riskChannels],
+                  ["trade_qna_channels", t.settings.qnaChannels],
+                  ["debrief_channels", t.settings.debriefChannels],
+                ] as const
+              ).map(([group, label]) => (
+                <div key={group} className="space-y-1.5">
+                  <div className="text-slate-400">{label}</div>
+                  <div className="flex flex-wrap gap-2">
+                    {CHANNELS.map((ch) => {
+                      const active = prefs[group].includes(ch);
+                      return (
+                        <button
+                          key={ch}
+                          type="button"
+                          onClick={() => toggleChannel(group, ch)}
+                          className={`px-3 py-1.5 rounded-lg border font-num cursor-pointer transition-colors ${
+                            active
+                              ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
+                              : "bg-[#090D16] border-[#1E293B] text-slate-400"
+                          }`}
+                        >
+                          {ch}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+
+              <label className="flex items-center gap-2.5 cursor-pointer pt-2">
+                <input
+                  type="checkbox"
+                  checked={prefs.scalper_throttle_enabled}
+                  onChange={(e) =>
+                    setPrefs({ ...prefs, scalper_throttle_enabled: e.target.checked })
+                  }
+                  className="rounded border-slate-700 bg-[#090D16]"
+                />
+                <span className="text-slate-300">{t.settings.scalperThrottle}</span>
+              </label>
+
+              <div className="flex items-center gap-3">
+                <Button size="sm" onClick={() => void handleSavePrefs()}>
+                  {t.settings.savePrefs}
+                </Button>
+                {prefsSaved && <Badge tone="emerald">Saved</Badge>}
+              </div>
+            </div>
+          )}
+        </Card>
+      </div>
+    </AppShell>
+  );
+}
+
+===== FILE: frontend/src/components/dashboard/KpiGrid.tsx =====
+"use client";
+
+import { motion } from "framer-motion";
+import {
+  Activity,
+  Award,
+  BarChart3,
+  Cable,
+  DollarSign,
+  Percent,
+  Target,
+  TrendingUp,
+} from "lucide-react";
+
+import { Card } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import type { DashboardSummary } from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { formatMoney, formatR } from "@/lib/utils";
+import { useAppStore } from "@/stores/appStore";
+
+export function KpiGrid({
+  summary,
+  loading,
+}: {
+  summary: DashboardSummary | null;
+  loading: boolean;
+}) {
+  const locale = useAppStore((s) => s.locale);
+  const t = dictionary[locale];
+
+  if (loading && !summary) {
+    return (
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        {Array.from({ length: 8 }).map((_, idx) => (
+          <Skeleton key={idx} className="h-24 w-full rounded-2xl" />
+        ))}
+      </div>
+    );
+  }
+
+  const s = summary;
+  const items = [
+    {
+      label: t.kpi.totalTrades,
+      value: s ? String(s.total_trades) : "0",
+      icon: BarChart3,
+      tone: "text-slate-100",
+    },
+    {
+      label: t.kpi.openTrades,
+      value: s ? String(s.open_trades) : "0",
+      icon: Activity,
+      tone: "text-cyan-400",
+    },
+    {
+      label: t.kpi.winRate,
+      value: s ? `${s.win_rate_pct.toFixed(1)}%` : "0.0%",
+      icon: Percent,
+      tone: s && s.win_rate_pct >= 50 ? "text-emerald-400" : "text-slate-200",
+    },
+    {
+      label: t.kpi.netPnl,
+      value: s ? formatMoney(s.total_net_pnl, "") : "0.00",
+      icon: DollarSign,
+      tone:
+        s && s.total_net_pnl > 0
+          ? "text-emerald-400"
+          : s && s.total_net_pnl < 0
+            ? "text-red-400"
+            : "text-slate-200",
+    },
+    {
+      label: t.kpi.profitFactor,
+      value: s?.profit_factor !== null && s?.profit_factor !== undefined ? s.profit_factor.toFixed(2) : "—",
+      icon: TrendingUp,
+      tone: "text-slate-100",
+    },
+    {
+      label: t.kpi.expectancy,
+      value: s?.expectancy_r !== null && s?.expectancy_r !== undefined ? formatR(s.expectancy_r) : "—",
+      icon: Target,
+      tone:
+        s?.expectancy_r && s.expectancy_r > 0
+          ? "text-emerald-400"
+          : s?.expectancy_r && s.expectancy_r < 0
+            ? "text-red-400"
+            : "text-slate-200",
+    },
+    {
+      label: t.kpi.discipline,
+      value:
+        s?.avg_discipline_score !== null && s?.avg_discipline_score !== undefined
+          ? `${s.avg_discipline_score.toFixed(0)}/100`
+          : "—",
+      icon: Award,
+      tone: "text-cyan-400",
+    },
+    {
+      label: t.kpi.connectedEa,
+      value: s ? `${s.connected_accounts_count} / ${s.accounts_count}` : "0 / 0",
+      icon: Cable,
+      tone: s && s.connected_accounts_count > 0 ? "text-emerald-400" : "text-amber-400",
+    },
+  ];
+
+  return (
+    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      {items.map((item, idx) => {
+        const Icon = item.icon;
+        return (
+          <motion.div
+            key={item.label}
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.25, delay: idx * 0.03 }}
+          >
+            <Card className="h-full flex flex-col justify-between gap-2 p-4">
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <span>{item.label}</span>
+                <Icon className="w-4 h-4 text-slate-500" />
+              </div>
+              <div className={`text-xl font-bold font-num ${item.tone}`}>{item.value}</div>
+            </Card>
+          </motion.div>
+        );
+      })}
+    </div>
+  );
+}
+
+===== FILE: frontend/src/components/dashboard/SetupWizard.tsx =====
+"use client";
+
+import { ArrowUpRight, KeyRound, PlugZap, Terminal } from "lucide-react";
+import Link from "next/link";
+
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { dictionary } from "@/lib/i18n";
+import { useAppStore } from "@/stores/appStore";
+
+export function SetupWizard() {
+  const locale = useAppStore((s) => s.locale);
+  const t = dictionary[locale];
+
+  const steps = [
+    { icon: KeyRound, title: t.wizard.step1Title, desc: t.wizard.step1Desc },
+    { icon: PlugZap, title: t.wizard.step2Title, desc: t.wizard.step2Desc },
+    { icon: Terminal, title: t.wizard.step3Title, desc: t.wizard.step3Desc },
+  ];
+
+  return (
+    <Card className="border-cyan-500/30 bg-gradient-to-br from-[#111827] to-[#0B1220]">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
+        <div className="space-y-1">
+          <h3 className="text-base font-bold text-slate-100">{t.wizard.title}</h3>
+          <p className="text-sm text-slate-400 max-w-2xl">{t.wizard.desc}</p>
+        </div>
+        <Link href="/settings">
+          <Button variant="primary" size="md">
+            <span>{t.wizard.goSettings}</span>
+            <ArrowUpRight className="w-4 h-4" />
+          </Button>
+        </Link>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {steps.map((step) => {
+          const Icon = step.icon;
+          return (
+            <div
+              key={step.title}
+              className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-4 space-y-2"
+            >
+              <div className="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center">
+                <Icon className="w-4 h-4 text-cyan-400" />
+              </div>
+              <div className="text-sm font-semibold text-slate-200">{step.title}</div>
+              <p className="text-xs text-slate-400 leading-relaxed">{step.desc}</p>
+            </div>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
+
+===== FILE: frontend/src/components/dashboard/TraderHud.tsx =====
+"use client";
+
+import { motion } from "framer-motion";
+import { Flame, Lock, ShieldCheck, Sparkles } from "lucide-react";
+
+import { Badge } from "@/components/ui/badge";
+import { Card } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import type { DashboardSummary } from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { useAppStore } from "@/stores/appStore";
+
+export function TraderHud({
+  summary,
+  loading,
+}: {
+  summary: DashboardSummary | null;
+  loading: boolean;
+}) {
+  const locale = useAppStore((s) => s.locale);
+  const t = dictionary[locale];
+
+  if (loading && !summary) {
+    return <Skeleton className="h-32 w-full rounded-2xl" />;
+  }
+
+  const hud = summary?.hud || {
+    daily_hp_remaining_pct: 100,
+    tilt_meter_score: 0,
+    total_xp: 0,
+    level_rank: "Rookie",
+    current_discipline_streak: 0,
+    calibration_stage: 0,
+    calibration_progress_pct: 0,
+    is_hard_locked: false,
+    hard_lock_until: null,
+  };
+
+  const hp = Math.max(0, Math.min(100, hud.daily_hp_remaining_pct));
+  const tilt = Math.max(0, Math.min(100, hud.tilt_meter_score));
+  const hpColor = hp >= 60 ? "bg-emerald-500" : hp >= 30 ? "bg-amber-500" : "bg-red-500";
+  const tiltColor = tilt >= 70 ? "bg-red-500" : tilt >= 35 ? "bg-amber-500" : "bg-cyan-400";
+
+  return (
+    <Card className="relative overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div className="flex items-center gap-2.5">
+          <h2 className="text-sm font-semibold text-slate-100">{t.hud.title}</h2>
+          <Badge tone="cyan">
+            <Sparkles className="w-3 h-3" />
+            <span>
+              {t.hud.calibration} {hud.calibration_stage} ({hud.calibration_progress_pct.toFixed(0)}%)
+            </span>
+          </Badge>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <Badge tone="neutral" className="font-num">
+            <Flame className="w-3.5 h-3.5 text-amber-400" />
+            <span>
+              {t.hud.streak}: {hud.current_discipline_streak}
+            </span>
+          </Badge>
+          <Badge tone="neutral" className="font-num">
+            <span>
+              {hud.level_rank} • {hud.total_xp} XP
+            </span>
+          </Badge>
+          <Badge tone={hud.is_hard_locked ? "crimson" : "emerald"}>
+            {hud.is_hard_locked ? (
+              <Lock className="w-3 h-3" />
+            ) : (
+              <ShieldCheck className="w-3 h-3" />
+            )}
+            <span>{hud.is_hard_locked ? t.hud.hardLockActive : t.hud.hardLockArmed}</span>
+          </Badge>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div>
+          <div className="flex justify-between text-xs mb-1.5">
+            <span className="text-slate-400">{t.hud.dailyHp}</span>
+            <span className="font-num text-slate-200">{hp.toFixed(1)}%</span>
+          </div>
+          <div className="h-2.5 rounded-full bg-slate-900 border border-[#1E293B] overflow-hidden">
+            <motion.div
+              className={`h-full rounded-full ${hpColor}`}
+              initial={{ width: 0 }}
+              animate={{ width: `${hp}%` }}
+              transition={{ type: "spring", stiffness: 120, damping: 20 }}
+            />
+          </div>
+        </div>
+
+        <div>
+          <div className="flex justify-between text-xs mb-1.5">
+            <span className="text-slate-400">{t.hud.tiltMeter}</span>
+            <span className="font-num text-slate-200">{tilt} / 100</span>
+          </div>
+          <div className="h-2.5 rounded-full bg-slate-900 border border-[#1E293B] overflow-hidden">
+            <motion.div
+              className={`h-full rounded-full ${tiltColor}`}
+              initial={{ width: 0 }}
+              animate={{ width: `${tilt}%` }}
+              transition={{ type: "spring", stiffness: 120, damping: 20 }}
+            />
+          </div>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+===== FILE: frontend/src/components/journal/TradeDrawer.tsx =====
+"use client";
+
+import { AnimatePresence, motion } from "framer-motion";
+import { CheckCircle2, Clock, Image as ImageIcon, Loader2, X } from "lucide-react";
+import { useEffect, useState } from "react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { apiClient, TradeDetail } from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { formatDateTime, formatMoney, formatPrice, formatR } from "@/lib/utils";
+import { useAppStore } from "@/stores/appStore";
+
+export function TradeDrawer({
+  tradeId,
+  onClose,
+  onSaved,
+}: {
+  tradeId: string | null;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const locale = useAppStore((s) => s.locale);
+  const lastEventAt = useAppStore((s) => s.lastEventAt);
+  const t = dictionary[locale];
+
+  const [detail, setDetail] = useState<TradeDetail | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [savedBanner, setSavedBanner] = useState(false);
+
+  const [htfBias, setHtfBias] = useState<"BULLISH" | "BEARISH" | "NEUTRAL" | "">("");
+  const [confidence, setConfidence] = useState<string>("80");
+  const [emotion, setEmotion] = useState<string>("CALM");
+  const [slReason, setSlReason] = useState("");
+  const [tpReason, setTpReason] = useState("");
+  const [notes, setNotes] = useState("");
+
+  useEffect(() => {
+    if (!tradeId) {
+      setDetail(null);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setSavedBanner(false);
+    apiClient
+      .getTradeDetail(tradeId)
+      .then((res) => {
+        if (cancelled) return;
+        const d = res.data;
+        setDetail(d);
+        setHtfBias(d.journal_entry?.htf_bias || "");
+        setConfidence(
+          d.journal_entry?.confidence_pct !== null && d.journal_entry?.confidence_pct !== undefined
+            ? String(d.journal_entry.confidence_pct)
+            : "80",
+        );
+        setEmotion(d.journal_entry?.emotion_before?.[0] || "CALM");
+        setSlReason(d.journal_entry?.sl_reason || "");
+        setTpReason(d.journal_entry?.tp_reason || "");
+        setNotes(d.journal_entry?.notes_text || "");
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [tradeId, lastEventAt]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tradeId) return;
+    setSaving(true);
+    setSavedBanner(false);
+    try {
+      await apiClient.patchTradeJournal(tradeId, {
+        htf_bias: htfBias || null,
+        confidence_pct: confidence ? Number(confidence) : null,
+        emotion_before: emotion ? [emotion] : null,
+        sl_reason: slReason || null,
+        tp_reason: tpReason || null,
+        notes_text: notes || null,
+        completed_via: "WEB",
+      });
+      setSavedBanner(true);
+      onSaved();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <AnimatePresence>
+      {tradeId && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={onClose}
+            className="fixed inset-0 bg-black/70 backdrop-blur-sm"
+          />
+
+          <motion.div
+            initial={{ x: locale === "fa" ? "-100%" : "100%" }}
+            animate={{ x: 0 }}
+            exit={{ x: locale === "fa" ? "-100%" : "100%" }}
+            transition={{ type: "spring", stiffness: 260, damping: 28 }}
+            className="relative z-10 w-full max-w-2xl bg-[#0B101C] border-s border-[#1E293B] h-full overflow-y-auto p-6 space-y-6"
+          >
+            <div className="flex items-center justify-between border-b border-[#1E293B] pb-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-100">{t.journal.drawerTitle}</h2>
+                {detail && (
+                  <div className="text-xs text-slate-400 font-num mt-0.5">
+                    #{detail.broker_ticket} • {detail.symbol} • {detail.direction}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-label="Close trade detail"
+                onClick={onClose}
+                className="p-2 rounded-xl border border-[#1E293B] text-slate-300 hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {loading && !detail ? (
+              <div className="py-12 flex justify-center">
+                <Loader2 className="w-6 h-6 text-cyan-400 animate-spin" />
+              </div>
+            ) : detail ? (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="glass-card rounded-xl p-3">
+                    <div className="text-[11px] text-slate-400">{t.journal.pnl}</div>
+                    <div
+                      className={`text-sm font-bold font-num mt-1 ${
+                        Number(detail.net_pnl || 0) >= 0 ? "text-emerald-400" : "text-red-400"
+                      }`}
+                    >
+                      {formatMoney(detail.net_pnl)}
+                    </div>
+                  </div>
+                  <div className="glass-card rounded-xl p-3">
+                    <div className="text-[11px] text-slate-400">{t.journal.rrTriple}</div>
+                    <div className="text-xs font-num text-slate-200 mt-1">
+                      {formatR(detail.rr_planned)} / {formatR(detail.rr_realized)} /{" "}
+                      {formatR(detail.rr_max_potential)}
+                    </div>
+                  </div>
+                  <div className="glass-card rounded-xl p-3">
+                    <div className="text-[11px] text-slate-400">{t.journal.mfeMae}</div>
+                    <div className="text-xs font-num text-slate-200 mt-1">
+                      +{detail.mfe_pips || "0"} / -{detail.mae_pips || "0"}
+                    </div>
+                  </div>
+                  <div className="glass-card rounded-xl p-3">
+                    <div className="text-[11px] text-slate-400">{t.journal.entryExit}</div>
+                    <div className="text-xs font-num text-slate-200 mt-1">
+                      {formatPrice(detail.actual_entry_price)} → {formatPrice(detail.exit_price)}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Interventions Timeline */}
+                <div className="space-y-2.5">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    {t.journal.interventions}
+                  </h3>
+                  {detail.interventions.length === 0 ? (
+                    <div className="text-xs text-slate-500 rounded-xl border border-[#1E293B] p-3">
+                      {t.journal.noInterventions}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {detail.interventions.map((iv) => (
+                        <div
+                          key={iv.id}
+                          className="rounded-xl border border-[#1E293B] bg-[#111827]/70 p-3 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="flex items-center gap-2">
+                            <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <Badge tone={iv.intervention_type === "SL_WIDENED" ? "crimson" : "amber"}>
+                              {iv.intervention_type}
+                            </Badge>
+                            <span className="font-num text-slate-300">
+                              SL: {formatPrice(iv.old_sl)} → {formatPrice(iv.new_sl)}
+                            </span>
+                          </div>
+                          <span className="font-num text-slate-500">
+                            {formatDateTime(iv.event_time, locale)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Screenshots Gallery */}
+                <div className="space-y-2.5">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    {t.journal.screenshots}
+                  </h3>
+                  {detail.media.length === 0 ? (
+                    <div className="text-xs text-slate-500 rounded-xl border border-[#1E293B] p-3 flex items-center gap-2">
+                      <ImageIcon className="w-4 h-4" />
+                      <span>{t.journal.noMedia}</span>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {detail.media.map((m) => (
+                        <div
+                          key={m.id}
+                          className="rounded-xl border border-[#1E293B] bg-[#090D16] overflow-hidden"
+                        >
+                          {m.signed_url ? (
+                            <img
+                              src={m.signed_url}
+                              alt={`${detail.symbol} ${m.media_type}`}
+                              loading="lazy"
+                              className="w-full h-44 object-cover"
+                            />
+                          ) : (
+                            <div className="h-44 flex items-center justify-center text-xs text-slate-500">
+                              {m.storage_path}
+                            </div>
+                          )}
+                          <div className="px-3 py-2 flex items-center justify-between text-[11px] text-slate-400">
+                            <span>
+                              {m.media_type} {m.timeframe ? `(${m.timeframe})` : ""}
+                            </span>
+                            <span className="font-num">{formatDateTime(m.captured_at, locale)}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Quick Journal Form */}
+                <form onSubmit={handleSave} className="glass-card rounded-2xl p-4 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-slate-100">{t.journal.quickJournal}</h3>
+                    {detail.journal_entry?.completed_via && (
+                      <Badge tone="cyan">{detail.journal_entry.completed_via}</Badge>
+                    )}
+                  </div>
+
+                  {savedBanner && (
+                    <div className="rounded-xl bg-emerald-500/15 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-300 flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>{t.journal.savedMsg}</span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">{t.journal.htfBias}</label>
+                      <select
+                        value={htfBias}
+                        onChange={(e) =>
+                          setHtfBias(e.target.value as "BULLISH" | "BEARISH" | "NEUTRAL" | "")
+                        }
+                        className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
+                      >
+                        <option value="">—</option>
+                        <option value="BULLISH">BULLISH</option>
+                        <option value="BEARISH">BEARISH</option>
+                        <option value="NEUTRAL">NEUTRAL</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">{t.journal.confidence}</label>
+                      <Input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={confidence}
+                        onChange={(e) => setConfidence(e.target.value)}
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">
+                        {t.journal.emotionBefore}
+                      </label>
+                      <select
+                        value={emotion}
+                        onChange={(e) => setEmotion(e.target.value)}
+                        className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
+                      >
+                        <option value="CALM">CALM</option>
+                        <option value="DISCIPLINED">DISCIPLINED</option>
+                        <option value="FOMO">FOMO</option>
+                        <option value="FEAR">FEAR</option>
+                        <option value="REVENGE">REVENGE</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">{t.journal.slReason}</label>
+                      <Input value={slReason} onChange={(e) => setSlReason(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">{t.journal.tpReason}</label>
+                      <Input value={tpReason} onChange={(e) => setTpReason(e.target.value)} />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">{t.journal.notes}</label>
+                    <textarea
+                      rows={3}
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      className="w-full rounded-xl border border-[#1E293B] bg-[#090D16]/80 p-3 text-sm text-slate-100 focus:border-cyan-500/70 focus:outline-none"
+                    />
+                  </div>
+
+                  <Button type="submit" disabled={saving} className="w-full">
+                    {saving ? t.journal.saving : t.journal.saveJournal}
+                  </Button>
+                </form>
+              </>
+            ) : null}
+          </motion.div>
+        </div>
+      )}
+    </AnimatePresence>
+  );
+}
+
+===== FILE: frontend/src/components/layout/AppShell.tsx =====
+"use client";
+
+import {
+  Activity,
+  BookOpen,
+  Bot,
+  ChevronRight,
+  Cpu,
+  FlaskConical,
+  Globe,
+  LayoutDashboard,
+  Lock,
+  LogOut,
+  Menu,
+  NotebookPen,
+  Settings,
+  ShieldAlert,
+  Trophy,
+  X,
+} from "lucide-react";
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { dictionary } from "@/lib/i18n";
+import { cn } from "@/lib/utils";
+import { useAppStore } from "@/stores/appStore";
+
+export function AppShell({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const locale = useAppStore((s) => s.locale);
+  const setLocale = useAppStore((s) => s.setLocale);
+  const user = useAppStore((s) => s.user);
+  const authChecked = useAppStore((s) => s.authChecked);
+  const wsStatus = useAppStore((s) => s.wsStatus);
+  const accounts = useAppStore((s) => s.accounts);
+  const selectedAccountId = useAppStore((s) => s.selectedAccountId);
+  const setSelectedAccountId = useAppStore((s) => s.setSelectedAccountId);
+  const logout = useAppStore((s) => s.logout);
+
+  const t = dictionary[locale];
+
+  useEffect(() => {
+    if (authChecked && !user) {
+      router.replace("/login");
+    }
+  }, [authChecked, user, router]);
+
+  if (!authChecked || !user) {
+    return (
+      <div className="min-h-screen bg-[#090D16] flex items-center justify-center">
+        <div className="glass-card rounded-2xl px-6 py-4 flex items-center gap-3">
+          <Activity className="w-5 h-5 text-cyan-400 animate-spin" />
+          <span className="text-sm text-slate-300">{t.brand}</span>
+        </div>
+      </div>
+    );
+  }
+
+  const activeNav = [
+    { href: "/", label: t.nav.commandCenter, icon: LayoutDashboard },
+    { href: "/journal", label: t.nav.journal, icon: NotebookPen },
+    { href: "/settings", label: t.nav.settings, icon: Settings },
+  ];
+
+  const upcomingNav = [
+    { label: t.nav.quantLab, icon: FlaskConical },
+    { label: t.nav.playbook, icon: BookOpen },
+    { label: t.nav.aiCopilot, icon: Bot },
+    { label: t.nav.propGuard, icon: ShieldAlert },
+    { label: t.nav.arena, icon: Trophy },
+  ];
+
+  const wsTone =
+    wsStatus === "connected"
+      ? "emerald"
+      : wsStatus === "reconnecting" || wsStatus === "connecting"
+        ? "amber"
+        : "neutral";
+
+  const sidebarContent = (
+    <div className="flex flex-col h-full p-4 justify-between">
+      <div className="space-y-6">
+        <div className="flex items-center justify-between px-2">
+          <Link href="/" className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500/20 to-cyan-500/20 border border-emerald-500/40 flex items-center justify-center">
+              <Cpu className="w-5 h-5 text-emerald-400" />
+            </div>
+            <div>
+              <div className="text-sm font-bold text-slate-100 tracking-tight">{t.brand}</div>
+              <div className="text-[11px] text-slate-400">{t.subtitle}</div>
+            </div>
+          </Link>
+          <button
+            type="button"
+            aria-label="Close navigation"
+            onClick={() => setMobileNavOpen(false)}
+            className="lg:hidden p-1.5 rounded-lg text-slate-400 hover:bg-slate-800 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <nav className="space-y-1.5" aria-label="Primary Navigation">
+          {activeNav.map((item) => {
+            const Icon = item.icon;
+            const active = pathname === item.href;
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                onClick={() => setMobileNavOpen(false)}
+                className={cn(
+                  "flex items-center justify-between px-3 py-2.5 rounded-xl text-sm transition-colors",
+                  active
+                    ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-medium"
+                    : "text-slate-300 hover:bg-slate-800/60 border border-transparent",
+                )}
+              >
+                <span className="flex items-center gap-3">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                </span>
+                {active && <ChevronRight className="w-4 h-4 rtl:rotate-180 opacity-70" />}
+              </Link>
+            );
+          })}
+        </nav>
+
+        <div className="pt-4 border-t border-[#1E293B] space-y-1.5">
+          {upcomingNav.map((item) => {
+            const Icon = item.icon;
+            return (
+              <div
+                key={item.label}
+                aria-disabled="true"
+                className="flex items-center justify-between px-3 py-2 rounded-xl text-xs text-slate-500 select-none"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Icon className="w-4 h-4 shrink-0 opacity-60" />
+                  <span>{item.label}</span>
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-slate-900/90 border border-slate-800 px-2 py-0.5 text-[10px] text-slate-500">
+                  <Lock className="w-2.5 h-2.5" />
+                  {t.nav.phaseLock}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="pt-4 border-t border-[#1E293B] space-y-3">
+        <div className="px-2">
+          <div className="text-xs font-medium text-slate-200 truncate">{user.username}</div>
+          <div className="text-[11px] font-num text-slate-500 truncate">{user.phone_number}</div>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          className="w-full justify-start"
+          onClick={async () => {
+            await logout();
+            router.replace("/login");
+          }}
+        >
+          <LogOut className="w-4 h-4" />
+          <span>{t.auth.logout}</span>
+        </Button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-[#090D16] text-slate-100 flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block w-68 shrink-0 border-e border-[#1E293B] bg-[#0B101C]">
+        <div className="sticky top-0 h-screen">{sidebarContent}</div>
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileNavOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/70 backdrop-blur-sm"
+            onClick={() => setMobileNavOpen(false)}
+          />
+          <aside className="relative z-10 w-72 bg-[#0B101C] border-e border-[#1E293B] h-full">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="sticky top-0 z-30 h-16 border-b border-[#1E293B] bg-[#090D16]/85 backdrop-blur-md px-4 lg:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              aria-label="Open menu"
+              onClick={() => setMobileNavOpen(true)}
+              className="lg:hidden p-2 rounded-xl border border-[#1E293B] text-slate-300 hover:bg-slate-800 cursor-pointer"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+
+            <select
+              aria-label="Select trading account"
+              value={selectedAccountId || ""}
+              onChange={(e) => setSelectedAccountId(e.target.value || null)}
+              className="h-9 rounded-xl border border-[#1E293B] bg-[#111827] px-3 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-cyan-500/30"
+            >
+              <option value="">{t.hud.allAccounts}</option>
+              {accounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.broker_name} ({acc.account_number}) • {acc.platform}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <Badge tone={wsTone}>
+              <span
+                className={cn(
+                  "w-2 h-2 rounded-full",
+                  wsStatus === "connected"
+                    ? "bg-emerald-400 animate-pulse"
+                    : wsStatus === "reconnecting" || wsStatus === "connecting"
+                      ? "bg-amber-400"
+                      : "bg-slate-500",
+                )}
+              />
+              <span>{t.ws[wsStatus]}</span>
+            </Badge>
+
+            <Button
+              variant="outline"
+              size="sm"
+              aria-label="Toggle language"
+              onClick={() => setLocale(locale === "fa" ? "en" : "fa")}
+              className="font-num"
+            >
+              <Globe className="w-3.5 h-3.5 text-cyan-400" />
+              <span>{locale === "fa" ? "EN" : "FA"}</span>
+            </Button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 lg:p-6 max-w-7xl w-full mx-auto space-y-6">
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+===== FILE: frontend/src/components/Providers.tsx =====
+"use client";
+
+import { MotionConfig } from "framer-motion";
+import { useEffect } from "react";
+
+import { wsClient } from "@/lib/ws";
+import { useAppStore } from "@/stores/appStore";
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  const hydrateAuth = useAppStore((s) => s.hydrateAuth);
+  const user = useAppStore((s) => s.user);
+  const locale = useAppStore((s) => s.locale);
+
+  useEffect(() => {
+    void hydrateAuth();
+  }, [hydrateAuth]);
+
+  useEffect(() => {
+    document.documentElement.lang = locale;
+    document.documentElement.dir = locale === "fa" ? "rtl" : "ltr";
+  }, [locale]);
+
+  useEffect(() => {
+    if (user) {
+      wsClient.start();
+    } else {
+      wsClient.stop();
+    }
+    return () => {
+      wsClient.stop();
+    };
+  }, [user]);
+
+  return <MotionConfig reducedMotion="user">{children}</MotionConfig>;
+}
+
+===== FILE: frontend/src/components/ui/badge.tsx =====
+import * as React from "react";
+
+import { cn } from "@/lib/utils";
+
+export interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> {
+  tone?: "neutral" | "emerald" | "crimson" | "amber" | "cyan";
+}
+
+export function Badge({ className, tone = "neutral", ...props }: BadgeProps) {
+  const tones: Record<NonNullable<BadgeProps["tone"]>, string> = {
+    neutral: "bg-slate-800/90 text-slate-300 border-slate-700",
+    emerald: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+    crimson: "bg-red-500/15 text-red-300 border-red-500/30",
+    amber: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+    cyan: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
+  };
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium",
+        tones[tone],
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+===== FILE: frontend/src/components/ui/button.tsx =====
+import * as React from "react";
+
+import { cn } from "@/lib/utils";
+
+export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: "primary" | "secondary" | "outline" | "ghost" | "danger";
+  size?: "sm" | "md" | "lg";
+}
+
+export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
+  ({ className, variant = "primary", size = "md", ...props }, ref) => {
+    const variants: Record<NonNullable<ButtonProps["variant"]>, string> = {
+      primary:
+        "bg-emerald-500 text-slate-950 font-semibold hover:bg-emerald-400 focus-visible:ring-emerald-400",
+      secondary:
+        "bg-slate-800 text-slate-100 hover:bg-slate-700 border border-slate-700 focus-visible:ring-slate-500",
+      outline:
+        "bg-transparent text-slate-200 border border-[#1E293B] hover:bg-slate-800/70 focus-visible:ring-cyan-500",
+      ghost: "bg-transparent text-slate-300 hover:bg-slate-800/60 focus-visible:ring-slate-500",
+      danger:
+        "bg-red-500/20 text-red-300 border border-red-500/40 hover:bg-red-500/30 focus-visible:ring-red-400",
+    };
+
+    const sizes: Record<NonNullable<ButtonProps["size"]>, string> = {
+      sm: "h-8 px-3 text-xs rounded-lg",
+      md: "h-10 px-4 text-sm rounded-xl",
+      lg: "h-11 px-5 text-sm rounded-xl",
+    };
+
+    return (
+      <button
+        ref={ref}
+        className={cn(
+          "inline-flex items-center justify-center gap-2 transition-colors duration-150 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2",
+          variants[variant],
+          sizes[size],
+          className,
+        )}
+        {...props}
+      />
+    );
+  },
+);
+Button.displayName = "Button";
+
+===== FILE: frontend/src/components/ui/card.tsx =====
+import * as React from "react";
+
+import { cn } from "@/lib/utils";
+
+export function Card({
+  className,
+  ...props
+}: React.HTMLAttributes<HTMLDivElement>) {
+  return (
+    <div
+      className={cn(
+        "glass-card rounded-2xl p-5 shadow-lg shadow-black/20",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+===== FILE: frontend/src/components/ui/input.tsx =====
+import * as React from "react";
+
+import { cn } from "@/lib/utils";
+
+export type InputProps = React.InputHTMLAttributes<HTMLInputElement>;
+
+export const Input = React.forwardRef<HTMLInputElement, InputProps>(
+  ({ className, ...props }, ref) => (
+    <input
+      ref={ref}
+      className={cn(
+        "h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16]/80 px-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/70 focus:outline-none focus:ring-2 focus:ring-cyan-500/20",
+        className,
+      )}
+      {...props}
+    />
+  ),
+);
+Input.displayName = "Input";
+
+===== FILE: frontend/src/components/ui/skeleton.tsx =====
+import { cn } from "@/lib/utils";
+
+export function Skeleton({ className }: { className?: string }) {
+  return (
+    <div
+      className={cn(
+        "animate-pulse rounded-xl bg-slate-800/60",
+        className,
+      )}
+    />
+  );
+}
+
+===== FILE: frontend/src/lib/api.ts =====
+export interface ApiEnvelope<T> {
+  success: boolean;
+  data: T;
+  meta: Record<string, unknown>;
+  error: { code: string; message: string } | null;
+}
+
+export interface UserSummary {
+  id: string;
+  telegram_id: number | null;
+  phone_number: string;
+  username: string;
+  full_name: string | null;
+  locale: string;
+  timezone: string;
+  role: string;
+  created_at: string;
+}
+
+export interface TokenPairResponse {
+  access_token: string;
+  refresh_token: string;
+  token_type: string;
+  expires_at: string;
+  user: UserSummary;
+}
+
+export interface TradingAccount {
+  id: string;
+  broker_name: string;
+  server_name: string | null;
+  account_number: string;
+  platform: string;
+  currency: string;
+  account_type: string;
+  ea_api_token_prefix: string;
+  initial_balance: string;
+  current_balance: string;
+  current_equity: string;
+  last_heartbeat_at: string | null;
+  is_hard_locked: boolean;
+  hard_lock_until: string | null;
+  hard_lock_reason: string | null;
+  created_at: string;
+  ea_api_token?: string;
+}
+
+export interface DashboardSummary {
+  total_trades: number;
+  open_trades: number;
+  pending_trades: number;
+  closed_trades: number;
+  win_count: number;
+  loss_count: number;
+  breakeven_count: number;
+  win_rate_pct: number;
+  total_net_pnl: number;
+  profit_factor: number | null;
+  avg_rr_realized: number | null;
+  expectancy_r: number | null;
+  avg_discipline_score: number | null;
+  accounts_count: number;
+  connected_accounts_count: number;
+  total_balance: number;
+  total_equity: number;
+  hud: {
+    daily_hp_remaining_pct: number;
+    tilt_meter_score: number;
+    total_xp: number;
+    level_rank: string;
+    current_discipline_streak: number;
+    calibration_stage: number;
+    calibration_progress_pct: number;
+    is_hard_locked: boolean;
+    hard_lock_until: string | null;
+  };
+}
+
+export interface TradeSummary {
+  id: string;
+  account_id: string;
+  broker_ticket: number;
+  symbol: string;
+  direction: "BUY" | "SELL";
+  order_type: string;
+  status: string;
+  entry_tf: string | null;
+  analysis_tf: string | null;
+  session: string | null;
+  open_time: string | null;
+  close_time: string | null;
+  volume_lots: string;
+  actual_entry_price: string | null;
+  exit_price: string | null;
+  initial_sl: string | null;
+  final_sl: string | null;
+  initial_tp: string | null;
+  final_tp: string | null;
+  net_pnl: string | null;
+  rr_planned: string | null;
+  rr_realized: string | null;
+  rr_max_potential: string | null;
+  mfe_pips: string | null;
+  mae_pips: string | null;
+  mfe_r: string | null;
+  mae_r: string | null;
+  discipline_score: number | null;
+  is_imported_history: boolean;
+  journal_completed: boolean;
+  updated_at: string;
+}
+
+export interface TradeIntervention {
+  id: string;
+  event_time: string;
+  intervention_type: string;
+  old_sl: string | null;
+  new_sl: string | null;
+  old_tp: string | null;
+  new_tp: string | null;
+  closed_volume: string | null;
+  price_at_event: string | null;
+  r_at_event: string | null;
+  user_justification: string | null;
+}
+
+export interface TradeMediaItem {
+  id: string;
+  media_type: string;
+  timeframe: string | null;
+  storage_path: string;
+  signed_url: string | null;
+  captured_at: string;
+}
+
+export interface TradeJournalEntry {
+  id: string;
+  trade_id: string;
+  setup_id: string | null;
+  setup_grade: string | null;
+  htf_bias: "BULLISH" | "BEARISH" | "NEUTRAL" | null;
+  htf_aligned: boolean | null;
+  sl_reason: string | null;
+  tp_reason: string | null;
+  confidence_pct: number | null;
+  emotion_before: string[] | null;
+  emotion_during: string[] | null;
+  emotion_after: string[] | null;
+  error_category: string;
+  error_tags: string[] | null;
+  notes_text: string | null;
+  is_completed: boolean;
+  completed_via: string | null;
+  updated_at: string;
+}
+
+export interface TradeDetail extends TradeSummary {
+  planned_entry_price: string | null;
+  slippage_points: string | null;
+  spread_at_entry: string | null;
+  commission: string;
+  swap: string;
+  gross_pnl: string | null;
+  risk_amount_usd: string | null;
+  risk_percent: string | null;
+  entry_efficiency_pct: string | null;
+  exit_efficiency_pct: string | null;
+  holding_seconds: number | null;
+  atr_entry: string | null;
+  atr_exit: string | null;
+  stop_to_atr_ratio: string | null;
+  journal_entry: TradeJournalEntry | null;
+  interventions: TradeIntervention[];
+  media: TradeMediaItem[];
+  candle_counts: Record<string, number>;
+}
+
+export interface NotificationPrefs {
+  id: string;
+  user_id: string;
+  risk_alerts_channels: string[];
+  trade_qna_channels: string[];
+  debrief_channels: string[];
+  scalper_throttle_enabled: boolean;
+  throttle_window_mins: number;
+  throttle_max_trades: number;
+  registered_devices_count: number;
+}
+
+const TOKEN_KEY = "ep_access_token";
+const REFRESH_KEY = "ep_refresh_token";
+
+export function getApiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_URL || "https://journal.samogroup.company/api/v1";
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if ((host === "localhost" || host === "127.0.0.1") && configured.includes("journal.samogroup.company")) {
+      return "http://127.0.0.1:8020/api/v1";
+    }
+  }
+  return configured.replace(/\/$/, "");
+}
+
+export function getWsBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_WS_URL || "wss://journal.samogroup.company/ws/v1";
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if ((host === "localhost" || host === "127.0.0.1") && configured.includes("journal.samogroup.company")) {
+      return "ws://127.0.0.1:8020/ws/v1";
+    }
+  }
+  return configured.replace(/\/$/, "");
+}
+
+export function saveTokens(access: string, refresh: string): void {
+  if (typeof window === "undefined") return;
+  localStorage.setItem(TOKEN_KEY, access);
+  localStorage.setItem(REFRESH_KEY, refresh);
+}
+
+export function clearTokens(): void {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(REFRESH_KEY);
+}
+
+export function getAccessToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function getRefreshToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(REFRESH_KEY);
+}
+
+let refreshInFlight: Promise<string | null> | null = null;
+
+async function refreshAccessToken(): Promise<string | null> {
+  if (refreshInFlight) return refreshInFlight;
+  const rt = getRefreshToken();
+  if (!rt) return null;
+
+  refreshInFlight = (async () => {
+    try {
+      const resp = await fetch(`${getApiBaseUrl()}/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: rt }),
+      });
+      const json = (await resp.json()) as ApiEnvelope<TokenPairResponse>;
+      if (!resp.ok || !json.success) {
+        clearTokens();
+        return null;
+      }
+      saveTokens(json.data.access_token, json.data.refresh_token);
+      return json.data.access_token;
+    } catch {
+      return null;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+
+  return refreshInFlight;
+}
+
+export async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  auth = true,
+): Promise<ApiEnvelope<T>> {
+  const headers = new Headers(options.headers || {});
+  if (!headers.has("Content-Type") && options.body) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (auth) {
+    const token = getAccessToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+  }
+
+  const url = `${getApiBaseUrl()}${path}`;
+  let resp = await fetch(url, { ...options, headers });
+
+  if (resp.status === 401 && auth) {
+    const newAccess = await refreshAccessToken();
+    if (newAccess) {
+      headers.set("Authorization", `Bearer ${newAccess}`);
+      resp = await fetch(url, { ...options, headers });
+    }
+  }
+
+  const parsed = (await resp.json()) as ApiEnvelope<T>;
+  if (!resp.ok || !parsed.success) {
+    throw new Error(parsed.error?.message || `HTTP ${resp.status}`);
+  }
+  return parsed;
+}
+
+export const apiClient = {
+  login: (identifier: string, password: string) =>
+    apiRequest<TokenPairResponse>(
+      "/auth/login",
+      { method: "POST", body: JSON.stringify({ identifier, password }) },
+      false,
+    ),
+  magicLogin: (token: string) =>
+    apiRequest<TokenPairResponse>(
+      "/auth/magic-login",
+      { method: "POST", body: JSON.stringify({ token }) },
+      false,
+    ),
+  telegramMiniAppAuth: (initData: string) =>
+    apiRequest<TokenPairResponse>(
+      "/auth/telegram-miniapp",
+      { method: "POST", body: JSON.stringify({ init_data: initData }) },
+      false,
+    ),
+  logout: () =>
+    apiRequest<{ logged_out: boolean }>("/auth/logout", {
+      method: "POST",
+      body: JSON.stringify({ refresh_token: getRefreshToken() }),
+    }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    apiRequest<{ password_updated: boolean }>("/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    }),
+  getMe: () => apiRequest<UserSummary>("/auth/me"),
+  getAccounts: () => apiRequest<TradingAccount[]>("/accounts"),
+  createAccount: (payload: {
+    broker_name: string;
+    account_number: string;
+    platform: string;
+    currency: string;
+    account_type: string;
+    initial_balance: number;
+  }) =>
+    apiRequest<TradingAccount>("/accounts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  rotateAccountToken: (accountId: string) =>
+    apiRequest<{ account_id: string; ea_api_token: string; ea_api_token_prefix: string }>(
+      `/accounts/${accountId}/rotate-token`,
+      { method: "POST" },
+    ),
+  getNotificationPrefs: () => apiRequest<NotificationPrefs>("/notifications/preferences"),
+  updateNotificationPrefs: (payload: Partial<NotificationPrefs>) =>
+    apiRequest<NotificationPrefs>("/notifications/preferences", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  getDashboardSummary: (accountId?: string | null) => {
+    const qs = accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
+    return apiRequest<DashboardSummary>(`/dashboard/summary${qs}`);
+  },
+  listTrades: (params: Record<string, string | number | undefined>) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "") sp.set(k, String(v));
+    });
+    const qs = sp.toString();
+    return apiRequest<TradeSummary[]>(`/trades${qs ? `?${qs}` : ""}`);
+  },
+  getTradeDetail: (tradeId: string) => apiRequest<TradeDetail>(`/trades/${tradeId}`),
+  patchTradeJournal: (
+    tradeId: string,
+    payload: {
+      htf_bias?: "BULLISH" | "BEARISH" | "NEUTRAL" | null;
+      confidence_pct?: number | null;
+      emotion_before?: string[] | null;
+      sl_reason?: string | null;
+      tp_reason?: string | null;
+      notes_text?: string | null;
+      completed_via?: "WEB" | "TELEGRAM" | "MT_PANEL" | "ANDROID";
+    },
+  ) =>
+    apiRequest<TradeJournalEntry>(`/trades/${tradeId}/journal`, {
+      method: "PATCH",
+      body: JSON.stringify({ ...payload, completed_via: payload.completed_via || "WEB" }),
+    }),
+};
+
+===== FILE: frontend/src/lib/i18n.ts =====
+export type Locale = "fa" | "en";
+
+export const dictionary = {
+  fa: {
+    brand: "EdgePulse AI",
+    subtitle: "ژورنال معاملاتی نهادی",
+    nav: {
+      commandCenter: "مرکز فرماندهی",
+      journal: "ژورنال و فید زنده",
+      settings: "اتصالات و امنیت",
+      quantLab: "آزمایشگاه کوانت",
+      playbook: "پلی‌بوک زنده",
+      aiCopilot: "مربی هوش مصنوعی",
+      propGuard: "محافظ پراپ",
+      arena: "آرنا و گیمیفیکیشن",
+      phaseLock: "فاز ۲–۴",
+    },
+    ws: {
+      connected: "متصل زنده",
+      connecting: "در حال اتصال...",
+      reconnecting: "اتصال مجدد...",
+      disconnected: "آفلاین",
+    },
+    hud: {
+      title: "وضعیت لحظه‌ای تریدر (Trader HUD)",
+      dailyHp: "ظرفیت ریسک روزانه (HP)",
+      tiltMeter: "گیج تیلت",
+      calibration: "فاز کالیبراسیون DNA",
+      hardLockActive: "قفل سخت فعال",
+      hardLockArmed: "محافظ ریسک آماده",
+      streak: "استریک دیسیپلین",
+      xp: "امتیاز فرآیند",
+      allAccounts: "همه حساب‌ها",
+    },
+    kpi: {
+      totalTrades: "کل معاملات",
+      openTrades: "معاملات باز",
+      winRate: "نرخ برد",
+      netPnl: "سود/زیان خالص",
+      profitFactor: "فاکتور سود",
+      expectancy: "امید ریاضی (R)",
+      discipline: "میانگین دیسیپلین",
+      connectedEa: "حساب‌های متصل EA",
+    },
+    wizard: {
+      title: "حساب شما آماده ثبت خودکار معاملات است",
+      desc: "هنوز هیچ معامله‌ای از متاتریدر دریافت نشده است. ربات EdgePulse Bridge را زیر ۳۰ ثانیه متصل کنید یا تاریخچه معاملات را ایمپورت نمایید.",
+      step1Title: "۱. کپی کلید EA API Token",
+      step1Desc: "از صفحه اتصالات یا پیام تلگرام خود، کلید ep_live_... را کپی کنید.",
+      step2Title: "۲. فعال‌سازی WebRequest در MT4/MT5",
+      step2Desc: "در مسیر Tools → Options → Expert Advisors آدرس https://journal.samogroup.company را مجاز کنید.",
+      step3Title: "۳. اجرا روی چارت و Import History",
+      step3Desc: "اکسپرت EdgePulse_Bridge را روی چارت بگذارید تا معاملات زنده و کندل‌ها همگام شوند.",
+      goSettings: "مدیریت حساب و دریافت توکن",
+    },
+    journal: {
+      title: "ژورنال معاملاتی و فید زنده",
+      filtersSymbol: "نماد (مثلاً EURUSD)",
+      allStatuses: "همه وضعیت‌ها",
+      allDirections: "همه جهات",
+      symbol: "نماد",
+      direction: "جهت",
+      status: "وضعیت",
+      entryExit: "ورود / خروج",
+      rrTriple: "R:R (طراحی / واقعی / سقف)",
+      mfeMae: "MFE / MAE (پیپ)",
+      pnl: "سود خالص",
+      syncBadge: "وضعیت ژورنال",
+      synced: "ثبت‌شده",
+      pendingJournal: "نیازمند تکمیل",
+      empty: "هیچ معامله‌ای مطابق فیلتر یافت نشد.",
+      drawerTitle: "جزئیات کامل معامله",
+      interventions: "تایم‌لاین مداخلات حین معامله",
+      noInterventions: "بدون دستکاری (Set & Forget)",
+      screenshots: "اسکرین‌شات‌های چندتایم‌فریمی",
+      noMedia: "هنوز تصویری برای این معامله آپلود نشده است.",
+      quickJournal: "ثبت سریع ژورنال (سینک لحظه‌ای با تلگرام)",
+      htfBias: "بایاس تایم بالا (HTF)",
+      confidence: "درصد اطمینان",
+      emotionBefore: "احساس پیش از ورود",
+      slReason: "منطق حد ضرر (SL)",
+      tpReason: "منطق حد سود (TP)",
+      notes: "یادداشت تحلیلی",
+      saveJournal: "ذخیره و همگام‌سازی",
+      saving: "در حال ذخیره...",
+      savedMsg: "با موفقیت ذخیره و با تلگرام سینک شد",
+    },
+    settings: {
+      title: "اتصالات متاتریدر، امنیت و مرکز اعلان‌ها",
+      accountsTitle: "حساب‌های معاملاتی و کلید EA",
+      createAccount: "افزودن حساب جدید",
+      broker: "نام بروکر",
+      accountNo: "شماره حساب",
+      platform: "پلتفرم",
+      rotateToken: "ساخت توکن جدید",
+      tokenPrefix: "پیشوند توکن",
+      newTokenWarning: "این کلید فقط یک‌بار نمایش داده می‌شود؛ اکنون کپی کنید:",
+      copy: "کپی",
+      copied: "کپی شد",
+      passwordTitle: "تغییر رمز عبور حساب",
+      currentPassword: "رمز عبور فعلی",
+      newPassword: "رمز عبور جدید (حداقل ۸ کاراکتر)",
+      updatePassword: "به‌روزرسانی رمز عبور",
+      notifTitle: "مرکز اعلان‌ها و کنترل اسکالپر",
+      riskChannels: "کانال‌های هشدار ریسک",
+      qnaChannels: "کانال‌های پرسش ژورنال",
+      debriefChannels: "کانال‌های مرور روزانه/هفتگی",
+      scalperThrottle: "فیلتر ضداسپم اسکالپر (>۳ معامله در ۱۵ دقیقه)",
+      savePrefs: "ذخیره تنظیمات اعلان",
+    },
+    auth: {
+      loginTitle: "ورود به EdgePulse AI",
+      loginSubtitle: "نام کاربری یا شماره موبایل تاییدشده تلگرام را وارد کنید",
+      identifier: "نام کاربری یا شماره تماس",
+      password: "رمز عبور",
+      signIn: "ورود امن",
+      telegramHint: "حساب ندارید؟ از طریق ربات تلگرام با دکمه اشتراک شماره تماس ثبت‌نام کنید.",
+      magicLoggingIn: "در حال اعتبارسنجی لینک ورود یک‌کلیکی تلگرام...",
+      magicFailed: "لینک ورود نامعتبر یا منقضی شده است.",
+      backToLogin: "بازگشت به صفحه ورود",
+      logout: "خروج",
+    },
+    miniapp: {
+      title: "مینی‌اپ ژورنال زنده",
+      authenticating: "در حال احراز هویت امن تلگرام...",
+      fallbackNotice: "لطفاً مینی‌اپ را از داخل ربات تلگرام باز کنید یا از پنل وب وارد شوید.",
+    },
+  },
+  en: {
+    brand: "EdgePulse AI",
+    subtitle: "Institutional Trading Journal",
+    nav: {
+      commandCenter: "Command Center",
+      journal: "Trade Journal & Feed",
+      settings: "Integrations & Security",
+      quantLab: "Quant Lab",
+      playbook: "Living Playbook",
+      aiCopilot: "AI Co-Pilot",
+      propGuard: "Risk & Prop Guard",
+      arena: "Arena",
+      phaseLock: "Phase 2–4",
+    },
+    ws: {
+      connected: "Live Sync",
+      connecting: "Connecting...",
+      reconnecting: "Reconnecting...",
+      disconnected: "Offline",
+    },
+    hud: {
+      title: "Trader HUD",
+      dailyHp: "Daily Risk HP",
+      tiltMeter: "Tilt Meter",
+      calibration: "DNA Calibration",
+      hardLockActive: "HARD LOCK ACTIVE",
+      hardLockArmed: "Prop Guard Armed",
+      streak: "Discipline Streak",
+      xp: "Process XP",
+      allAccounts: "All Accounts",
+    },
+    kpi: {
+      totalTrades: "Total Trades",
+      openTrades: "Open Trades",
+      winRate: "Win Rate",
+      netPnl: "Net PnL",
+      profitFactor: "Profit Factor",
+      expectancy: "Expectancy (R)",
+      discipline: "Avg Discipline",
+      connectedEa: "Connected EAs",
+    },
+    wizard: {
+      title: "Your Account Is Ready for Automated Telemetry",
+      desc: "No trades have arrived from MetaTrader yet. Connect EdgePulse Bridge in under 30 seconds or click Import History on your chart.",
+      step1Title: "1. Copy EA API Token",
+      step1Desc: "Copy your ep_live_... token from Settings or your Telegram welcome card.",
+      step2Title: "2. Enable WebRequest in MT4/MT5",
+      step2Desc: "Under Tools → Options → Expert Advisors, allow https://journal.samogroup.company.",
+      step3Title: "3. Attach EA & Import History",
+      step3Desc: "Attach EdgePulse_Bridge to any chart to stream live trades, ticks, and screenshots.",
+      goSettings: "Open Integrations & Tokens",
+    },
+    journal: {
+      title: "Trade Journal & Live Feed",
+      filtersSymbol: "Symbol (e.g. EURUSD)",
+      allStatuses: "All Statuses",
+      allDirections: "All Directions",
+      symbol: "Symbol",
+      direction: "Side",
+      status: "Status",
+      entryExit: "Entry / Exit",
+      rrTriple: "R:R (Plan / Real / Max)",
+      mfeMae: "MFE / MAE (pips)",
+      pnl: "Net PnL",
+      syncBadge: "Journal",
+      synced: "Completed",
+      pendingJournal: "Pending Review",
+      empty: "No trades found matching current filters.",
+      drawerTitle: "Trade Inspection & Journal",
+      interventions: "In-Trade Interventions Timeline",
+      noInterventions: "Pure Set & Forget (no manual edits)",
+      screenshots: "Multi-Timeframe Screenshots",
+      noMedia: "No screenshots uploaded for this trade yet.",
+      quickJournal: "Quick Journal (Bi-Directional Telegram Sync)",
+      htfBias: "HTF Bias",
+      confidence: "Confidence %",
+      emotionBefore: "Pre-Entry Emotion",
+      slReason: "Stop-Loss Logic",
+      tpReason: "Take-Profit Logic",
+      notes: "Execution Notes",
+      saveJournal: "Save & Sync",
+      saving: "Saving...",
+      savedMsg: "Saved & synced live with Telegram",
+    },
+    settings: {
+      title: "Integrations, Security & Notification Hub",
+      accountsTitle: "Trading Accounts & EA API Tokens",
+      createAccount: "Add Trading Account",
+      broker: "Broker Name",
+      accountNo: "Account Number",
+      platform: "Platform",
+      rotateToken: "Rotate Token",
+      tokenPrefix: "Token Prefix",
+      newTokenWarning: "Shown once only — copy this EA API Token now:",
+      copy: "Copy",
+      copied: "Copied",
+      passwordTitle: "Change Account Password",
+      currentPassword: "Current Password",
+      newPassword: "New Password (min 8 chars)",
+      updatePassword: "Update Password",
+      notifTitle: "Notification Hub & Scalper Throttling",
+      riskChannels: "Risk Alert Channels",
+      qnaChannels: "Trade Q&A Channels",
+      debriefChannels: "Daily/Weekly Debrief Channels",
+      scalperThrottle: "Smart Scalper Throttling (>3 trades in 15m)",
+      savePrefs: "Save Preferences",
+    },
+    auth: {
+      loginTitle: "Sign in to EdgePulse AI",
+      loginSubtitle: "Enter your username or verified Telegram E.164 phone",
+      identifier: "Username or Phone",
+      password: "Password",
+      signIn: "Sign In",
+      telegramHint: "No account yet? Start the Telegram bot and tap Share Contact to register.",
+      magicLoggingIn: "Verifying your Telegram Magic Login link...",
+      magicFailed: "Magic login link is invalid or expired.",
+      backToLogin: "Back to Login",
+      logout: "Sign Out",
+    },
+    miniapp: {
+      title: "Live Mini App Journal",
+      authenticating: "Authenticating via Telegram WebApp HMAC...",
+      fallbackNotice: "Open this Mini App from the Telegram bot or sign in on the Web App.",
+    },
+  },
+} as const;
+
+===== FILE: frontend/src/lib/utils.ts =====
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+
+export function formatMoney(val: string | number | null | undefined, currency = "USD"): string {
+  if (val === null || val === undefined || val === "") return "—";
+  const num = typeof val === "string" ? Number(val) : val;
+  if (Number.isNaN(num)) return "—";
+  const sign = num > 0 ? "+" : "";
+  return `${sign}${num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
+}
+
+export function formatR(val: string | number | null | undefined): string {
+  if (val === null || val === undefined || val === "") return "—";
+  const num = typeof val === "string" ? Number(val) : val;
+  if (Number.isNaN(num)) return "—";
+  const sign = num > 0 ? "+" : "";
+  return `${sign}${num.toFixed(2)}R`;
+}
+
+export function formatPrice(val: string | number | null | undefined): string {
+  if (val === null || val === undefined || val === "") return "—";
+  const num = typeof val === "string" ? Number(val) : val;
+  if (Number.isNaN(num)) return "—";
+  return num.toFixed(num > 100 ? 2 : 5);
+}
+
+export function formatDateTime(iso: string | null | undefined, locale: "fa" | "en"): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString(locale === "fa" ? "fa-IR" : "en-US", {
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+===== FILE: frontend/src/lib/ws.ts =====
+"use client";
+
+import { getAccessToken, getWsBaseUrl } from "@/lib/api";
+import { useAppStore } from "@/stores/appStore";
+
+export class EdgePulseWsClient {
+  private ws: WebSocket | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private attempt = 0;
+  private stopped = false;
+
+  start(): void {
+    this.stopped = false;
+    this.connect();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.pingTimer = null;
+    this.reconnectTimer = null;
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+    useAppStore.getState().setWsStatus("disconnected");
+  }
+
+  private connect(): void {
+    if (this.stopped || typeof window === "undefined") return;
+    const token = getAccessToken();
+    if (!token) {
+      useAppStore.getState().setWsStatus("disconnected");
+      return;
+    }
+
+    useAppStore.getState().setWsStatus(this.attempt > 0 ? "reconnecting" : "connecting");
+    const wsUrl = `${getWsBaseUrl()}/stream?token=${encodeURIComponent(token)}`;
+    const socket = new WebSocket(wsUrl);
+    this.ws = socket;
+
+    socket.onopen = () => {
+      this.attempt = 0;
+      useAppStore.getState().setWsStatus("connected");
+      if (this.pingTimer) clearInterval(this.pingTimer);
+      this.pingTimer = setInterval(() => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: "ping" }));
+        }
+      }, 25000);
+    };
+
+    socket.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data as string) as {
+          type?: string;
+          payload?: Record<string, unknown>;
+        };
+        if (
+          msg.type &&
+          msg.type !== "connected" &&
+          msg.type !== "pong"
+        ) {
+          useAppStore.getState().handleRealtimeEvent(msg.type, msg.payload || {});
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+
+    socket.onclose = () => {
+      if (this.pingTimer) clearInterval(this.pingTimer);
+      this.pingTimer = null;
+      if (!this.stopped) {
+        this.attempt = Math.min(4, this.attempt + 1);
+        const delayMs = Math.min(15000, 1000 * 2 ** this.attempt);
+        useAppStore.getState().setWsStatus("reconnecting");
+        this.reconnectTimer = setTimeout(() => this.connect(), delayMs);
+      }
+    };
+
+    socket.onerror = () => {
+      socket.close();
+    };
+  }
+}
+
+export const wsClient = new EdgePulseWsClient();
+
+===== FILE: frontend/src/stores/appStore.ts =====
+"use client";
+
+import { create } from "zustand";
+
+import {
+  apiClient,
+  clearTokens,
+  DashboardSummary,
+  getAccessToken,
+  saveTokens,
+  TradeSummary,
+  TradingAccount,
+  UserSummary,
+} from "@/lib/api";
+import type { Locale } from "@/lib/i18n";
+
+export type WsStatus = "connecting" | "connected" | "reconnecting" | "disconnected";
+
+interface AppState {
+  locale: Locale;
+  user: UserSummary | null;
+  authChecked: boolean;
+  wsStatus: WsStatus;
+  accounts: TradingAccount[];
+  selectedAccountId: string | null;
+  summary: DashboardSummary | null;
+  trades: TradeSummary[];
+  loadingData: boolean;
+  lastEventAt: number;
+  setLocale: (locale: Locale) => void;
+  setWsStatus: (status: WsStatus) => void;
+  setSession: (access: string, refresh: string, user: UserSummary) => void;
+  setSelectedAccountId: (accountId: string | null) => void;
+  hydrateAuth: () => Promise<boolean>;
+  refreshDashboard: () => Promise<void>;
+  logout: () => Promise<void>;
+  handleRealtimeEvent: (eventType: string, payload: Record<string, unknown>) => void;
+}
+
+export const useAppStore = create<AppState>((set, get) => ({
+  locale: "fa",
+  user: null,
+  authChecked: false,
+  wsStatus: "disconnected",
+  accounts: [],
+  selectedAccountId: null,
+  summary: null,
+  trades: [],
+  loadingData: false,
+  lastEventAt: 0,
+
+  setLocale: (locale) => {
+    if (typeof window !== "undefined") {
+      localStorage.setItem("ep_locale", locale);
+      document.documentElement.lang = locale;
+      document.documentElement.dir = locale === "fa" ? "rtl" : "ltr";
+    }
+    set({ locale });
+  },
+
+  setWsStatus: (wsStatus) => set({ wsStatus }),
+
+  setSession: (access, refresh, user) => {
+    saveTokens(access, refresh);
+    set({ user, authChecked: true });
+  },
+
+  setSelectedAccountId: (selectedAccountId) => {
+    set({ selectedAccountId });
+    void get().refreshDashboard();
+  },
+
+  hydrateAuth: async () => {
+    if (typeof window !== "undefined") {
+      const savedLocale = localStorage.getItem("ep_locale");
+      if (savedLocale === "en" || savedLocale === "fa") {
+        get().setLocale(savedLocale);
+      } else {
+        get().setLocale("fa");
+      }
+    }
+
+    const token = getAccessToken();
+    if (!token) {
+      set({ user: null, authChecked: true });
+      return false;
+    }
+
+    try {
+      const me = await apiClient.getMe();
+      set({ user: me.data, authChecked: true });
+      await get().refreshDashboard();
+      return true;
+    } catch {
+      clearTokens();
+      set({ user: null, authChecked: true });
+      return false;
+    }
+  },
+
+  refreshDashboard: async () => {
+    const { selectedAccountId, user } = get();
+    if (!user) return;
+    set({ loadingData: true });
+    try {
+      const [acctResp, sumResp, tradesResp] = await Promise.all([
+        apiClient.getAccounts(),
+        apiClient.getDashboardSummary(selectedAccountId),
+        apiClient.listTrades({
+          account_id: selectedAccountId || undefined,
+          limit: 20,
+        }),
+      ]);
+      set({
+        accounts: acctResp.data,
+        summary: sumResp.data,
+        trades: tradesResp.data,
+        loadingData: false,
+      });
+    } catch {
+      set({ loadingData: false });
+    }
+  },
+
+  logout: async () => {
+    try {
+      await apiClient.logout();
+    } catch {
+      // ignore logout transport failures
+    }
+    clearTokens();
+    set({
+      user: null,
+      accounts: [],
+      summary: null,
+      trades: [],
+      wsStatus: "disconnected",
+    });
+  },
+
+  handleRealtimeEvent: (_eventType, _payload) => {
+    set({ lastEventAt: Date.now() });
+    void get().refreshDashboard();
+  },
+}));
+
+===== FILE: frontend/tailwind.config.ts =====
+import type { Config } from "tailwindcss";
+
+const config: Config = {
+  darkMode: ["class"],
+  content: [
+    "./src/pages/**/*.{js,ts,jsx,tsx,mdx}",
+    "./src/components/**/*.{js,ts,jsx,tsx,mdx}",
+    "./src/app/**/*.{js,ts,jsx,tsx,mdx}",
+  ],
+  theme: {
+    extend: {
+      colors: {
+        canvas: "#090D16",
+        surface: "#111827",
+        borderSubtle: "#1E293B",
+        emeraldAccent: "#10B981",
+        crimsonAccent: "#EF4444",
+        amberAccent: "#F59E0B",
+        cyanAccent: "#06B6D4",
+      },
+      fontFamily: {
+        sans: ["Vazirmatn", "Inter", "system-ui", "sans-serif"],
+        en: ["Inter", "system-ui", "sans-serif"],
+        fa: ["Vazirmatn", "system-ui", "sans-serif"],
+        mono: ["JetBrains Mono", "ui-monospace", "monospace"],
+      },
+    },
+  },
+  plugins: [],
+};
+
+export default config;
+
+===== FILE: frontend/tsconfig.json =====
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": false,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "preserve",
+    "incremental": true,
+    "plugins": [{ "name": "next" }],
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  },
+  "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
+  "exclude": ["node_modules"]
+}

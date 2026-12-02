@@ -1,0 +1,315 @@
+import re
+import secrets
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from fastapi import APIRouter, Depends, status
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_db, verify_bot_internal_access
+from app.core.config import Settings, get_settings
+from app.core.responses import AppError, api_success
+from app.core.security import (
+    generate_ea_token,
+    generate_strong_password,
+    hash_ea_token,
+    hash_password,
+    hash_token,
+    normalize_e164_phone,
+)
+from app.models.ai_gamification import (
+    GamificationProfile,
+    RiskAndPropProfile,
+    TraderDnaProfile,
+)
+from app.models.trading import Trade, TradingAccount
+from app.models.user import AuthToken, NotificationPreference, User
+from app.schemas.auth import InternalTelegramRegisterRequest
+
+router = APIRouter(prefix="/internal", tags=["Internal"])
+
+
+def _sanitize_username_base(raw: str | None, tg_id: int) -> str:
+    if raw:
+        cleaned = re.sub(r"[^a-zA-Z0-9_]", "", raw.lower())
+        if len(cleaned) >= 3:
+            return cleaned[:20]
+    return f"trader_{str(tg_id)[-6:]}"
+
+
+async def _generate_unique_username(
+    db: AsyncSession,
+    preferred: str | None,
+    tg_id: int,
+) -> str:
+    base = _sanitize_username_base(preferred, tg_id)
+    for attempt in range(10):
+        candidate = base if attempt == 0 else f"{base}_{secrets.token_hex(2)}"
+        existing = (
+            await db.execute(select(User.id).where(User.username == candidate))
+        ).scalar_one_or_none()
+        if existing is None:
+            return candidate
+    return f"ep_{secrets.token_hex(5)}"
+
+
+async def _create_magic_login_link(
+    db: AsyncSession,
+    user: User,
+    settings: Settings,
+) -> tuple[str, datetime]:
+    raw_magic = secrets.token_urlsafe(36)
+    magic_hash = hash_token(raw_magic, settings.JWT_SECRET_KEY)
+    expires_at = datetime.now(timezone.utc) + timedelta(
+        minutes=settings.MAGIC_LOGIN_EXPIRE_MINUTES
+    )
+    db.add(
+        AuthToken(
+            user_id=user.id,
+            token_type="magic_login",
+            token_hash=magic_hash,
+            expires_at=expires_at,
+            device_info={"source": "telegram_bot"},
+        )
+    )
+    domain = settings.APP_DOMAIN.rstrip("/")
+    return f"{domain}/auth/magic?token={raw_magic}", expires_at
+
+
+@router.post(
+    "/telegram/register-contact",
+    dependencies=[Depends(verify_bot_internal_access)],
+)
+async def register_telegram_contact(
+    body: InternalTelegramRegisterRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    if body.contact_user_id != body.telegram_id:
+        raise AppError(
+            code="CONTACT_SPOOF_DETECTED",
+            message="Shared contact user_id does not match sender telegram_id",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+
+    try:
+        e164_phone = normalize_e164_phone(body.phone_number)
+    except ValueError as exc:
+        raise AppError(
+            code="INVALID_PHONE_NUMBER",
+            message=str(exc),
+            status_code=status.HTTP_400_BAD_REQUEST,
+        ) from exc
+
+    existing_user = (
+        await db.execute(select(User).where(User.telegram_id == body.telegram_id))
+    ).scalar_one_or_none()
+
+    if existing_user is not None:
+        acct = (
+            await db.execute(
+                select(TradingAccount)
+                .where(TradingAccount.user_id == existing_user.id)
+                .order_by(TradingAccount.created_at.asc())
+            )
+        ).scalars().first()
+
+        magic_url, magic_exp = await _create_magic_login_link(db, existing_user, settings)
+        await db.commit()
+        domain = settings.APP_DOMAIN.rstrip("/")
+        return api_success(
+            data={
+                "already_registered": True,
+                "user_id": str(existing_user.id),
+                "username": existing_user.username,
+                "phone_number": existing_user.phone_number,
+                "temporary_password": None,
+                "account_id": str(acct.id) if acct else None,
+                "ea_api_token": None,
+                "ea_api_token_prefix": acct.ea_api_token_prefix if acct else None,
+                "magic_login_url": magic_url,
+                "magic_login_expires_at": magic_exp.isoformat(),
+                "miniapp_url": f"{domain}/miniapp",
+            }
+        )
+
+    phone_owner = (
+        await db.execute(select(User).where(User.phone_number == e164_phone))
+    ).scalar_one_or_none()
+    if phone_owner is not None:
+        raise AppError(
+            code="PHONE_ALREADY_REGISTERED",
+            message="This phone number is already linked to another Telegram account",
+            status_code=status.HTTP_409_CONFLICT,
+        )
+
+    username = await _generate_unique_username(db, body.telegram_username, body.telegram_id)
+    raw_password = generate_strong_password(12)
+    raw_ea_token, ea_prefix = generate_ea_token()
+
+    user = User(
+        telegram_id=body.telegram_id,
+        phone_number=e164_phone,
+        phone_verified_via_contact=True,
+        username=username,
+        password_hash=hash_password(raw_password),
+        full_name=body.full_name,
+        locale=body.locale,
+        timezone="Asia/Tehran" if body.locale == "fa" else "UTC",
+        role="trader",
+        is_active=True,
+    )
+    db.add(user)
+    await db.flush()
+
+    account = TradingAccount(
+        user_id=user.id,
+        broker_name="MetaTrader",
+        account_number="PENDING",
+        platform="MT5",
+        currency="USD",
+        account_type="personal",
+        ea_api_token_hash=hash_ea_token(raw_ea_token, settings.EA_TOKEN_PEPPER),
+        ea_api_token_prefix=ea_prefix,
+        initial_balance=Decimal("0.00"),
+        current_balance=Decimal("0.00"),
+        current_equity=Decimal("0.00"),
+    )
+    db.add(account)
+    await db.flush()
+
+    db.add(
+        RiskAndPropProfile(
+            account_id=account.id,
+            daily_loss_limit_pct=Decimal("5.00"),
+            max_total_dd_pct=Decimal("10.00"),
+            max_risk_per_trade_pct=Decimal("1.00"),
+        )
+    )
+    db.add(
+        NotificationPreference(
+            user_id=user.id,
+            risk_alerts_channels=["TELEGRAM", "WEB", "MT_PANEL"],
+            trade_qna_channels=["TELEGRAM", "WEB"],
+            debrief_channels=["TELEGRAM", "WEB"],
+            scalper_throttle_enabled=True,
+            throttle_window_mins=15,
+            throttle_max_trades=3,
+            fcm_device_tokens=[],
+        )
+    )
+    db.add(
+        GamificationProfile(
+            user_id=user.id,
+            total_xp=0,
+            level_rank="Rookie",
+            tilt_meter_score=0,
+            daily_hp_remaining_pct=Decimal("100.00"),
+            league_tier="Bronze",
+        )
+    )
+    db.add(
+        TraderDnaProfile(
+            user_id=user.id,
+            calibration_stage=0,
+            total_tracked_trades=0,
+            calibration_progress_pct=Decimal("0.00"),
+            tone_preference="balanced",
+        )
+    )
+
+    magic_url, magic_exp = await _create_magic_login_link(db, user, settings)
+    await db.commit()
+
+    domain = settings.APP_DOMAIN.rstrip("/")
+    return api_success(
+        status_code=status.HTTP_201_CREATED,
+        data={
+            "already_registered": False,
+            "user_id": str(user.id),
+            "username": user.username,
+            "phone_number": user.phone_number,
+            "temporary_password": raw_password,
+            "account_id": str(account.id),
+            "ea_api_token": raw_ea_token,
+            "ea_api_token_prefix": ea_prefix,
+            "magic_login_url": magic_url,
+            "magic_login_expires_at": magic_exp.isoformat(),
+            "miniapp_url": f"{domain}/miniapp",
+        },
+    )
+
+
+@router.get(
+    "/telegram/user/{telegram_id}/status",
+    dependencies=[Depends(verify_bot_internal_access)],
+)
+async def get_telegram_user_status(
+    telegram_id: int,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    user = (
+        await db.execute(select(User).where(User.telegram_id == telegram_id))
+    ).scalar_one_or_none()
+    if user is None:
+        return api_success(data={"registered": False})
+
+    accounts = (
+        await db.execute(
+            select(TradingAccount)
+            .where(TradingAccount.user_id == user.id)
+            .order_by(TradingAccount.created_at.asc())
+        )
+    ).scalars().all()
+    open_trades_count = int(
+        (
+            await db.execute(
+                select(func.count(Trade.id)).where(
+                    Trade.user_id == user.id,
+                    Trade.status == "OPEN",
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    total_trades_count = int(
+        (
+            await db.execute(
+                select(func.count(Trade.id)).where(Trade.user_id == user.id)
+            )
+        ).scalar()
+        or 0
+    )
+    magic_url, magic_exp = await _create_magic_login_link(db, user, settings)
+    await db.commit()
+    domain = settings.APP_DOMAIN.rstrip("/")
+
+    return api_success(
+        data={
+            "registered": True,
+            "user_id": str(user.id),
+            "username": user.username,
+            "phone_number": user.phone_number,
+            "magic_login_url": magic_url,
+            "magic_login_expires_at": magic_exp.isoformat(),
+            "miniapp_url": f"{domain}/miniapp",
+            "open_trades_count": open_trades_count,
+            "total_trades_count": total_trades_count,
+            "accounts": [
+                {
+                    "id": str(a.id),
+                    "broker_name": a.broker_name,
+                    "account_number": a.account_number,
+                    "platform": a.platform,
+                    "ea_api_token_prefix": a.ea_api_token_prefix,
+                    "current_balance": float(a.current_balance),
+                    "current_equity": float(a.current_equity),
+                    "last_heartbeat_at": a.last_heartbeat_at.isoformat() if a.last_heartbeat_at else None,
+                    "is_hard_locked": a.is_hard_locked,
+                }
+                for a in accounts
+            ],
+        }
+    )

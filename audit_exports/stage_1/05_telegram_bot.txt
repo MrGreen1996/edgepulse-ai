@@ -1,0 +1,814 @@
+===== FILE: telegram-bot/bot/__init__.py =====
+"""EdgePulse AI Telegram Bot Package."""
+
+===== FILE: telegram-bot/bot/config.py =====
+import hashlib
+import hmac
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import urlparse
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+ENV_FILE = PROJECT_ROOT / ".env"
+
+
+def normalize_redis_url(url: str) -> str:
+    cleaned = url.strip()
+    if cleaned.startswith("redis://"):
+        parsed = urlparse(cleaned)
+        if parsed.hostname and "upstash.io" in parsed.hostname.lower():
+            return "rediss://" + cleaned[len("redis://"):]
+    return cleaned
+
+
+class BotSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(ENV_FILE) if ENV_FILE.exists() else None,
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=True,
+    )
+
+    APP_DOMAIN: str = "https://journal.samogroup.company"
+    BACKEND_PORT: int = 8020
+    REDIS_URL: str = "redis://127.0.0.1:6379/0"
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_BOT_USERNAME: str = "Edge_Pulse_AI_bot"
+    EA_TOKEN_PEPPER: str = "dev-only-ea-pepper-change-me-in-production-64chars"
+
+    @property
+    def redis_tls_url(self) -> str:
+        return normalize_redis_url(self.REDIS_URL)
+
+    @property
+    def internal_api_base_url(self) -> str:
+        return f"http://127.0.0.1:{self.BACKEND_PORT}/api/v1"
+
+    @property
+    def miniapp_url(self) -> str:
+        return f"{self.APP_DOMAIN.rstrip('/')}/miniapp"
+
+    @property
+    def internal_secret(self) -> str:
+        msg = f"edgepulse-internal-tg:{self.TELEGRAM_BOT_TOKEN}".encode("utf-8")
+        return hmac.new(
+            self.EA_TOKEN_PEPPER.encode("utf-8"),
+            msg,
+            hashlib.sha256,
+        ).hexdigest()
+
+
+@lru_cache
+def get_bot_settings() -> BotSettings:
+    return BotSettings()
+
+===== FILE: telegram-bot/bot/handlers/__init__.py =====
+"""Aiogram 3 message and callback handlers."""
+
+===== FILE: telegram-bot/bot/handlers/commands.py =====
+import html
+
+from aiogram import Router
+from aiogram.enums import ParseMode
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
+
+from bot.config import get_bot_settings
+from bot.keyboards.onboarding import share_contact_keyboard, welcome_inline_keyboard
+from bot.services.api_client import BackendApiClient
+from bot.states import OnboardingStates
+
+router = Router(name="commands")
+
+
+@router.message(Command("webapp"))
+async def cmd_webapp(message: Message) -> None:
+    settings = get_bot_settings()
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📊 باز کردن مینی‌اپ ژورنال",
+                    web_app=WebAppInfo(url=settings.miniapp_url),
+                )
+            ]
+        ]
+    )
+    await message.answer(
+        text="📱 برای مشاهده زنده معاملات و ثبت سریع ژورنال، مینی‌اپ زیر را باز کنید:",
+        reply_markup=kb,
+    )
+
+
+@router.message(Command("account", "status"))
+async def cmd_account_status(
+    message: Message,
+    state: FSMContext,
+    api_client: BackendApiClient | None = None,
+) -> None:
+    if message.from_user is None:
+        return
+    client = api_client or BackendApiClient()
+    data = await client.get_user_status(message.from_user.id)
+    if not data.get("registered"):
+        await state.set_state(OnboardingStates.awaiting_contact)
+        await message.answer(
+            text="⚠️ هنوز ثبت‌نام نکرده‌اید. لطفاً شماره تماس خود را از دکمه زیر به اشتراک بگذارید:",
+            reply_markup=share_contact_keyboard(),
+        )
+        return
+
+    accounts = data.get("accounts") or []
+    lines = [
+        f"👤 <b>وضعیت حساب کاربری EdgePulse AI</b>",
+        f"• نام کاربری: <code>{html.escape(str(data.get('username', '')))}</code>",
+        f"• کل معاملات ثبت‌شده: <b>{data.get('total_trades_count', 0)}</b> (باز: <b>{data.get('open_trades_count', 0)}</b>)",
+        "",
+        "🏦 <b>حساب‌های معاملاتی متصل:</b>",
+    ]
+    for acc in accounts:
+        hb = acc.get("last_heartbeat_at")
+        conn_icon = "🟢 متصل" if hb else "🟡 در انتظار اتصال EA"
+        lock_badge = " 🔒 <b>قفل سخت فعال</b>" if acc.get("is_hard_locked") else ""
+        lines.append(
+            f"• <b>{html.escape(str(acc.get('broker_name', '-')))}</b> "
+            f"(<code>{html.escape(str(acc.get('account_number', '-')))}</code> | {acc.get('platform')})\n"
+            f"  بالانس: <code>{acc.get('current_balance', 0)}</code> | اکوییتی: <code>{acc.get('current_equity', 0)}</code>\n"
+            f"  وضعیت: {conn_icon}{lock_badge} | پیشوند توکن: <code>{acc.get('ea_api_token_prefix', '')}...</code>"
+        )
+
+    await message.answer(
+        text="\n".join(lines),
+        parse_mode=ParseMode.HTML,
+        reply_markup=welcome_inline_keyboard(
+            magic_url=data["magic_login_url"],
+            miniapp_url=data["miniapp_url"],
+        ),
+    )
+
+===== FILE: telegram-bot/bot/handlers/journal_callbacks.py =====
+import logging
+from uuid import UUID
+
+from aiogram import F, Router
+from aiogram.enums import ParseMode
+from aiogram.types import CallbackQuery
+
+from bot.services.api_client import BackendApiClient
+
+logger = logging.getLogger(__name__)
+router = Router(name="journal_callbacks")
+
+
+@router.callback_query(F.data.startswith("jr:"))
+async def handle_quick_journal_callback(
+    callback: CallbackQuery,
+    api_client: BackendApiClient | None = None,
+) -> None:
+    if callback.data is None or callback.from_user is None:
+        return
+
+    parts = callback.data.split(":")
+    if len(parts) != 4:
+        await callback.answer("داده نامعتبر", show_alert=False)
+        return
+
+    _, trade_hex, field_code, value = parts
+    try:
+        trade_id = str(UUID(hex=trade_hex))
+    except ValueError:
+        await callback.answer("شناسه معامله نامعتبر", show_alert=False)
+        return
+
+    patch_payload: dict = {}
+    label = ""
+    if field_code == "h" and value in ("BULLISH", "BEARISH", "NEUTRAL"):
+        patch_payload["htf_bias"] = value
+        label = f"بایاس HTF: {value}"
+    elif field_code == "c" and value.isdigit():
+        patch_payload["confidence_pct"] = int(value)
+        label = f"اطمینان: {value}٪"
+    elif field_code == "e":
+        patch_payload["emotion_before"] = [value]
+        label = f"حس لحظه‌ای: {value}"
+    else:
+        await callback.answer("گزینه نامعتبر", show_alert=False)
+        return
+
+    client = api_client or BackendApiClient()
+    try:
+        await client.patch_trade_journal(
+            telegram_id=callback.from_user.id,
+            trade_id=trade_id,
+            patch_payload=patch_payload,
+        )
+    except Exception as exc:
+        logger.error("Failed patching journal from callback: %s", exc)
+        await callback.answer("❌ خطا در ثبت ژورنال", show_alert=True)
+        return
+
+    await callback.answer(f"✅ {label} ثبت و با وب سینک شد", show_alert=False)
+    if callback.message is not None and hasattr(callback.message, "text"):
+        current_text = callback.message.html_text or callback.message.text or ""
+        sync_line = f"\n✅ <b>ثبت‌شده در تلگرام:</b> {label}"
+        if sync_line not in current_text:
+            try:
+                await callback.message.edit_text(
+                    text=current_text + sync_line,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=callback.message.reply_markup,
+                )
+            except Exception:
+                pass
+
+===== FILE: telegram-bot/bot/handlers/onboarding.py =====
+import html
+import logging
+
+from aiogram import F, Router
+from aiogram.enums import ParseMode
+from aiogram.filters import CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.types import Message, ReplyKeyboardRemove
+
+from bot.config import get_bot_settings
+from bot.keyboards.onboarding import (
+    share_contact_keyboard,
+    welcome_inline_keyboard,
+)
+from bot.services.api_client import BackendApiClient
+from bot.states import OnboardingStates
+
+logger = logging.getLogger(__name__)
+router = Router(name="onboarding")
+
+
+def _format_welcome_card(reg_data: dict) -> str:
+    username = html.escape(str(reg_data.get("username", "")))
+    if reg_data.get("already_registered"):
+        prefix = html.escape(str(reg_data.get("ea_api_token_prefix") or ""))
+        return (
+            f"👋 <b>خوش برگشتید به EdgePulse AI</b>\n\n"
+            f"• نام کاربری: <code>{username}</code>\n"
+            f"• پیشوند کلید EA فعلی: <code>{prefix}...</code>\n\n"
+            f"از دکمه‌های زیر می‌توانید مستقیماً وارد پنل وب یا مینی‌اپ شوید."
+        )
+
+    password = html.escape(str(reg_data.get("temporary_password", "")))
+    ea_token = html.escape(str(reg_data.get("ea_api_token", "")))
+    return (
+        f"🎉 <b>حساب شما در EdgePulse AI ساخته شد!</b>\n\n"
+        f"🔐 <b>مشخصات ورود یک‌باره:</b>\n"
+        f"• نام کاربری: <code>{username}</code>\n"
+        f"• رمز عبور: <code>{password}</code>\n"
+        f"<i>(توصیه می‌شود پس از ورود، از بخش Settings رمز عبور خود را تغییر دهید)</i>\n\n"
+        f"🤖 <b>کلید اتصال ربات متاتریدر (EA API Token):</b>\n"
+        f"<code>{ea_token}</code>\n\n"
+        f"📋 <b>اتصال سریع MT4 / MT5 در ۳ گام:</b>\n"
+        f"۱) در متاتریدر به مسیر <code>Tools → Options → Expert Advisors</code> بروید و تیک <b>Allow WebRequest</b> را بزنید و آدرس <code>https://journal.samogroup.company</code> را اضافه کنید.\n"
+        f"۲) اکسپرت <code>EdgePulse_Bridge</code> را روی یک چارت قرار دهید.\n"
+        f"۳) مقدار <code>EA_API_Token</code> بالا را در تنظیمات اکسپرت Paste کرده و تایید بزنید."
+    )
+
+
+@router.message(CommandStart())
+async def cmd_start(
+    message: Message,
+    state: FSMContext,
+    api_client: BackendApiClient | None = None,
+) -> None:
+    if message.from_user is None:
+        return
+    client = api_client or BackendApiClient()
+    status_data = await client.get_user_status(message.from_user.id)
+    if status_data.get("registered"):
+        await state.clear()
+        username = html.escape(str(status_data.get("username", "")))
+        magic_url = status_data["magic_login_url"]
+        miniapp_url = status_data["miniapp_url"]
+        await message.answer(
+            text=(
+                f"👋 <b>سلام {username}!</b>\n"
+                f"حساب شما فعال است. معاملات باز فعلی: <b>{status_data.get('open_trades_count', 0)}</b>\n"
+                f"برای ورود فوری یا مشاهده ژورنال از دکمه‌های زیر استفاده کنید:"
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=welcome_inline_keyboard(magic_url, miniapp_url),
+        )
+        return
+
+    await state.set_state(OnboardingStates.awaiting_contact)
+    await message.answer(
+        text=(
+            "🚀 <b>به EdgePulse AI خوش آمدید</b>\n\n"
+            "برای ثبت‌نام امن و ساخت خودکار حساب کاربری + کلید اتصال متاتریدر، لطفاً <b>فقط از طریق دکمه زیر</b> شماره تماس تلگرام خود را به اشتراک بگذارید.\n"
+            "⚠️ <i>تایپ دستی شماره یا ارسال کانتکت دیگران مجاز نیست.</i>"
+        ),
+        parse_mode=ParseMode.HTML,
+        reply_markup=share_contact_keyboard(),
+    )
+
+
+@router.message(StateFilter(OnboardingStates.awaiting_contact), F.contact)
+@router.message(F.contact)
+async def handle_contact_share(
+    message: Message,
+    state: FSMContext,
+    api_client: BackendApiClient | None = None,
+) -> None:
+    if message.from_user is None or message.contact is None:
+        return
+
+    if message.contact.user_id is None or message.contact.user_id != message.from_user.id:
+        logger.warning(
+            "Rejected spoofed/forwarded contact share: from_user=%s contact_user_id=%s",
+            message.from_user.id,
+            message.contact.user_id,
+        )
+        await message.answer(
+            text=(
+                "⛔ <b>خطای امنیتی احراز هویت</b>\n"
+                "شماره ارسال‌شده متعلق به حساب تلگرام شما نیست (امکان ارسال کانتکت فورواردی وجود ندارد).\n"
+                "لطفاً فقط با دکمه «📱 اشتراک‌گذاری شماره تماس جهت ثبت‌نام» شماره خودتان را ارسال کنید."
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=share_contact_keyboard(),
+        )
+        return
+
+    client = api_client or BackendApiClient()
+    settings = get_bot_settings()
+    try:
+        reg_data = await client.register_contact(
+            telegram_id=message.from_user.id,
+            contact_user_id=message.contact.user_id,
+            phone_number=message.contact.phone_number,
+            full_name=message.from_user.full_name,
+            telegram_username=message.from_user.username,
+        )
+    except Exception as exc:
+        logger.error("Contact registration backend error: %s", exc)
+        await message.answer(
+            text=f"❌ خطا در ثبت‌نام: {html.escape(str(exc))}\nلطفاً دوباره دکمه اشتراک‌گذاری شماره را بزنید.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=share_contact_keyboard(),
+        )
+        return
+
+    await state.clear()
+    await message.answer(
+        text="✅ شماره تماس شما با موفقیت تایید شد.",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    await message.answer(
+        text=_format_welcome_card(reg_data),
+        parse_mode=ParseMode.HTML,
+        reply_markup=welcome_inline_keyboard(
+            magic_url=reg_data["magic_login_url"],
+            miniapp_url=reg_data.get("miniapp_url", settings.miniapp_url),
+        ),
+    )
+
+
+@router.message(StateFilter(OnboardingStates.awaiting_contact))
+async def handle_invalid_onboarding_input(message: Message) -> None:
+    """Explicitly reject typed text (including phone digits), photos, voice, or stickers."""
+    await message.answer(
+        text=(
+            "🚫 <b>ورود دستی شماره غیرفعال است</b>\n\n"
+            "لطفاً شماره موبایل را تایپ نکنید و پیام متنی، ویس، عکس یا استیکر ارسال نفرمایید.\n"
+            "جهت احراز هویت واقعی، فقط دکمه زیر را لمس کنید 👇"
+        ),
+        parse_mode=ParseMode.HTML,
+        reply_markup=share_contact_keyboard(),
+    )
+
+===== FILE: telegram-bot/bot/keyboards/__init__.py =====
+"""Aiogram keyboards for onboarding and live journaling."""
+
+===== FILE: telegram-bot/bot/keyboards/journal.py =====
+from uuid import UUID
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+
+def quick_journal_keyboard(trade_id: str | UUID) -> InlineKeyboardMarkup:
+    trade_hex = UUID(str(trade_id)).hex
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📈 صعودی",
+                    callback_data=f"jr:{trade_hex}:h:BULLISH",
+                ),
+                InlineKeyboardButton(
+                    text="📉 نزولی",
+                    callback_data=f"jr:{trade_hex}:h:BEARISH",
+                ),
+                InlineKeyboardButton(
+                    text="⚖️ خنثی",
+                    callback_data=f"jr:{trade_hex}:h:NEUTRAL",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🎯 اطمینان ۶۰٪",
+                    callback_data=f"jr:{trade_hex}:c:60",
+                ),
+                InlineKeyboardButton(
+                    text="🎯 ۸۰٪",
+                    callback_data=f"jr:{trade_hex}:c:80",
+                ),
+                InlineKeyboardButton(
+                    text="🎯 ۹۵٪",
+                    callback_data=f"jr:{trade_hex}:c:95",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🧘 آرام",
+                    callback_data=f"jr:{trade_hex}:e:CALM",
+                ),
+                InlineKeyboardButton(
+                    text="⚡ FOMO",
+                    callback_data=f"jr:{trade_hex}:e:FOMO",
+                ),
+                InlineKeyboardButton(
+                    text="😰 ترس",
+                    callback_data=f"jr:{trade_hex}:e:FEAR",
+                ),
+                InlineKeyboardButton(
+                    text="🛡 منظم",
+                    callback_data=f"jr:{trade_hex}:e:DISCIPLINED",
+                ),
+            ],
+        ]
+    )
+
+===== FILE: telegram-bot/bot/keyboards/onboarding.py =====
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    WebAppInfo,
+)
+
+
+def share_contact_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(
+                    text="📱 اشتراک‌گذاری شماره تماس جهت ثبت‌نام",
+                    request_contact=True,
+                )
+            ]
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+
+
+def welcome_inline_keyboard(magic_url: str, miniapp_url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔗 ورود یک‌کلیکی به پنل وب",
+                    url=magic_url,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📊 باز کردن مینی‌اپ ژورنال",
+                    web_app=WebAppInfo(url=miniapp_url),
+                )
+            ],
+        ]
+    )
+
+===== FILE: telegram-bot/bot/main.py =====
+import asyncio
+import logging
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.fsm.storage.redis import RedisStorage
+
+from bot.config import get_bot_settings
+from bot.handlers.commands import router as commands_router
+from bot.handlers.journal_callbacks import router as journal_callbacks_router
+from bot.handlers.onboarding import router as onboarding_router
+from bot.services.api_client import BackendApiClient
+from bot.services.sync_listener import run_outbound_sync_listener
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+
+def build_dispatcher(storage: RedisStorage | None = None) -> Dispatcher:
+    dp = Dispatcher(storage=storage)
+    dp["api_client"] = BackendApiClient()
+    dp.include_router(onboarding_router)
+    dp.include_router(commands_router)
+    dp.include_router(journal_callbacks_router)
+    return dp
+
+
+async def main() -> None:
+    settings = get_bot_settings()
+    if not settings.TELEGRAM_BOT_TOKEN:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is required to run the Telegram bot")
+
+    storage = RedisStorage.from_url(settings.redis_tls_url)
+    bot = Bot(
+        token=settings.TELEGRAM_BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = build_dispatcher(storage=storage)
+
+    sync_task = asyncio.create_task(
+        run_outbound_sync_listener(bot=bot, redis_url=settings.redis_tls_url)
+    )
+    logger.info("Starting EdgePulse AI Telegram Bot (@%s)", settings.TELEGRAM_BOT_USERNAME)
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        sync_task.cancel()
+        try:
+            await sync_task
+        except asyncio.CancelledError:
+            pass
+        await storage.close()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+===== FILE: telegram-bot/bot/services/__init__.py =====
+"""Bot backend API client and Redis sync services."""
+
+===== FILE: telegram-bot/bot/services/api_client.py =====
+from typing import Any
+
+import httpx
+
+from bot.config import BotSettings, get_bot_settings
+
+
+class BackendApiClient:
+    """Async HTTP client communicating with the FastAPI core."""
+
+    def __init__(self, settings: BotSettings | None = None) -> None:
+        self.settings = settings or get_bot_settings()
+
+    def _headers(self, telegram_id: int | None = None) -> dict[str, str]:
+        headers = {
+            "X-Internal-Secret": self.settings.internal_secret,
+            "Content-Type": "application/json",
+        }
+        if telegram_id is not None:
+            headers["X-Telegram-Id"] = str(telegram_id)
+        return headers
+
+    async def register_contact(
+        self,
+        telegram_id: int,
+        contact_user_id: int,
+        phone_number: str,
+        full_name: str | None,
+        telegram_username: str | None,
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/register-contact"
+        payload = {
+            "telegram_id": telegram_id,
+            "contact_user_id": contact_user_id,
+            "phone_number": phone_number,
+            "full_name": full_name,
+            "telegram_username": telegram_username,
+            "locale": "fa",
+        }
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+            resp = await client.post(url, json=payload, headers=self._headers())
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Backend error {resp.status_code}"))
+            return data["data"]
+
+    async def get_user_status(self, telegram_id: int) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/user/{telegram_id}/status"
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+            resp = await client.get(url, headers=self._headers())
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                return {"registered": False}
+            return data["data"]
+
+    async def patch_trade_journal(
+        self,
+        telegram_id: int,
+        trade_id: str,
+        patch_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/trades/{trade_id}/journal"
+        body = {**patch_payload, "completed_via": "TELEGRAM"}
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+            resp = await client.patch(
+                url,
+                json=body,
+                headers=self._headers(telegram_id=telegram_id),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Journal update error {resp.status_code}"))
+            return data["data"]
+
+===== FILE: telegram-bot/bot/services/sync_listener.py =====
+import asyncio
+import json
+import logging
+from typing import Any
+
+import redis.asyncio as aioredis
+from aiogram import Bot
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
+
+from bot.keyboards.journal import quick_journal_keyboard
+
+logger = logging.getLogger(__name__)
+TG_MSG_TTL_SECONDS = 7 * 24 * 3600
+
+
+def _format_trade_card(event_type: str, p: dict[str, Any]) -> str:
+    symbol = p.get("symbol", "-")
+    direction = p.get("direction", "-")
+    dir_badge = "🟢 خرید (BUY)" if direction == "BUY" else "🔴 فروش (SELL)"
+
+    if event_type == "trade.opened":
+        return (
+            f"⚡ <b>معامله جدید باز شد</b>\n"
+            f"• نماد: <b>{symbol}</b> | {dir_badge}\n"
+            f"• حجم: <code>{p.get('volume_lots', '-')}</code> لات\n"
+            f"• قیمت ورود: <code>{p.get('actual_entry_price', '-')}</code>\n"
+            f"• حد ضرر / سود: <code>{p.get('initial_sl', '-')}</code> / <code>{p.get('initial_tp', '-')}</code>\n"
+            f"• سشن: <b>{p.get('session', '-')}</b>\n\n"
+            f"👇 ژورنال سریع تک‌کلیکی:"
+        )
+
+    if event_type == "trade.modified":
+        itype = p.get("intervention_type", "MODIFIED")
+        warn = "⚠️ <b>هشدار مداخله (بزرگ‌شدن استاپ!)</b>" if itype == "SL_WIDENED" else "🛠 <b>تغییر در معامله باز</b>"
+        return (
+            f"{warn}\n"
+            f"• نماد: <b>{symbol}</b> | نوع: <code>{itype}</code>\n"
+            f"• SL قبلی ← جدید: <code>{p.get('old_sl', '-')}</code> ← <code>{p.get('new_sl', '-')}</code>\n"
+            f"• R لحظه‌ای: <code>{p.get('r_at_event', '-')}</code>\n\n"
+            f"👇 وضعیت ذهنی الان را ثبت کنید:"
+        )
+
+    # trade.closed
+    net_pnl = p.get("net_pnl", 0)
+    pnl_icon = "✅" if float(net_pnl or 0) >= 0 else "❌"
+    return (
+        f"{pnl_icon} <b>معامله بسته شد</b>\n"
+        f"• نماد: <b>{symbol}</b> | {dir_badge}\n"
+        f"• سود/زیان خالص: <code>{net_pnl}</code>\n"
+        f"• R محقق‌شده / پتانسیل: <code>{p.get('rr_realized', '-')}R</code> / <code>{p.get('rr_max_potential', '-')}R</code>\n"
+        f"• MFE / MAE (پیپ): <code>{p.get('mfe_pips', '-')}</code> / <code>{p.get('mae_pips', '-')}</code>\n\n"
+        f"👇 جمع‌بندی احساسی و بایاس HTF:"
+    )
+
+
+async def handle_outbound_event(
+    bot: Bot,
+    redis_client: aioredis.Redis,
+    envelope: dict[str, Any],
+) -> None:
+    event_type = envelope.get("type", "")
+    payload = envelope.get("payload") or {}
+    trade_id = payload.get("trade_id")
+    telegram_id = payload.get("telegram_id")
+
+    if event_type in ("trade.opened", "trade.modified", "trade.closed"):
+        if not telegram_id or not trade_id:
+            return
+        chat_id = int(telegram_id)
+        if payload.get("throttled"):
+            throttle_notice_key = f"tg_throttle_notice:{chat_id}"
+            already_sent = await redis_client.get(throttle_notice_key)
+            if not already_sent:
+                await redis_client.set(throttle_notice_key, "1", ex=900)
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        "🛡 <b>حالت ضداسپم اسکالپر فعال شد</b>\n"
+                        "بیش از ۳ معامله در ۱۵ دقیقه باز/بسته شد. برای حفظ تمرکز، پرسش‌های تکی موقتاً متوقف شدند و در پنل وب قابل ثبت هستند."
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+
+        text = _format_trade_card(event_type, payload)
+        sent = await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=quick_journal_keyboard(trade_id),
+        )
+        msg_record = json.dumps(
+            {
+                "chat_id": chat_id,
+                "message_id": sent.message_id,
+                "base_text": text,
+            }
+        )
+        msg_key = f"tg_msg:{trade_id}:{event_type}"
+        await redis_client.set(msg_key, msg_record, ex=TG_MSG_TTL_SECONDS)
+        await redis_client.sadd(f"tg_msg_keys:{trade_id}", msg_key)
+        await redis_client.expire(f"tg_msg_keys:{trade_id}", TG_MSG_TTL_SECONDS)
+        return
+
+    if event_type == "journal.updated" and trade_id:
+        completed_via = payload.get("completed_via")
+        if completed_via == "TELEGRAM":
+            return
+        keys_set = f"tg_msg_keys:{trade_id}"
+        msg_keys = await redis_client.smembers(keys_set)
+        for msg_key in msg_keys:
+            raw = await redis_client.get(msg_key)
+            if not raw:
+                continue
+            info = json.loads(raw)
+            base_text = info.get("base_text", "")
+            updated_text = f"{base_text}\n\n✅ ثبت شد از طریق پنل وب"
+            try:
+                await bot.edit_message_text(
+                    chat_id=int(info["chat_id"]),
+                    message_id=int(info["message_id"]),
+                    text=updated_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=None,
+                )
+            except TelegramBadRequest:
+                pass
+
+
+async def run_outbound_sync_listener(bot: Bot, redis_url: str) -> None:
+    """Background task listening to Redis Pub/Sub channel telegram:outbound."""
+    redis_client = aioredis.from_url(redis_url, decode_responses=True)
+    pubsub = redis_client.pubsub()
+    await pubsub.subscribe("telegram:outbound")
+    logger.info("Telegram outbound Redis sync listener subscribed")
+
+    try:
+        while True:
+            try:
+                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                if msg and msg.get("data"):
+                    raw_data = msg["data"]
+                    if isinstance(raw_data, bytes):
+                        raw_data = raw_data.decode("utf-8")
+                    envelope = json.loads(raw_data)
+                    await handle_outbound_event(bot, redis_client, envelope)
+                else:
+                    await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error("Error in Telegram sync listener: %s", exc)
+                await asyncio.sleep(1.0)
+    finally:
+        await pubsub.unsubscribe("telegram:outbound")
+        await pubsub.aclose()
+        await redis_client.aclose()
+
+===== FILE: telegram-bot/bot/states.py =====
+from aiogram.fsm.state import State, StatesGroup
+
+
+class OnboardingStates(StatesGroup):
+    awaiting_contact = State()
+
+===== FILE: telegram-bot/requirements.txt =====
+# Telegram Bot & Async Redis FSM (Python 3.14 wheel-verified)
+aiogram>=3.25.0,<4.0
+redis[hiredis]>=5.0.0,<6.0
+httpx>=0.28.0,<1.0
+pydantic>=2.12.0,<3.0
+pydantic-settings>=2.12.0,<3.0
+python-dotenv>=1.0.0,<2.0
+phonenumbers>=9.0.0,<10.0
+pytest>=9.0.0,<10.0
+pytest-asyncio>=1.0.0,<2.0

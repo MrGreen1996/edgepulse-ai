@@ -1,0 +1,298 @@
+"use client";
+
+import { Bell, Check, Copy, KeyRound, Plus, RefreshCw, Shield } from "lucide-react";
+import { useEffect, useState } from "react";
+
+import { AppShell } from "@/components/layout/AppShell";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { apiClient, NotificationPrefs, TradingAccount } from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { useAppStore } from "@/stores/appStore";
+
+const CHANNELS = ["TELEGRAM", "WEB", "MT_PANEL", "FCM"] as const;
+
+export default function SettingsPage() {
+  const locale = useAppStore((s) => s.locale);
+  const refreshDashboard = useAppStore((s) => s.refreshDashboard);
+  const t = dictionary[locale];
+
+  const [accounts, setAccounts] = useState<TradingAccount[]>([]);
+  const [revealedToken, setRevealedToken] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const [brokerName, setBrokerName] = useState("");
+  const [accountNumber, setAccountNumber] = useState("");
+  const [platform, setPlatform] = useState("MT5");
+
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [pwMessage, setPwMessage] = useState<string | null>(null);
+
+  const [prefs, setPrefs] = useState<NotificationPrefs | null>(null);
+  const [prefsSaved, setPrefsSaved] = useState(false);
+
+  const loadAll = async () => {
+    const [acctRes, prefRes] = await Promise.all([
+      apiClient.getAccounts(),
+      apiClient.getNotificationPrefs(),
+    ]);
+    setAccounts(acctRes.data);
+    setPrefs(prefRes.data);
+  };
+
+  useEffect(() => {
+    void loadAll();
+  }, []);
+
+  const handleCopy = async (txt: string) => {
+    await navigator.clipboard.writeText(txt);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleRotate = async (accountId: string) => {
+    const res = await apiClient.rotateAccountToken(accountId);
+    setRevealedToken(res.data.ea_api_token);
+    await loadAll();
+  };
+
+  const handleAddAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await apiClient.createAccount({
+      broker_name: brokerName.trim(),
+      account_number: accountNumber.trim(),
+      platform,
+      currency: "USD",
+      account_type: "personal",
+      initial_balance: 0,
+    });
+    if (res.data.ea_api_token) setRevealedToken(res.data.ea_api_token);
+    setBrokerName("");
+    setAccountNumber("");
+    await loadAll();
+    await refreshDashboard();
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwMessage(null);
+    try {
+      await apiClient.changePassword(currentPassword, newPassword);
+      setCurrentPassword("");
+      setNewPassword("");
+      setPwMessage("OK");
+    } catch (err) {
+      setPwMessage(err instanceof Error ? err.message : "Error");
+    }
+  };
+
+  const toggleChannel = (
+    group: "risk_alerts_channels" | "trade_qna_channels" | "debrief_channels",
+    channel: string,
+  ) => {
+    if (!prefs) return;
+    const current = prefs[group];
+    const next = current.includes(channel)
+      ? current.filter((c) => c !== channel)
+      : [...current, channel];
+    setPrefs({ ...prefs, [group]: next });
+  };
+
+  const handleSavePrefs = async () => {
+    if (!prefs) return;
+    setPrefsSaved(false);
+    const res = await apiClient.updateNotificationPrefs({
+      risk_alerts_channels: prefs.risk_alerts_channels,
+      trade_qna_channels: prefs.trade_qna_channels,
+      debrief_channels: prefs.debrief_channels,
+      scalper_throttle_enabled: prefs.scalper_throttle_enabled,
+    });
+    setPrefs(res.data);
+    setPrefsSaved(true);
+  };
+
+  return (
+    <AppShell>
+      <h1 className="text-xl font-bold text-slate-100">{t.settings.title}</h1>
+
+      {revealedToken && (
+        <Card className="border-emerald-500/40 bg-emerald-500/10 space-y-2">
+          <div className="text-xs font-semibold text-emerald-300">{t.settings.newTokenWarning}</div>
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#090D16] rounded-xl px-3 py-2 border border-[#1E293B]">
+            <code className="font-num text-xs text-emerald-300 break-all" dir="ltr">
+              {revealedToken}
+            </code>
+            <Button size="sm" variant="outline" onClick={() => void handleCopy(revealedToken)}>
+              {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copied ? t.settings.copied : t.settings.copy}</span>
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {/* Trading Accounts & EA Tokens */}
+      <Card className="space-y-4">
+        <div className="flex items-center gap-2">
+          <KeyRound className="w-4 h-4 text-cyan-400" />
+          <h2 className="text-sm font-semibold text-slate-100">{t.settings.accountsTitle}</h2>
+        </div>
+
+        <div className="space-y-3">
+          {accounts.map((acc) => (
+            <div
+              key={acc.id}
+              className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-4 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-sm text-slate-100">{acc.broker_name}</span>
+                  <Badge tone="cyan">{acc.platform}</Badge>
+                  <span className="font-num text-xs text-slate-400">{acc.account_number}</span>
+                </div>
+                <div className="text-xs text-slate-400 font-num">
+                  {t.settings.tokenPrefix}: {acc.ea_api_token_prefix}...
+                </div>
+              </div>
+              <Button variant="outline" size="sm" onClick={() => void handleRotate(acc.id)}>
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>{t.settings.rotateToken}</span>
+              </Button>
+            </div>
+          ))}
+        </div>
+
+        <form
+          onSubmit={handleAddAccount}
+          className="pt-4 border-t border-[#1E293B] grid grid-cols-1 sm:grid-cols-4 gap-3"
+        >
+          <Input
+            placeholder={t.settings.broker}
+            value={brokerName}
+            onChange={(e) => setBrokerName(e.target.value)}
+            required
+          />
+          <Input
+            placeholder={t.settings.accountNo}
+            value={accountNumber}
+            onChange={(e) => setAccountNumber(e.target.value)}
+            required
+            dir="ltr"
+          />
+          <select
+            value={platform}
+            onChange={(e) => setPlatform(e.target.value)}
+            className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-200"
+          >
+            <option value="MT5">MT5</option>
+            <option value="MT4">MT4</option>
+          </select>
+          <Button type="submit" variant="secondary">
+            <Plus className="w-4 h-4" />
+            <span>{t.settings.createAccount}</span>
+          </Button>
+        </form>
+      </Card>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Change Password */}
+        <Card className="space-y-4">
+          <div className="flex items-center gap-2">
+            <Shield className="w-4 h-4 text-emerald-400" />
+            <h2 className="text-sm font-semibold text-slate-100">{t.settings.passwordTitle}</h2>
+          </div>
+
+          <form onSubmit={handleChangePassword} className="space-y-3">
+            <Input
+              type="password"
+              placeholder={t.settings.currentPassword}
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              required
+              dir="ltr"
+            />
+            <Input
+              type="password"
+              placeholder={t.settings.newPassword}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              minLength={8}
+              required
+              dir="ltr"
+            />
+            {pwMessage && (
+              <div className="text-xs text-cyan-300 font-num">{pwMessage}</div>
+            )}
+            <Button type="submit" variant="primary" size="sm">
+              {t.settings.updatePassword}
+            </Button>
+          </form>
+        </Card>
+
+        {/* Notification Hub */}
+        <Card className="space-y-4">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-amber-400" />
+            <h2 className="text-sm font-semibold text-slate-100">{t.settings.notifTitle}</h2>
+          </div>
+
+          {prefs && (
+            <div className="space-y-4 text-xs">
+              {(
+                [
+                  ["risk_alerts_channels", t.settings.riskChannels],
+                  ["trade_qna_channels", t.settings.qnaChannels],
+                  ["debrief_channels", t.settings.debriefChannels],
+                ] as const
+              ).map(([group, label]) => (
+                <div key={group} className="space-y-1.5">
+                  <div className="text-slate-400">{label}</div>
+                  <div className="flex flex-wrap gap-2">
+                    {CHANNELS.map((ch) => {
+                      const active = prefs[group].includes(ch);
+                      return (
+                        <button
+                          key={ch}
+                          type="button"
+                          onClick={() => toggleChannel(group, ch)}
+                          className={`px-3 py-1.5 rounded-lg border font-num cursor-pointer transition-colors ${
+                            active
+                              ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
+                              : "bg-[#090D16] border-[#1E293B] text-slate-400"
+                          }`}
+                        >
+                          {ch}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+
+              <label className="flex items-center gap-2.5 cursor-pointer pt-2">
+                <input
+                  type="checkbox"
+                  checked={prefs.scalper_throttle_enabled}
+                  onChange={(e) =>
+                    setPrefs({ ...prefs, scalper_throttle_enabled: e.target.checked })
+                  }
+                  className="rounded border-slate-700 bg-[#090D16]"
+                />
+                <span className="text-slate-300">{t.settings.scalperThrottle}</span>
+              </label>
+
+              <div className="flex items-center gap-3">
+                <Button size="sm" onClick={() => void handleSavePrefs()}>
+                  {t.settings.savePrefs}
+                </Button>
+                {prefsSaved && <Badge tone="emerald">Saved</Badge>}
+              </div>
+            </div>
+          )}
+        </Card>
+      </div>
+    </AppShell>
+  );
+}

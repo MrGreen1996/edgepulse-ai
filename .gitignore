@@ -3,11 +3,16 @@
 !.env.example
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
 .venv/
 venv/
+*.egg-info/
 node_modules/
 frontend/.next/
 frontend/out/
+frontend/.swc/
+frontend/tsconfig.tsbuildinfo
 *.log
 *.sql
 *.sql.gz

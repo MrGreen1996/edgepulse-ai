@@ -1,0 +1,14 @@
+# Reference Caddyfile template (NOT applied on production VPS where Nginx + Certbot SSL
+# already handles https://journal.samogroup.company -> 127.0.0.1:8020 & 127.0.0.1:3020).
+journal.samogroup.company {
+    encode gzip zstd
+
+    @backend path /api/* /docs /docs/* /openapi.json /ws/*
+    handle @backend {
+        reverse_proxy 127.0.0.1:8020
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:3020
+    }
+}

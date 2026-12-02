@@ -1,0 +1,93 @@
+name: Deploy EdgePulse AI to Windows VPS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: edgepulse-windows-deploy
+  cancel-in-progress: false
+
+jobs:
+  test-build-and-deploy:
+    runs-on: [self-hosted, windows-vps, edgepulse]
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PATH for Git & PostgreSQL tools
+        run: |
+          "C:\Program Files\Git\cmd" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Program Files\PostgreSQL\16\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Gate 1 - Backend & Bot Automated Tests (pytest)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ciVenv = Join-Path $env:RUNNER_TEMP "edgepulse-ci-venv"
+          if (-not (Test-Path $ciVenv)) {
+            python -m venv $ciVenv
+          }
+          $py = Join-Path $ciVenv "Scripts\python.exe"
+          $pip = Join-Path $ciVenv "Scripts\pip.exe"
+          & $pip install --no-cache-dir -r backend\requirements.txt -r telegram-bot\requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:APP_ENV = "test"
+          $env:DATABASE_URL = "sqlite+aiosqlite:///:memory:"
+          $env:DATABASE_URL_SYNC = "sqlite:///:memory:"
+          $env:REDIS_URL = "redis://127.0.0.1:6379/0"
+          $env:JWT_SECRET_KEY = "ci-test-jwt-secret-key-at-least-32-chars"
+          $env:EA_TOKEN_PEPPER = "ci-test-ea-token-pepper-at-least-32-chars"
+          $env:TELEGRAM_BOT_TOKEN = "123456:CI-TEST-BOT-TOKEN"
+
+          Push-Location backend
+          try {
+            & $py -m pytest -v --tb=short
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Gate 2 - Frontend Typecheck & Production Build
+        run: |
+          $ErrorActionPreference = "Stop"
+          $prodEnv = "C:\Apps\EdgePulse\.env"
+          if (Test-Path $prodEnv) {
+            Get-Content $prodEnv | ForEach-Object {
+              $line = $_.Trim()
+              if ($line -and -not $line.StartsWith("#") -and $line.Contains("=")) {
+                $parts = $line.Split("=", 2)
+                if ($parts[0].StartsWith("NEXT_PUBLIC_")) {
+                  [Environment]::SetEnvironmentVariable($parts[0].Trim(), $parts[1].Trim(), "Process")
+                }
+              }
+            }
+          }
+
+          Push-Location frontend
+          try {
+            npm ci
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npx tsc --noEmit
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm run build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Deploy to C:\Apps\EdgePulse & Restart NSSM Services
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "$env:GITHUB_WORKSPACE\infra\windows\deploy.ps1" `
+            -SourceDir "$env:GITHUB_WORKSPACE" `
+            -DeployDir "C:\Apps\EdgePulse" `
+            -BackupDir "C:\Backups\EdgePulse" `
+            -LogsDir "C:\Logs\EdgePulse" `
+            -CommitSha "$env:GITHUB_SHA"

@@ -1,0 +1,158 @@
+import asyncio
+import json
+import logging
+from typing import Any
+
+import redis.asyncio as aioredis
+from aiogram import Bot
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
+
+from bot.keyboards.journal import quick_journal_keyboard
+
+logger = logging.getLogger(__name__)
+TG_MSG_TTL_SECONDS = 7 * 24 * 3600
+
+
+def _format_trade_card(event_type: str, p: dict[str, Any]) -> str:
+    symbol = p.get("symbol", "-")
+    direction = p.get("direction", "-")
+    dir_badge = "🟢 خرید (BUY)" if direction == "BUY" else "🔴 فروش (SELL)"
+
+    if event_type == "trade.opened":
+        return (
+            f"⚡ <b>معامله جدید باز شد</b>\n"
+            f"• نماد: <b>{symbol}</b> | {dir_badge}\n"
+            f"• حجم: <code>{p.get('volume_lots', '-')}</code> لات\n"
+            f"• قیمت ورود: <code>{p.get('actual_entry_price', '-')}</code>\n"
+            f"• حد ضرر / سود: <code>{p.get('initial_sl', '-')}</code> / <code>{p.get('initial_tp', '-')}</code>\n"
+            f"• سشن: <b>{p.get('session', '-')}</b>\n\n"
+            f"👇 ژورنال سریع تک‌کلیکی:"
+        )
+
+    if event_type == "trade.modified":
+        itype = p.get("intervention_type", "MODIFIED")
+        warn = "⚠️ <b>هشدار مداخله (بزرگ‌شدن استاپ!)</b>" if itype == "SL_WIDENED" else "🛠 <b>تغییر در معامله باز</b>"
+        return (
+            f"{warn}\n"
+            f"• نماد: <b>{symbol}</b> | نوع: <code>{itype}</code>\n"
+            f"• SL قبلی ← جدید: <code>{p.get('old_sl', '-')}</code> ← <code>{p.get('new_sl', '-')}</code>\n"
+            f"• R لحظه‌ای: <code>{p.get('r_at_event', '-')}</code>\n\n"
+            f"👇 وضعیت ذهنی الان را ثبت کنید:"
+        )
+
+    # trade.closed
+    net_pnl = p.get("net_pnl", 0)
+    pnl_icon = "✅" if float(net_pnl or 0) >= 0 else "❌"
+    return (
+        f"{pnl_icon} <b>معامله بسته شد</b>\n"
+        f"• نماد: <b>{symbol}</b> | {dir_badge}\n"
+        f"• سود/زیان خالص: <code>{net_pnl}</code>\n"
+        f"• R محقق‌شده / پتانسیل: <code>{p.get('rr_realized', '-')}R</code> / <code>{p.get('rr_max_potential', '-')}R</code>\n"
+        f"• MFE / MAE (پیپ): <code>{p.get('mfe_pips', '-')}</code> / <code>{p.get('mae_pips', '-')}</code>\n\n"
+        f"👇 جمع‌بندی احساسی و بایاس HTF:"
+    )
+
+
+async def handle_outbound_event(
+    bot: Bot,
+    redis_client: aioredis.Redis,
+    envelope: dict[str, Any],
+) -> None:
+    event_type = envelope.get("type", "")
+    payload = envelope.get("payload") or {}
+    trade_id = payload.get("trade_id")
+    telegram_id = payload.get("telegram_id")
+
+    if event_type in ("trade.opened", "trade.modified", "trade.closed"):
+        if not telegram_id or not trade_id:
+            return
+        chat_id = int(telegram_id)
+        if payload.get("throttled"):
+            throttle_notice_key = f"tg_throttle_notice:{chat_id}"
+            already_sent = await redis_client.get(throttle_notice_key)
+            if not already_sent:
+                await redis_client.set(throttle_notice_key, "1", ex=900)
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        "🛡 <b>حالت ضداسپم اسکالپر فعال شد</b>\n"
+                        "بیش از ۳ معامله در ۱۵ دقیقه باز/بسته شد. برای حفظ تمرکز، پرسش‌های تکی موقتاً متوقف شدند و در پنل وب قابل ثبت هستند."
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+
+        text = _format_trade_card(event_type, payload)
+        sent = await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=quick_journal_keyboard(trade_id),
+        )
+        msg_record = json.dumps(
+            {
+                "chat_id": chat_id,
+                "message_id": sent.message_id,
+                "base_text": text,
+            }
+        )
+        msg_key = f"tg_msg:{trade_id}:{event_type}"
+        await redis_client.set(msg_key, msg_record, ex=TG_MSG_TTL_SECONDS)
+        await redis_client.sadd(f"tg_msg_keys:{trade_id}", msg_key)
+        await redis_client.expire(f"tg_msg_keys:{trade_id}", TG_MSG_TTL_SECONDS)
+        return
+
+    if event_type == "journal.updated" and trade_id:
+        completed_via = payload.get("completed_via")
+        if completed_via == "TELEGRAM":
+            return
+        keys_set = f"tg_msg_keys:{trade_id}"
+        msg_keys = await redis_client.smembers(keys_set)
+        for msg_key in msg_keys:
+            raw = await redis_client.get(msg_key)
+            if not raw:
+                continue
+            info = json.loads(raw)
+            base_text = info.get("base_text", "")
+            updated_text = f"{base_text}\n\n✅ ثبت شد از طریق پنل وب"
+            try:
+                await bot.edit_message_text(
+                    chat_id=int(info["chat_id"]),
+                    message_id=int(info["message_id"]),
+                    text=updated_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=None,
+                )
+            except TelegramBadRequest:
+                pass
+
+
+async def run_outbound_sync_listener(bot: Bot, redis_url: str) -> None:
+    """Background task listening to Redis Pub/Sub channel telegram:outbound."""
+    redis_client = aioredis.from_url(redis_url, decode_responses=True)
+    pubsub = redis_client.pubsub()
+    await pubsub.subscribe("telegram:outbound")
+    logger.info("Telegram outbound Redis sync listener subscribed")
+
+    try:
+        while True:
+            try:
+                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                if msg and msg.get("data"):
+                    raw_data = msg["data"]
+                    if isinstance(raw_data, bytes):
+                        raw_data = raw_data.decode("utf-8")
+                    envelope = json.loads(raw_data)
+                    await handle_outbound_event(bot, redis_client, envelope)
+                else:
+                    await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error("Error in Telegram sync listener: %s", exc)
+                await asyncio.sleep(1.0)
+    finally:
+        await pubsub.unsubscribe("telegram:outbound")
+        await pubsub.aclose()
+        await redis_client.aclose()

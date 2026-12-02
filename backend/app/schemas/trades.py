@@ -1,0 +1,121 @@
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+
+class TradeJournalPatchRequest(BaseModel):
+    setup_id: UUID | None = None
+    setup_grade: Literal["A+", "A", "B", "C"] | None = None
+    htf_bias: Literal["BULLISH", "BEARISH", "NEUTRAL"] | None = None
+    sl_reason: str | None = Field(default=None, max_length=1000)
+    tp_reason: str | None = Field(default=None, max_length=1000)
+    confidence_pct: int | None = Field(default=None, ge=0, le=100)
+    emotion_before: list[str] | None = None
+    emotion_during: list[str] | None = None
+    emotion_after: list[str] | None = None
+    error_category: Literal["NONE", "SYSTEMIC_STOP", "HUMAN_ERROR"] | None = None
+    error_tags: list[str] | None = None
+    notes_text: str | None = Field(default=None, max_length=4000)
+    completed_via: Literal["WEB", "TELEGRAM", "MT_PANEL", "ANDROID"] = "WEB"
+
+
+class TradeJournalOut(BaseModel):
+    id: UUID
+    trade_id: UUID
+    setup_id: UUID | None
+    setup_grade: str | None
+    htf_bias: str | None
+    htf_aligned: bool | None
+    sl_reason: str | None
+    tp_reason: str | None
+    confidence_pct: int | None
+    emotion_before: list[str] | None
+    emotion_during: list[str] | None
+    emotion_after: list[str] | None
+    error_category: str
+    error_tags: list[str] | None
+    notes_text: str | None
+    is_completed: bool
+    completed_via: str | None
+    updated_at: datetime
+
+
+class TradeInterventionOut(BaseModel):
+    id: UUID
+    event_time: datetime
+    intervention_type: str
+    old_sl: Decimal | None
+    new_sl: Decimal | None
+    old_tp: Decimal | None
+    new_tp: Decimal | None
+    closed_volume: Decimal | None
+    price_at_event: Decimal | None
+    r_at_event: Decimal | None
+    user_justification: str | None
+
+
+class TradeMediaOut(BaseModel):
+    id: UUID
+    media_type: str
+    timeframe: str | None
+    storage_path: str
+    signed_url: str | None
+    captured_at: datetime
+
+
+class TradeSummaryOut(BaseModel):
+    id: UUID
+    account_id: UUID
+    broker_ticket: int
+    symbol: str
+    direction: str
+    order_type: str
+    status: str
+    entry_tf: str | None
+    analysis_tf: str | None
+    session: str | None
+    open_time: datetime | None
+    close_time: datetime | None
+    volume_lots: Decimal
+    actual_entry_price: Decimal | None
+    exit_price: Decimal | None
+    initial_sl: Decimal | None
+    final_sl: Decimal | None
+    initial_tp: Decimal | None
+    final_tp: Decimal | None
+    net_pnl: Decimal | None
+    rr_planned: Decimal | None
+    rr_realized: Decimal | None
+    rr_max_potential: Decimal | None
+    mfe_pips: Decimal | None
+    mae_pips: Decimal | None
+    mfe_r: Decimal | None
+    mae_r: Decimal | None
+    discipline_score: int | None
+    is_imported_history: bool
+    journal_completed: bool
+    updated_at: datetime
+
+
+class TradeDetailOut(TradeSummaryOut):
+    planned_entry_price: Decimal | None
+    slippage_points: Decimal | None
+    spread_at_entry: Decimal | None
+    commission: Decimal
+    swap: Decimal
+    gross_pnl: Decimal | None
+    risk_amount_usd: Decimal | None
+    risk_percent: Decimal | None
+    entry_efficiency_pct: Decimal | None
+    exit_efficiency_pct: Decimal | None
+    holding_seconds: int | None
+    atr_entry: Decimal | None
+    atr_exit: Decimal | None
+    stop_to_atr_ratio: Decimal | None
+    journal_entry: TradeJournalOut | None
+    interventions: list[TradeInterventionOut]
+    media: list[TradeMediaOut]
+    candle_counts: dict[str, int]

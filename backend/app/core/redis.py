@@ -1,0 +1,115 @@
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+import redis.asyncio as aioredis
+from arq import create_pool
+from arq.connections import ArqRedis, RedisSettings
+
+from app.core.config import Settings, get_settings, normalize_redis_url
+
+logger = logging.getLogger(__name__)
+
+
+def build_arq_redis_settings(redis_url: str) -> RedisSettings:
+    """Build ARQ RedisSettings supporting rediss:// TLS URLs cleanly."""
+    normalized = normalize_redis_url(redis_url)
+    return RedisSettings.from_dsn(normalized)
+
+
+class RedisManager:
+    """Manages TLS-capable Redis connections, Pub/Sub publishing, and ARQ pool."""
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        self._client: aioredis.Redis | None = None
+        self._arq_pool: ArqRedis | None = None
+
+    @property
+    def client(self) -> aioredis.Redis:
+        if self._client is None:
+            self._client = aioredis.from_url(
+                self.settings.redis_tls_url,
+                decode_responses=True,
+                socket_connect_timeout=5,
+                socket_timeout=5,
+                health_check_interval=30,
+            )
+        return self._client
+
+    def set_client_for_testing(self, client: Any) -> None:
+        self._client = client
+
+    async def connect(self) -> None:
+        _ = self.client
+        try:
+            await self.client.ping()
+        except Exception as exc:
+            logger.warning("Redis initial ping warning: %s", exc)
+        try:
+            self._arq_pool = await create_pool(
+                build_arq_redis_settings(self.settings.REDIS_URL)
+            )
+        except Exception as exc:
+            logger.warning("ARQ pool initialization warning: %s", exc)
+            self._arq_pool = None
+
+    async def close(self) -> None:
+        if self._arq_pool is not None:
+            await self._arq_pool.aclose()
+            self._arq_pool = None
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    async def ping(self) -> bool:
+        try:
+            return bool(await self.client.ping())
+        except Exception:
+            return False
+
+    async def publish_event(
+        self,
+        channel: str,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> int:
+        envelope = {
+            "type": event_type,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "payload": payload,
+        }
+        try:
+            return int(await self.client.publish(channel, json.dumps(envelope, default=str)))
+        except Exception as exc:
+            logger.error("Failed publishing event %s to %s: %s", event_type, channel, exc)
+            return 0
+
+    async def publish_user_event(
+        self,
+        user_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> int:
+        return await self.publish_event(f"user:{user_id}:events", event_type, payload)
+
+    async def publish_telegram_outbound(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> int:
+        return await self.publish_event("telegram:outbound", event_type, payload)
+
+    async def enqueue_job(self, function_name: str, *args: Any, **kwargs: Any) -> bool:
+        if self._arq_pool is None:
+            return False
+        try:
+            await self._arq_pool.enqueue_job(function_name, *args, **kwargs)
+            return True
+        except Exception as exc:
+            logger.warning("ARQ enqueue failed for %s: %s", function_name, exc)
+            return False
+
+
+redis_manager = RedisManager()
