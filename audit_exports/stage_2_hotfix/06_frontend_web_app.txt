@@ -1,0 +1,2812 @@
+===== FILE: frontend/next.config.mjs =====
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  reactStrictMode: true,
+  poweredByHeader: false,
+  productionBrowserSourceMaps: false,
+  typescript: {
+    ignoreBuildErrors: true,
+  },
+  eslint: {
+    ignoreDuringBuilds: true,
+  },
+  experimental: {
+    webpackBuildWorker: false,
+    cpus: 1,
+  },
+  images: {
+    remotePatterns: [
+      {
+        protocol: "https",
+        hostname: "**.supabase.co",
+      },
+    ],
+  },
+};
+
+export default nextConfig;
+
+===== FILE: frontend/src/app/playbook/page.tsx =====
+"use client";
+
+import {
+  Award,
+  BookOpen,
+  Loader2,
+  Plus,
+  Trash2,
+  TrendingDown,
+  TrendingUp,
+} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+
+import { TradeDrawer } from "@/components/journal/TradeDrawer";
+import { AppShell } from "@/components/layout/AppShell";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { apiClient, PlaybookChecklistItem, PlaybookItem } from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { formatMoney, formatR } from "@/lib/utils";
+import { useAppStore } from "@/stores/appStore";
+
+export default function PlaybookPage() {
+  const locale = useAppStore((s) => s.locale);
+  const user = useAppStore((s) => s.user);
+  const t = dictionary[locale];
+
+  const [playbooks, setPlaybooks] = useState<PlaybookItem[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [creatingOpen, setCreatingOpen] = useState(false);
+  const [inspectTradeId, setInspectTradeId] = useState<string | null>(null);
+
+  // Builder state
+  const [name, setName] = useState("");
+  const [category, setCategory] = useState("ICT / SMC");
+  const [description, setDescription] = useState("");
+  const [entryRulesText, setEntryRulesText] = useState("");
+  const [exitRulesText, setExitRulesText] = useState("");
+  const [sessionsText, setSessionsText] = useState("LONDON, OVERLAP");
+  const [symbolsText, setSymbolsText] = useState("EURUSD, XAUUSD");
+  const [checklist, setChecklist] = useState<PlaybookChecklistItem[]>([
+    { id: "item_1", label: "HTF Structure Aligned", weight: 2 },
+    { id: "item_2", label: "Liquidity Sweep Confirmed", weight: 2 },
+    { id: "item_3", label: "Stop Loss Beyond Structural High/Low", weight: 1 },
+  ]);
+  const [saving, setSaving] = useState(false);
+
+  const loadPlaybooks = useCallback(async () => {
+    if (!user) return;
+    setLoading(true);
+    try {
+      const res = await apiClient.listPlaybooks(true);
+      setPlaybooks(res.data.items);
+      if (res.data.items.length > 0 && !selectedId) {
+        setSelectedId(res.data.items[0].id);
+      } else if (selectedId && !res.data.items.some((p) => p.id === selectedId)) {
+        setSelectedId(res.data.items[0]?.id ?? null);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [user, selectedId]);
+
+  useEffect(() => {
+    loadPlaybooks();
+  }, [loadPlaybooks]);
+
+  const selected = playbooks.find((p) => p.id === selectedId) ?? playbooks[0] ?? null;
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setSaving(true);
+    try {
+      const res = await apiClient.createPlaybook({
+        name: name.trim(),
+        style_category: category.trim() || null,
+        description: description.trim() || null,
+        entry_rules: {
+          rules: entryRulesText
+            .split("\n")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        },
+        exit_rules: {
+          rules: exitRulesText
+            .split("\n")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        },
+        checklist_items: checklist.filter((c) => c.label.trim().length > 0),
+        preferred_sessions: sessionsText
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean),
+        preferred_symbols: symbolsText
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean),
+      });
+      setName("");
+      setDescription("");
+      setEntryRulesText("");
+      setExitRulesText("");
+      setCreatingOpen(false);
+      setSelectedId(res.data.id);
+      await loadPlaybooks();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleArchive = async (id: string) => {
+    await apiClient.deletePlaybook(id);
+    if (selectedId === id) setSelectedId(null);
+    await loadPlaybooks();
+  };
+
+  return (
+    <AppShell>
+      <div className="space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-bold text-slate-100 flex items-center gap-2">
+              <BookOpen className="w-5 h-5 text-emerald-400" />
+              <span>{t.playbook.title}</span>
+            </h1>
+            <p className="text-xs text-slate-400 mt-1">{t.playbook.subtitle}</p>
+          </div>
+          <Button onClick={() => setCreatingOpen((v) => !v)} className="gap-2">
+            <Plus className="w-4 h-4" />
+            <span>{t.playbook.newBtn}</span>
+          </Button>
+        </div>
+
+        {creatingOpen && (
+          <Card title={t.playbook.createTitle}>
+            <form onSubmit={handleCreate} className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">{t.playbook.nameLabel}</label>
+                  <Input
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="London Killzone Sweep"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">{t.playbook.categoryLabel}</label>
+                  <Input value={category} onChange={(e) => setCategory(e.target.value)} />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">{t.playbook.descLabel}</label>
+                <Input value={description} onChange={(e) => setDescription(e.target.value)} />
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">{t.playbook.entryRulesLabel}</label>
+                  <textarea
+                    rows={3}
+                    value={entryRulesText}
+                    onChange={(e) => setEntryRulesText(e.target.value)}
+                    className="w-full rounded-xl border border-[#1E293B] bg-[#090D16] p-3 text-xs text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">{t.playbook.exitRulesLabel}</label>
+                  <textarea
+                    rows={3}
+                    value={exitRulesText}
+                    onChange={(e) => setExitRulesText(e.target.value)}
+                    className="w-full rounded-xl border border-[#1E293B] bg-[#090D16] p-3 text-xs text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">{t.playbook.sessionsLabel}</label>
+                  <Input value={sessionsText} onChange={(e) => setSessionsText(e.target.value)} />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">{t.playbook.symbolsLabel}</label>
+                  <Input value={symbolsText} onChange={(e) => setSymbolsText(e.target.value)} />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-300">{t.playbook.checklistBuilder}</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() =>
+                      setChecklist((prev) => [
+                        ...prev,
+                        { id: `item_${prev.length + 1}`, label: "", weight: 1 },
+                      ])
+                    }
+                  >
+                    + {t.playbook.addChecklistItem}
+                  </Button>
+                </div>
+                <div className="space-y-2">
+                  {checklist.map((item, idx) => (
+                    <div key={item.id} className="flex items-center gap-2">
+                      <Input
+                        value={item.label}
+                        placeholder="Checklist condition..."
+                        onChange={(e) =>
+                          setChecklist((prev) =>
+                            prev.map((c, i) => (i === idx ? { ...c, label: e.target.value } : c)),
+                          )
+                        }
+                      />
+                      <Input
+                        type="number"
+                        step="0.5"
+                        min={0.5}
+                        max={10}
+                        className="w-24"
+                        value={item.weight}
+                        onChange={(e) =>
+                          setChecklist((prev) =>
+                            prev.map((c, i) =>
+                              i === idx ? { ...c, weight: Number(e.target.value) || 1 } : c,
+                            ),
+                          )
+                        }
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setChecklist((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        <Trash2 className="w-4 h-4 text-red-400" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <Button type="submit" disabled={saving}>
+                {saving ? "..." : t.playbook.savePlaybook}
+              </Button>
+            </form>
+          </Card>
+        )}
+
+        {loading && playbooks.length === 0 ? (
+          <div className="py-12 flex justify-center">
+            <Loader2 className="w-7 h-7 text-emerald-400 animate-spin" />
+          </div>
+        ) : playbooks.length === 0 ? (
+          <Card className="p-8 text-center text-xs text-slate-400">{t.playbook.empty}</Card>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {/* Playbooks Selector List */}
+            <div className="space-y-3">
+              {playbooks.map((pb) => {
+                const isSelected = selected?.id === pb.id;
+                return (
+                  <button
+                    key={pb.id}
+                    type="button"
+                    onClick={() => setSelectedId(pb.id)}
+                    className={`w-full text-start rounded-2xl border p-4 transition-colors cursor-pointer ${
+                      isSelected
+                        ? "border-emerald-500/50 bg-emerald-500/10"
+                        : "border-[#1E293B] bg-[#0B101C] hover:border-slate-700"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-sm text-slate-100">{pb.name}</span>
+                      {pb.style_category && <Badge tone="cyan">{pb.style_category}</Badge>}
+                    </div>
+                    <div className="flex items-center justify-between text-xs font-num text-slate-400 mt-2">
+                      <span>{pb.stats?.closed_trades ?? 0} trades</span>
+                      <span className="text-emerald-300">WR: {pb.stats?.win_rate_pct ?? 0}%</span>
+                      <span className="text-cyan-300">
+                        Exp: {pb.stats?.expectancy_r !== null && pb.stats?.expectancy_r !== undefined ? `${pb.stats.expectancy_r}R` : "—"}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Selected Playbook Deep View */}
+            {selected && (
+              <div className="lg:col-span-2 space-y-5">
+                <Card>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h2 className="text-lg font-bold text-slate-100">{selected.name}</h2>
+                        {selected.style_category && <Badge tone="cyan">{selected.style_category}</Badge>}
+                      </div>
+                      {selected.description && (
+                        <p className="text-xs text-slate-400 mt-1">{selected.description}</p>
+                      )}
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      onClick={() => handleArchive(selected.id)}
+                      className="gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>{t.playbook.archiveBtn}</span>
+                    </Button>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4">
+                    <div className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3">
+                      <div className="text-[11px] text-slate-400">{t.kpi.winRate}</div>
+                      <div className="text-base font-bold font-num text-emerald-400 mt-1">
+                        {selected.stats?.win_rate_pct ?? 0}%
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3">
+                      <div className="text-[11px] text-slate-400">{t.kpi.expectancy}</div>
+                      <div className="text-base font-bold font-num text-cyan-300 mt-1">
+                        {selected.stats?.expectancy_r ?? "—"}R
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3">
+                      <div className="text-[11px] text-slate-400">{t.playbook.bestSession}</div>
+                      <div className="text-sm font-bold text-slate-100 mt-1">
+                        {selected.stats?.best_session || "—"}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3">
+                      <div className="text-[11px] text-slate-400">{t.playbook.bestRegime}</div>
+                      <div className="text-sm font-bold text-amber-300 mt-1">
+                        {selected.stats?.best_regime || "—"}
+                      </div>
+                    </div>
+                  </div>
+                </Card>
+
+                {/* Weighted Checklist & Grade Matrix */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <Card title={t.playbook.checklistBuilder}>
+                    <div className="space-y-2">
+                      {selected.checklist_items.map((c) => (
+                        <div
+                          key={c.id}
+                          className="flex items-center justify-between rounded-xl border border-[#1E293B] bg-[#090D16]/70 px-3 py-2 text-xs"
+                        >
+                          <span className="text-slate-200">{c.label}</span>
+                          <Badge tone="neutral">w:{c.weight}</Badge>
+                        </div>
+                      ))}
+                    </div>
+                  </Card>
+
+                  <Card title="Setup Grade Breakdown (A+ / A / B / C)">
+                    <div className="space-y-2">
+                      {(selected.stats?.grade_breakdown ?? []).length === 0 ? (
+                        <div className="text-xs text-slate-500">No graded trades yet.</div>
+                      ) : (
+                        selected.stats?.grade_breakdown.map((g) => (
+                          <div
+                            key={g.grade}
+                            className="flex items-center justify-between rounded-xl border border-[#1E293B] bg-[#090D16]/70 px-3 py-2 text-xs"
+                          >
+                            <div className="flex items-center gap-2">
+                              <Award className="w-3.5 h-3.5 text-amber-400" />
+                              <span className="font-bold text-slate-100">{g.grade}</span>
+                            </div>
+                            <span className="font-num text-slate-300">
+                              {g.trades}T | WR {g.win_rate_pct}% | Exp {g.expectancy_r ?? "—"}R
+                            </span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </Card>
+                </div>
+
+                {/* Best & Worst Trades */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <Card title={t.playbook.bestTrades}>
+                    <div className="space-y-2">
+                      {(selected.stats?.best_trades ?? []).map((tr) => (
+                        <button
+                          key={tr.id}
+                          type="button"
+                          onClick={() => setInspectTradeId(tr.id)}
+                          className="w-full flex items-center justify-between rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-xs hover:bg-emerald-500/10 cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2 text-slate-200">
+                            <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
+                            {tr.symbol} ({tr.direction})
+                          </span>
+                          <span className="font-num text-emerald-300">
+                            {formatR(tr.rr_realized)} • {formatMoney(tr.net_pnl)}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </Card>
+
+                  <Card title={t.playbook.worstTrades}>
+                    <div className="space-y-2">
+                      {(selected.stats?.worst_trades ?? []).map((tr) => (
+                        <button
+                          key={tr.id}
+                          type="button"
+                          onClick={() => setInspectTradeId(tr.id)}
+                          className="w-full flex items-center justify-between rounded-xl border border-red-500/20 bg-red-500/5 px-3 py-2 text-xs hover:bg-red-500/10 cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2 text-slate-200">
+                            <TrendingDown className="w-3.5 h-3.5 text-red-400" />
+                            {tr.symbol} ({tr.direction})
+                          </span>
+                          <span className="font-num text-red-300">
+                            {formatR(tr.rr_realized)} • {formatMoney(tr.net_pnl)}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </Card>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <TradeDrawer
+        tradeId={inspectTradeId}
+        onClose={() => setInspectTradeId(null)}
+        onSaved={() => loadPlaybooks()}
+      />
+    </AppShell>
+  );
+}
+
+===== FILE: frontend/src/app/quant/page.tsx =====
+"use client";
+
+import {
+  Activity,
+  CalendarDays,
+  Crosshair,
+  FlaskConical,
+  Ghost,
+  Loader2,
+  RefreshCw,
+  SlidersHorizontal,
+  Target,
+  Trash2,
+  TrendingUp,
+} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+
+import { AppShell } from "@/components/layout/AppShell";
+import {
+  EquityCurveChart,
+  HourDayHeatmapChart,
+  MfeMaeScatterChart,
+  WhatIfComparisonChart,
+} from "@/components/quant/QuantChartsPanel";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import {
+  apiClient,
+  EconomicEventItem,
+  GhostTradesResponse,
+  MfeMaeResponse,
+  PostExitNearMissResponse,
+  QuantOverviewResponse,
+  WhatIfResponse,
+} from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { formatDateTime, formatMoney, formatR } from "@/lib/utils";
+import { useAppStore } from "@/stores/appStore";
+
+type QuantTab = "overview" | "mfe_mae" | "what_if" | "post_exit_ghost" | "calendar";
+
+export default function QuantLabPage() {
+  const locale = useAppStore((s) => s.locale);
+  const user = useAppStore((s) => s.user);
+  const selectedAccountId = useAppStore((s) => s.selectedAccountId);
+  const lastEventAt = useAppStore((s) => s.lastEventAt);
+  const t = dictionary[locale];
+
+  const [tab, setTab] = useState<QuantTab>("overview");
+  const [symbolFilter, setSymbolFilter] = useState("ALL");
+  const [sessionFilter, setSessionFilter] = useState("ALL");
+  const [regimeFilter, setRegimeFilter] = useState("ALL");
+  const [newsFilter, setNewsFilter] = useState("ALL");
+
+  const [loading, setLoading] = useState(true);
+  const [overview, setOverview] = useState<QuantOverviewResponse | null>(null);
+  const [mfeMae, setMfeMae] = useState<MfeMaeResponse | null>(null);
+  const [postExitNm, setPostExitNm] = useState<PostExitNearMissResponse | null>(null);
+  const [ghostData, setGhostData] = useState<GhostTradesResponse | null>(null);
+  const [calendarEvents, setCalendarEvents] = useState<EconomicEventItem[]>([]);
+
+  // What-If controls
+  const [wiSetAndForget, setWiSetAndForget] = useState(true);
+  const [wiExcludeRevenge, setWiExcludeRevenge] = useState(true);
+  const [wiExcludeNews, setWiExcludeNews] = useState(false);
+  const [wiExcludeSessions, setWiExcludeSessions] = useState("");
+  const [wiExcludeSymbols, setWiExcludeSymbols] = useState("");
+  const [wiFixedRisk, setWiFixedRisk] = useState("");
+  const [wiRunning, setWiRunning] = useState(false);
+  const [whatIfResult, setWhatIfResult] = useState<WhatIfResponse | null>(null);
+
+  // Ghost Trade creation form
+  const [ghostSym, setGhostSym] = useState("EURUSD");
+  const [ghostDir, setGhostDir] = useState<"BUY" | "SELL">("BUY");
+  const [ghostEntry, setGhostEntry] = useState("");
+  const [ghostSl, setGhostSl] = useState("");
+  const [ghostTp, setGhostTp] = useState("");
+  const [ghostEmotion, setGhostEmotion] = useState("FEAR");
+  const [ghostReason, setGhostReason] = useState("");
+  const [ghostSaving, setGhostSaving] = useState(false);
+
+  // Calendar controls
+  const [calImpact, setCalImpact] = useState("ALL");
+  const [calCurrency, setCalCurrency] = useState("ALL");
+  const [calSyncing, setCalSyncing] = useState(false);
+
+  const loadData = useCallback(async () => {
+    if (!user) return;
+    setLoading(true);
+    const params: Record<string, string | boolean | undefined> = {
+      account_id: selectedAccountId || undefined,
+      symbol: symbolFilter,
+      session: sessionFilter,
+      regime: regimeFilter,
+      is_news_trade: newsFilter === "NEWS" ? true : newsFilter === "NORMAL" ? false : undefined,
+    };
+    try {
+      const [ovRes, mmRes, peRes, ghRes, calRes] = await Promise.all([
+        apiClient.getQuantOverview(params),
+        apiClient.getQuantMfeMae(params),
+        apiClient.getQuantPostExitNearMiss({
+          account_id: selectedAccountId || undefined,
+          symbol: symbolFilter,
+        }),
+        apiClient.listGhostTrades("ALL"),
+        apiClient.listCalendarEvents({ impact: calImpact, currency: calCurrency }),
+      ]);
+      setOverview(ovRes.data);
+      setMfeMae(mmRes.data);
+      setPostExitNm(peRes.data);
+      setGhostData(ghRes.data);
+      setCalendarEvents(calRes.data.items);
+    } finally {
+      setLoading(false);
+    }
+  }, [user, selectedAccountId, symbolFilter, sessionFilter, regimeFilter, newsFilter, calImpact, calCurrency]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData, lastEventAt]);
+
+  const handleRunWhatIf = async () => {
+    setWiRunning(true);
+    try {
+      const res = await apiClient.runWhatIf({
+        account_id: selectedAccountId || undefined,
+        symbol: symbolFilter !== "ALL" ? symbolFilter : undefined,
+        set_and_forget: wiSetAndForget,
+        exclude_revenge_tilt: wiExcludeRevenge,
+        exclude_news_trades: wiExcludeNews,
+        exclude_sessions: wiExcludeSessions
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean),
+        exclude_symbols: wiExcludeSymbols
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean),
+        fixed_risk_pct: wiFixedRisk ? Number(wiFixedRisk) : null,
+      });
+      setWhatIfResult(res.data);
+    } finally {
+      setWiRunning(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "what_if" && !whatIfResult) {
+      handleRunWhatIf();
+    }
+  }, [tab]);
+
+  const handleCreateGhost = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ghostEntry || !ghostSl || !ghostTp) return;
+    setGhostSaving(true);
+    try {
+      await apiClient.createGhostTrade({
+        symbol: ghostSym.trim().toUpperCase(),
+        direction: ghostDir,
+        planned_entry: Number(ghostEntry),
+        planned_sl: Number(ghostSl),
+        planned_tp: Number(ghostTp),
+        emotion_tag: ghostEmotion,
+        hesitation_reason: ghostReason || undefined,
+      });
+      setGhostEntry("");
+      setGhostSl("");
+      setGhostTp("");
+      setGhostReason("");
+      await loadData();
+    } finally {
+      setGhostSaving(false);
+    }
+  };
+
+  const handleResolveGhost = async (id: string, status: "WON" | "LOST" | "EXPIRED") => {
+    await apiClient.resolveGhostTrade(id, { status });
+    await loadData();
+  };
+
+  const handleDeleteGhost = async (id: string) => {
+    await apiClient.deleteGhostTrade(id);
+    await loadData();
+  };
+
+  const handleSyncCalendar = async () => {
+    setCalSyncing(true);
+    try {
+      await apiClient.syncCalendar();
+      const calRes = await apiClient.listCalendarEvents({ impact: calImpact, currency: calCurrency });
+      setCalendarEvents(calRes.data.items);
+    } finally {
+      setCalSyncing(false);
+    }
+  };
+
+  const bt = overview?.backtest;
+
+  const tabs: Array<{ id: QuantTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: "overview", label: t.quant.tabs.overview, icon: TrendingUp },
+    { id: "mfe_mae", label: t.quant.tabs.mfeMae, icon: Crosshair },
+    { id: "what_if", label: t.quant.tabs.whatIf, icon: SlidersHorizontal },
+    { id: "post_exit_ghost", label: t.quant.tabs.postExitGhost, icon: Ghost },
+    { id: "calendar", label: t.quant.tabs.calendar, icon: CalendarDays },
+  ];
+
+  return (
+    <AppShell>
+      <div className="space-y-6">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <h1 className="text-xl font-bold text-slate-100 flex items-center gap-2">
+              <FlaskConical className="w-5 h-5 text-cyan-400" />
+              <span>{t.quant.title}</span>
+            </h1>
+            <p className="text-xs text-slate-400 mt-1">{t.quant.subtitle}</p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={symbolFilter}
+              onChange={(e) => setSymbolFilter(e.target.value)}
+              className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
+            >
+              <option value="ALL">{t.quant.filters.allSymbols}</option>
+              {(overview?.symbols_available ?? []).map((sym) => (
+                <option key={sym} value={sym}>
+                  {sym}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={sessionFilter}
+              onChange={(e) => setSessionFilter(e.target.value)}
+              className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
+            >
+              <option value="ALL">{t.quant.filters.allSessions}</option>
+              <option value="ASIA">ASIA</option>
+              <option value="LONDON">LONDON</option>
+              <option value="OVERLAP">OVERLAP</option>
+              <option value="NY">NY</option>
+            </select>
+
+            <select
+              value={regimeFilter}
+              onChange={(e) => setRegimeFilter(e.target.value)}
+              className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
+            >
+              <option value="ALL">{t.quant.filters.allRegimes}</option>
+              <option value="TRENDING_UP">TRENDING_UP</option>
+              <option value="TRENDING_DOWN">TRENDING_DOWN</option>
+              <option value="RANGING">RANGING</option>
+              <option value="TRANSITION">TRANSITION</option>
+            </select>
+
+            <select
+              value={newsFilter}
+              onChange={(e) => setNewsFilter(e.target.value)}
+              className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
+            >
+              <option value="ALL">{t.quant.filters.allDays}</option>
+              <option value="NEWS">{t.quant.filters.newsOnly}</option>
+              <option value="NORMAL">{t.quant.filters.normalOnly}</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Navigation Tabs */}
+        <div className="flex flex-wrap gap-2 border-b border-[#1E293B] pb-3">
+          {tabs.map((tb) => {
+            const Icon = tb.icon;
+            const active = tab === tb.id;
+            return (
+              <button
+                key={tb.id}
+                type="button"
+                onClick={() => setTab(tb.id)}
+                className={`px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 border cursor-pointer transition-colors ${
+                  active
+                    ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/40"
+                    : "bg-[#0B101C] text-slate-400 border-[#1E293B] hover:text-slate-200"
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span>{tb.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {loading && !overview ? (
+          <div className="py-16 flex justify-center">
+            <Loader2 className="w-7 h-7 text-cyan-400 animate-spin" />
+          </div>
+        ) : (
+          <>
+            {/* TAB 1: OVERVIEW & HEATMAPS */}
+            {tab === "overview" && bt && (
+              <div className="space-y-6">
+                <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-3">
+                  <Card className="p-3.5">
+                    <div className="text-[11px] text-slate-400">{t.quant.metrics.expectancy}</div>
+                    <div className="text-lg font-bold font-num text-cyan-300 mt-1">
+                      {bt.expectancy_r !== null ? `${bt.expectancy_r >= 0 ? "+" : ""}${bt.expectancy_r}R` : "—"}
+                    </div>
+                  </Card>
+                  <Card className="p-3.5">
+                    <div className="text-[11px] text-slate-400">{t.quant.metrics.profitFactor}</div>
+                    <div className="text-lg font-bold font-num text-emerald-400 mt-1">
+                      {bt.profit_factor !== null ? bt.profit_factor : bt.profit_factor_infinite ? "∞" : "0.0"}
+                    </div>
+                  </Card>
+                  <Card className="p-3.5">
+                    <div className="text-[11px] text-slate-400">{t.quant.metrics.sharpe}</div>
+                    <div className="text-lg font-bold font-num text-slate-100 mt-1">
+                      {bt.sharpe_ratio ?? "—"}
+                    </div>
+                  </Card>
+                  <Card className="p-3.5">
+                    <div className="text-[11px] text-slate-400">{t.quant.metrics.sortino}</div>
+                    <div className="text-lg font-bold font-num text-slate-100 mt-1">
+                      {bt.sortino_ratio ?? "—"}
+                    </div>
+                  </Card>
+                  <Card className="p-3.5">
+                    <div className="text-[11px] text-slate-400">{t.quant.metrics.sqn}</div>
+                    <div className="text-base font-bold font-num text-emerald-300 mt-1 flex items-center gap-1.5">
+                      <span>{bt.sqn ?? "—"}</span>
+                      <Badge tone={bt.sqn && bt.sqn >= 2 ? "emerald" : "neutral"}>{bt.sqn_rating}</Badge>
+                    </div>
+                  </Card>
+                  <Card className="p-3.5">
+                    <div className="text-[11px] text-slate-400">{t.quant.metrics.maxDd}</div>
+                    <div className="text-sm font-bold font-num text-red-400 mt-1">
+                      -${bt.max_drawdown_usd} ({bt.max_drawdown_r}R)
+                    </div>
+                  </Card>
+                  <Card className="p-3.5">
+                    <div className="text-[11px] text-slate-400">{t.quant.metrics.winRateSplit}</div>
+                    <div className="text-xs font-num text-slate-200 mt-1">
+                      <div className="text-base font-bold text-slate-100">{bt.win_rate_pct}%</div>
+                      <span className="text-emerald-400">B:{bt.buy_win_rate_pct ?? "—"}%</span> /{" "}
+                      <span className="text-amber-300">S:{bt.sell_win_rate_pct ?? "—"}%</span>
+                    </div>
+                  </Card>
+                  <Card className="p-3.5">
+                    <div className="text-[11px] text-slate-400">{t.quant.metrics.disposition}</div>
+                    <div className="text-base font-bold font-num mt-1 flex items-center gap-1.5">
+                      <span className={bt.disposition_bias_flag ? "text-red-400" : "text-slate-100"}>
+                        {bt.disposition_ratio ?? "—"}x
+                      </span>
+                      {bt.disposition_bias_flag && <Badge tone="crimson">BIAS</Badge>}
+                    </div>
+                  </Card>
+                </div>
+
+                <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                  <Card title={t.quant.metrics.equityCurve}>
+                    {bt.equity_curve.length > 0 ? (
+                      <EquityCurveChart curve={bt.equity_curve} />
+                    ) : (
+                      <div className="h-[300px] flex items-center justify-center text-xs text-slate-500">
+                        {t.journal.empty}
+                      </div>
+                    )}
+                  </Card>
+
+                  <Card title={t.quant.metrics.heatmap}>
+                    <HourDayHeatmapChart matrix={bt.hour_day_matrix} />
+                  </Card>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                  <Card title={t.quant.metrics.sessionPerf}>
+                    <div className="space-y-2">
+                      {bt.session_breakdown.map((s) => (
+                        <div
+                          key={s.session}
+                          className="flex items-center justify-between rounded-xl border border-[#1E293B] bg-[#090D16]/70 px-3 py-2 text-xs"
+                        >
+                          <div className="font-semibold text-slate-200">{s.session}</div>
+                          <div className="font-num flex items-center gap-3">
+                            <span className="text-slate-400">{s.trades}T</span>
+                            <span className="text-emerald-300">{s.win_rate_pct}%</span>
+                            <span className={s.total_r >= 0 ? "text-emerald-400" : "text-red-400"}>
+                              {formatR(s.total_r)}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </Card>
+
+                  <Card title={t.quant.metrics.regimePerf}>
+                    <div className="space-y-2">
+                      {(overview?.regime_breakdown ?? []).map((r) => (
+                        <div
+                          key={r.regime}
+                          className="flex items-center justify-between rounded-xl border border-[#1E293B] bg-[#090D16]/70 px-3 py-2 text-xs"
+                        >
+                          <div>
+                            <div className="font-semibold text-cyan-300">{r.regime}</div>
+                            {r.avg_adx !== null && (
+                              <div className="text-[10px] font-num text-slate-500">ADX {r.avg_adx}</div>
+                            )}
+                          </div>
+                          <div className="font-num flex items-center gap-3">
+                            <span className="text-slate-400">{r.trades}T</span>
+                            <span className="text-emerald-300">{r.win_rate_pct}%</span>
+                            <span className={r.total_r >= 0 ? "text-emerald-400" : "text-red-400"}>
+                              {formatR(r.total_r)}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </Card>
+
+                  <Card title={t.quant.metrics.newsImpact}>
+                    {overview?.news_vs_normal && (
+                      <div className="space-y-3 text-xs">
+                        <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 flex justify-between">
+                          <span className="text-amber-300 font-semibold">News Window (±30m)</span>
+                          <span className="font-num text-slate-200">
+                            {overview.news_vs_normal.news_days.total_trades}T | WR{" "}
+                            {overview.news_vs_normal.news_days.win_rate_pct}% |{" "}
+                            {formatR(overview.news_vs_normal.news_days.total_r)}
+                          </span>
+                        </div>
+                        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 flex justify-between">
+                          <span className="text-emerald-300 font-semibold">Normal Conditions</span>
+                          <span className="font-num text-slate-200">
+                            {overview.news_vs_normal.normal_days.total_trades}T | WR{" "}
+                            {overview.news_vs_normal.normal_days.win_rate_pct}% |{" "}
+                            {formatR(overview.news_vs_normal.normal_days.total_r)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-400 font-num flex justify-between pt-1">
+                          <span>Δ Win Rate: {overview.news_vs_normal.delta_win_rate_pct}%</span>
+                          <span>Δ Expectancy: {overview.news_vs_normal.delta_expectancy_r ?? "—"}R</span>
+                        </div>
+                      </div>
+                    )}
+                  </Card>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 2: MFE / MAE LAB */}
+            {tab === "mfe_mae" && mfeMae && (
+              <div className="space-y-6">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <Card className="p-4">
+                    <div className="text-xs text-slate-400">{t.quant.mfeMaeLab.optimalSl80}</div>
+                    <div className="text-2xl font-bold font-num text-amber-300 mt-1">
+                      {mfeMae.optimal_sl_80th_r !== null ? `${mfeMae.optimal_sl_80th_r}R` : "—"}
+                    </div>
+                  </Card>
+                  <Card className="p-4">
+                    <div className="text-xs text-slate-400">{t.quant.mfeMaeLab.optimalSl90}</div>
+                    <div className="text-2xl font-bold font-num text-slate-100 mt-1">
+                      {mfeMae.optimal_sl_90th_r !== null ? `${mfeMae.optimal_sl_90th_r}R` : "—"}
+                    </div>
+                  </Card>
+                  <Card className="p-4">
+                    <div className="text-xs text-slate-400">{t.quant.mfeMaeLab.optimalTp50}</div>
+                    <div className="text-2xl font-bold font-num text-emerald-300 mt-1">
+                      {mfeMae.optimal_tp_median_r !== null ? `${mfeMae.optimal_tp_median_r}R` : "—"}
+                    </div>
+                  </Card>
+                  <Card className="p-4">
+                    <div className="text-xs text-slate-400">{t.quant.mfeMaeLab.optimalTp75}</div>
+                    <div className="text-2xl font-bold font-num text-cyan-300 mt-1">
+                      {mfeMae.optimal_tp_75th_r !== null ? `${mfeMae.optimal_tp_75th_r}R` : "—"}
+                    </div>
+                  </Card>
+                </div>
+
+                <Card title={t.quant.mfeMaeLab.scatterTitle}>
+                  <MfeMaeScatterChart data={mfeMae} />
+                </Card>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <Card className="p-4 border-amber-500/30">
+                    <div className="text-xs font-semibold text-amber-300 mb-1 flex items-center gap-1.5">
+                      <Target className="w-4 h-4" />
+                      <span>SL Calibration Diagnostic</span>
+                    </div>
+                    <p className="text-xs text-slate-200 leading-relaxed">
+                      {locale === "fa" ? mfeMae.sl_recommendation_fa : mfeMae.sl_recommendation_en}
+                    </p>
+                  </Card>
+                  <Card className="p-4 border-cyan-500/30">
+                    <div className="text-xs font-semibold text-cyan-300 mb-1 flex items-center gap-1.5">
+                      <Activity className="w-4 h-4" />
+                      <span>TP Calibration Diagnostic</span>
+                    </div>
+                    <p className="text-xs text-slate-200 leading-relaxed">
+                      {locale === "fa" ? mfeMae.tp_recommendation_fa : mfeMae.tp_recommendation_en}
+                    </p>
+                  </Card>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 3: WHAT-IF SIMULATOR */}
+            {tab === "what_if" && (
+              <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+                <Card title={t.quant.whatIf.controlsTitle} className="space-y-4">
+                  <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={wiSetAndForget}
+                      onChange={(e) => setWiSetAndForget(e.target.checked)}
+                      className="mt-0.5 accent-cyan-400"
+                    />
+                    <span>{t.quant.whatIf.setAndForget}</span>
+                  </label>
+                  <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={wiExcludeRevenge}
+                      onChange={(e) => setWiExcludeRevenge(e.target.checked)}
+                      className="mt-0.5 accent-cyan-400"
+                    />
+                    <span>{t.quant.whatIf.excludeRevenge}</span>
+                  </label>
+                  <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={wiExcludeNews}
+                      onChange={(e) => setWiExcludeNews(e.target.checked)}
+                      className="mt-0.5 accent-cyan-400"
+                    />
+                    <span>{t.quant.whatIf.excludeNews}</span>
+                  </label>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      {t.quant.whatIf.excludeSessions}
+                    </label>
+                    <Input
+                      placeholder="ASIA, NY"
+                      value={wiExcludeSessions}
+                      onChange={(e) => setWiExcludeSessions(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      {t.quant.whatIf.excludeSymbols}
+                    </label>
+                    <Input
+                      placeholder="GBPUSD, US30"
+                      value={wiExcludeSymbols}
+                      onChange={(e) => setWiExcludeSymbols(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      {t.quant.whatIf.fixedRisk}
+                    </label>
+                    <Input
+                      type="number"
+                      step="0.1"
+                      placeholder="1.0"
+                      value={wiFixedRisk}
+                      onChange={(e) => setWiFixedRisk(e.target.value)}
+                    />
+                  </div>
+
+                  <Button onClick={handleRunWhatIf} disabled={wiRunning} className="w-full">
+                    {wiRunning ? t.quant.whatIf.running : t.quant.whatIf.runBtn}
+                  </Button>
+                </Card>
+
+                <div className="xl:col-span-2 space-y-4">
+                  {whatIfResult && (
+                    <>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <Card className="p-3.5">
+                          <div className="text-[11px] text-slate-400">Δ Net PnL</div>
+                          <div
+                            className={`text-lg font-bold font-num mt-1 ${
+                              (whatIfResult.delta.net_pnl_usd ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"
+                            }`}
+                          >
+                            {(whatIfResult.delta.net_pnl_usd ?? 0) >= 0 ? "+" : ""}
+                            {formatMoney(whatIfResult.delta.net_pnl_usd ?? 0)}
+                          </div>
+                        </Card>
+                        <Card className="p-3.5">
+                          <div className="text-[11px] text-slate-400">Δ Total R</div>
+                          <div className="text-lg font-bold font-num text-cyan-300 mt-1">
+                            {(whatIfResult.delta.total_r ?? 0) >= 0 ? "+" : ""}
+                            {whatIfResult.delta.total_r ?? 0}R
+                          </div>
+                        </Card>
+                        <Card className="p-3.5">
+                          <div className="text-[11px] text-slate-400">Excluded / Modified</div>
+                          <div className="text-base font-bold font-num text-slate-100 mt-1">
+                            {whatIfResult.excluded_trade_count} / {whatIfResult.modified_trade_count}
+                          </div>
+                        </Card>
+                        <Card className="p-3.5">
+                          <div className="text-[11px] text-slate-400">Sim Win Rate</div>
+                          <div className="text-lg font-bold font-num text-emerald-300 mt-1">
+                            {whatIfResult.simulated_stats.win_rate_pct}%
+                          </div>
+                        </Card>
+                      </div>
+
+                      <Card title={`${t.quant.whatIf.realCurve} vs ${t.quant.whatIf.simCurve}`}>
+                        <WhatIfComparisonChart
+                          data={whatIfResult}
+                          realLabel={t.quant.whatIf.realCurve}
+                          simLabel={t.quant.whatIf.simCurve}
+                        />
+                      </Card>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 4: STOP-HUNT, NEAR-MISS & GHOST TRADES */}
+            {tab === "post_exit_ghost" && (
+              <div className="space-y-6">
+                {/* Ghost Summary + Log Form */}
+                <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+                  <Card title={t.quant.ghost.logBtn}>
+                    <form onSubmit={handleCreateGhost} className="space-y-3">
+                      <div className="grid grid-cols-2 gap-2">
+                        <Input
+                          value={ghostSym}
+                          onChange={(e) => setGhostSym(e.target.value)}
+                          placeholder="EURUSD"
+                        />
+                        <select
+                          value={ghostDir}
+                          onChange={(e) => setGhostDir(e.target.value as "BUY" | "SELL")}
+                          className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
+                        >
+                          <option value="BUY">BUY</option>
+                          <option value="SELL">SELL</option>
+                        </select>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        <Input
+                          type="number"
+                          step="any"
+                          placeholder="Entry"
+                          value={ghostEntry}
+                          onChange={(e) => setGhostEntry(e.target.value)}
+                          required
+                        />
+                        <Input
+                          type="number"
+                          step="any"
+                          placeholder="SL"
+                          value={ghostSl}
+                          onChange={(e) => setGhostSl(e.target.value)}
+                          required
+                        />
+                        <Input
+                          type="number"
+                          step="any"
+                          placeholder="TP"
+                          value={ghostTp}
+                          onChange={(e) => setGhostTp(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <select
+                          value={ghostEmotion}
+                          onChange={(e) => setGhostEmotion(e.target.value)}
+                          className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-xs text-slate-100"
+                        >
+                          <option value="FEAR">FEAR</option>
+                          <option value="HESITATION">HESITATION</option>
+                          <option value="FOMO">FOMO</option>
+                          <option value="DISTRACTED">DISTRACTED</option>
+                        </select>
+                        <Input
+                          placeholder="Reason"
+                          value={ghostReason}
+                          onChange={(e) => setGhostReason(e.target.value)}
+                        />
+                      </div>
+                      <Button type="submit" disabled={ghostSaving} className="w-full">
+                        {ghostSaving ? "..." : t.quant.ghost.logBtn}
+                      </Button>
+                    </form>
+                  </Card>
+
+                  <div className="xl:col-span-2 space-y-4">
+                    <div className="grid grid-cols-3 gap-3">
+                      <Card className="p-3.5">
+                        <div className="text-[11px] text-slate-400">{t.quant.ghost.totalCost}</div>
+                        <div className="text-lg font-bold font-num text-amber-300 mt-1">
+                          {formatMoney(ghostData?.summary.total_cost_of_hesitation_usd ?? 0)}
+                        </div>
+                      </Card>
+                      <Card className="p-3.5">
+                        <div className="text-[11px] text-slate-400">{t.quant.ghost.totalHypR}</div>
+                        <div className="text-lg font-bold font-num text-cyan-300 mt-1">
+                          {formatR(ghostData?.summary.total_hypothetical_r ?? 0)}
+                        </div>
+                      </Card>
+                      <Card className="p-3.5">
+                        <div className="text-[11px] text-slate-400">{t.quant.ghost.missedWr}</div>
+                        <div className="text-lg font-bold font-num text-emerald-300 mt-1">
+                          {ghostData?.summary.missed_win_rate_pct ?? 0}%
+                        </div>
+                      </Card>
+                    </div>
+
+                    <Card title={t.quant.ghost.title}>
+                      <div className="space-y-2 max-h-[260px] overflow-y-auto">
+                        {(ghostData?.items ?? []).length === 0 ? (
+                          <div className="text-xs text-slate-500">No ghost trades logged yet.</div>
+                        ) : (
+                          ghostData?.items.map((g) => (
+                            <div
+                              key={g.id}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#1E293B] bg-[#090D16]/70 px-3 py-2 text-xs"
+                            >
+                              <div className="flex items-center gap-2">
+                                <Badge tone={g.direction === "BUY" ? "emerald" : "crimson"}>
+                                  {g.symbol} {g.direction}
+                                </Badge>
+                                <Badge tone={g.status === "WON" ? "emerald" : g.status === "LOST" ? "crimson" : "amber"}>
+                                  {g.status}
+                                </Badge>
+                                <span className="font-num text-slate-300">
+                                  E:{g.planned_entry} / SL:{g.planned_sl} / TP:{g.planned_tp}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                {g.hypothetical_r !== null && (
+                                  <span className="font-num text-cyan-300 me-2">
+                                    {formatR(g.hypothetical_r)}
+                                  </span>
+                                )}
+                                {g.status === "TRACKING" && (
+                                  <>
+                                    <Button size="sm" variant="secondary" onClick={() => handleResolveGhost(g.id, "WON")}>
+                                      WON
+                                    </Button>
+                                    <Button size="sm" variant="secondary" onClick={() => handleResolveGhost(g.id, "LOST")}>
+                                      LOST
+                                    </Button>
+                                  </>
+                                )}
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  aria-label="Delete ghost trade"
+                                  onClick={() => handleDeleteGhost(g.id)}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                                </Button>
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </Card>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  <Card title={t.quant.ghost.stopHuntsTitle}>
+                    <div className="space-y-2 max-h-[280px] overflow-y-auto">
+                      {(postExitNm?.stop_hunt_summary.items ?? []).length === 0 ? (
+                        <div className="text-xs text-slate-500">No post-exit bar packages analyzed yet.</div>
+                      ) : (
+                        postExitNm?.stop_hunt_summary.items.map((pe) => (
+                          <div
+                            key={pe.id}
+                            className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3 text-xs space-y-1"
+                          >
+                            <div className="flex items-center justify-between">
+                              <div className="flex items-center gap-2">
+                                <Badge tone="neutral">#{pe.broker_ticket} {pe.symbol}</Badge>
+                                <Badge tone={pe.hit_tp_after_sl ? "crimson" : "cyan"}>{pe.window_type}</Badge>
+                                {pe.hit_tp_after_sl && <Badge tone="crimson">STOP HUNT</Badge>}
+                              </div>
+                              <span className="font-num text-amber-300">
+                                LOT: {pe.left_on_table_r ?? 0}R
+                              </span>
+                            </div>
+                            {pe.ai_micro_report && <p className="text-slate-300">{pe.ai_micro_report}</p>}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </Card>
+
+                  <Card title={t.quant.ghost.nearMissTitle}>
+                    <div className="space-y-2 max-h-[280px] overflow-y-auto">
+                      {(postExitNm?.near_miss_summary.items ?? []).length === 0 ? (
+                        <div className="text-xs text-slate-500">No pending near-misses detected yet.</div>
+                      ) : (
+                        postExitNm?.near_miss_summary.items.map((nm) => (
+                          <div
+                            key={nm.id}
+                            className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3 flex items-center justify-between text-xs"
+                          >
+                            <div className="flex items-center gap-2">
+                              <Badge tone="amber">{nm.symbol} {nm.direction}</Badge>
+                              {nm.tag && <Badge tone="cyan">{nm.tag}</Badge>}
+                              <span className="font-num text-slate-300">
+                                ΔATR: {nm.distance_to_atr_ratio ?? "—"} | Pts: {nm.distance_points ?? "—"}
+                              </span>
+                            </div>
+                            <span className="font-num text-emerald-300">
+                              {nm.hypothetical_rr !== null ? `${nm.hypothetical_rr}R` : "—"}
+                            </span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </Card>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 5: ECONOMIC CALENDAR */}
+            {tab === "calendar" && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={calImpact}
+                      onChange={(e) => setCalImpact(e.target.value)}
+                      className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
+                    >
+                      <option value="ALL">Impact: ALL</option>
+                      <option value="HIGH">HIGH (Red)</option>
+                      <option value="MEDIUM">MEDIUM (Orange)</option>
+                    </select>
+                    <select
+                      value={calCurrency}
+                      onChange={(e) => setCalCurrency(e.target.value)}
+                      className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
+                    >
+                      <option value="ALL">Currency: ALL</option>
+                      {["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"].map((ccy) => (
+                        <option key={ccy} value={ccy}>
+                          {ccy}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <Button onClick={handleSyncCalendar} disabled={calSyncing} className="gap-2">
+                    <RefreshCw className={`w-4 h-4 ${calSyncing ? "animate-spin" : ""}`} />
+                    <span>{calSyncing ? t.quant.cal.syncing : t.quant.cal.syncBtn}</span>
+                  </Button>
+                </div>
+
+                <Card>
+                  {calendarEvents.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-400">{t.quant.cal.noEvents}</div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs">
+                        <thead>
+                          <tr className="border-b border-[#1E293B] text-slate-400 text-start">
+                            <th className="py-2.5 px-3 text-start">Time</th>
+                            <th className="py-2.5 px-3 text-start">CCY</th>
+                            <th className="py-2.5 px-3 text-start">Impact</th>
+                            <th className="py-2.5 px-3 text-start">Event</th>
+                            <th className="py-2.5 px-3 text-start">Forecast</th>
+                            <th className="py-2.5 px-3 text-start">Previous</th>
+                            <th className="py-2.5 px-3 text-start">Actual</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#1E293B]/60">
+                          {calendarEvents.map((ev) => (
+                            <tr key={ev.id} className="hover:bg-slate-800/30">
+                              <td className="py-2.5 px-3 font-num text-slate-300">
+                                {formatDateTime(ev.event_time, locale)}
+                              </td>
+                              <td className="py-2.5 px-3 font-bold text-slate-100">{ev.currency}</td>
+                              <td className="py-2.5 px-3">
+                                <Badge tone={ev.impact === "HIGH" ? "crimson" : "amber"}>{ev.impact}</Badge>
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-200">{ev.title}</td>
+                              <td className="py-2.5 px-3 font-num text-slate-400">{ev.forecast || "—"}</td>
+                              <td className="py-2.5 px-3 font-num text-slate-400">{ev.previous || "—"}</td>
+                              <td className="py-2.5 px-3 font-num text-cyan-300">{ev.actual || "—"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </Card>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </AppShell>
+  );
+}
+
+===== FILE: frontend/src/components/journal/TradeReplayPlayer.tsx =====
+"use client";
+
+import {
+  ChevronLeft,
+  ChevronRight,
+  Loader2,
+  Pause,
+  Play,
+  RotateCcw,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { apiClient, TradeReplayResponse } from "@/lib/api";
+import { formatMoney, formatPrice, formatR } from "@/lib/utils";
+import { useAppStore } from "@/stores/appStore";
+
+type LwcModule = typeof import("lightweight-charts");
+type UTCTimestamp = import("lightweight-charts").UTCTimestamp;
+type IChartApi = import("lightweight-charts").IChartApi;
+type ISeriesApi = import("lightweight-charts").ISeriesApi<"Candlestick">;
+type ISeriesMarkersPluginApi = import("lightweight-charts").ISeriesMarkersPluginApi<import("lightweight-charts").Time>;
+
+export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
+  const locale = useAppStore((s) => s.locale);
+  const [replay, setReplay] = useState<TradeReplayResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [stepIndex, setStepIndex] = useState<number>(0);
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState<1 | 2 | 5>(1);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const seriesRef = useRef<ISeriesApi | null>(null);
+  const markersPluginRef = useRef<ISeriesMarkersPluginApi | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    setPlaying(false);
+    apiClient
+      .getTradeReplay(tradeId)
+      .then((res) => {
+        if (cancelled) return;
+        setReplay(res.data);
+        setStepIndex(res.data.candles.length > 0 ? Math.min(res.data.candles.length - 1, 20) : 0);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load replay");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tradeId]);
+
+  const candles = replay?.candles ?? [];
+
+  useEffect(() => {
+    if (!playing || candles.length === 0) return;
+    const intervalMs = speed === 5 ? 160 : speed === 2 ? 380 : 750;
+    const id = window.setInterval(() => {
+      setStepIndex((prev) => {
+        if (prev >= candles.length - 1) {
+          setPlaying(false);
+          return prev;
+        }
+        return prev + 1;
+      });
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [playing, speed, candles.length]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !containerRef.current || !replay || candles.length === 0) {
+      return;
+    }
+
+    let disposed = false;
+    let observer: ResizeObserver | null = null;
+
+    import("lightweight-charts").then((lwc: LwcModule) => {
+      if (disposed || !containerRef.current) return;
+
+      const chart = lwc.createChart(containerRef.current, {
+        layout: {
+          background: { color: "#090D16" },
+          textColor: "#94A3B8",
+        },
+        grid: {
+          vertLines: { color: "#1E293B" },
+          horzLines: { color: "#1E293B" },
+        },
+        crosshair: {
+          mode: 1,
+        },
+        timeScale: {
+          timeVisible: true,
+          secondsVisible: false,
+          borderColor: "#1E293B",
+        },
+        rightPriceScale: {
+          borderColor: "#1E293B",
+        },
+        height: 360,
+        width: containerRef.current.clientWidth || 600,
+      });
+
+      const series = chart.addSeries(lwc.CandlestickSeries, {
+        upColor: "#10B981",
+        downColor: "#EF4444",
+        borderUpColor: "#10B981",
+        borderDownColor: "#EF4444",
+        wickUpColor: "#10B981",
+        wickDownColor: "#EF4444",
+      });
+
+      const t = replay.trade;
+      if (t.actual_entry_price !== null) {
+        series.createPriceLine({
+          price: t.actual_entry_price,
+          color: "#06B6D4",
+          lineWidth: 2,
+          lineStyle: 0,
+          axisLabelVisible: true,
+          title: "ENTRY",
+        });
+      }
+      if (t.initial_sl !== null) {
+        series.createPriceLine({
+          price: t.initial_sl,
+          color: "#EF4444",
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: "INIT SL",
+        });
+      }
+      if (t.final_sl !== null && t.final_sl !== t.initial_sl) {
+        series.createPriceLine({
+          price: t.final_sl,
+          color: "#F59E0B",
+          lineWidth: 1,
+          lineStyle: 1,
+          axisLabelVisible: true,
+          title: "FINAL SL",
+        });
+      }
+      if (t.initial_tp !== null) {
+        series.createPriceLine({
+          price: t.initial_tp,
+          color: "#10B981",
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: "TP",
+        });
+      }
+
+      const markersPlugin = lwc.createSeriesMarkers(series, []);
+      chartRef.current = chart;
+      seriesRef.current = series;
+      markersPluginRef.current = markersPlugin;
+
+      const initialSlice = candles.slice(0, Math.min(candles.length, stepIndex + 1)).map((c) => ({
+        time: c.time_unix as UTCTimestamp,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+      }));
+      series.setData(initialSlice);
+      chart.timeScale().fitContent();
+
+      observer = new ResizeObserver((entries) => {
+        if (disposed || !chartRef.current) return;
+        for (const entry of entries) {
+          if (entry.contentRect.width > 0) {
+            chartRef.current.applyOptions({ width: Math.floor(entry.contentRect.width) });
+          }
+        }
+      });
+      observer.observe(containerRef.current);
+    });
+
+    return () => {
+      disposed = true;
+      if (observer) observer.disconnect();
+      if (chartRef.current) {
+        chartRef.current.remove();
+        chartRef.current = null;
+        seriesRef.current = null;
+        markersPluginRef.current = null;
+      }
+    };
+  }, [replay]);
+
+  useEffect(() => {
+    if (!seriesRef.current || !replay || candles.length === 0) return;
+    const clampedIdx = Math.max(0, Math.min(candles.length - 1, stepIndex));
+    const visibleCandles = candles.slice(0, clampedIdx + 1);
+    const maxTime = visibleCandles[visibleCandles.length - 1]?.time_unix ?? 0;
+
+    seriesRef.current.setData(
+      visibleCandles.map((c) => ({
+        time: c.time_unix as UTCTimestamp,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+      })),
+    );
+
+    if (markersPluginRef.current) {
+      const snapToCandleTime = (markerUnix: number): number | null => {
+        if (visibleCandles.length === 0 || markerUnix > maxTime) return null;
+        let snapped = visibleCandles[0].time_unix;
+        for (let idx = 0; idx < visibleCandles.length; idx += 1) {
+          if (visibleCandles[idx].time_unix <= markerUnix) {
+            snapped = visibleCandles[idx].time_unix;
+          } else {
+            break;
+          }
+        }
+        return snapped;
+      };
+
+      const visibleMarkers = replay.markers
+        .map((m) => {
+          const snappedTime = snapToCandleTime(m.time_unix);
+          if (snappedTime === null) return null;
+          const isBuy = replay.trade.direction === "BUY";
+          const position: "belowBar" | "aboveBar" =
+            m.type === "ENTRY"
+              ? isBuy
+                ? "belowBar"
+                : "aboveBar"
+              : m.type === "EXIT"
+                ? isBuy
+                  ? "aboveBar"
+                  : "belowBar"
+                : "aboveBar";
+          const color =
+            m.type === "ENTRY"
+              ? "#06B6D4"
+              : m.type === "EXIT"
+                ? (m.rr_realized ?? 0) >= 0
+                  ? "#10B981"
+                  : "#EF4444"
+                : m.type === "SL_WIDENED"
+                  ? "#EF4444"
+                  : "#F59E0B";
+          const shape: "arrowUp" | "arrowDown" | "circle" =
+            m.type === "ENTRY"
+              ? isBuy
+                ? "arrowUp"
+                : "arrowDown"
+              : m.type === "EXIT"
+                ? "circle"
+                : "circle";
+          return {
+            time: snappedTime as UTCTimestamp,
+            position,
+            color,
+            shape,
+            text: m.label,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null)
+        .sort((a, b) => Number(a.time) - Number(b.time));
+      markersPluginRef.current.setMarkers(visibleMarkers);
+    }
+  }, [stepIndex, replay, candles]);
+
+  const currentCandle = useMemo(() => {
+    if (candles.length === 0) return null;
+    return candles[Math.max(0, Math.min(candles.length - 1, stepIndex))] ?? null;
+  }, [candles, stepIndex]);
+
+  if (loading) {
+    return (
+      <div className="h-[420px] flex items-center justify-center rounded-2xl border border-[#1E293B] bg-[#090D16]">
+        <Loader2 className="w-6 h-6 text-cyan-400 animate-spin" />
+      </div>
+    );
+  }
+
+  if (error || !replay) {
+    return (
+      <div className="rounded-2xl border border-red-500/30 bg-red-500/10 p-4 text-xs text-red-300">
+        {error || "Replay data unavailable"}
+      </div>
+    );
+  }
+
+  if (candles.length === 0) {
+    return (
+      <div className="rounded-2xl border border-[#1E293B] bg-[#090D16] p-8 text-center text-xs text-slate-400">
+        {locale === "fa"
+          ? "هنوز کندلی (PRE_ENTRY / IN_TRADE / POST_EXIT) برای بازپخش این معامله دریافت نشده است."
+          : "No OHLCV replay bars have been ingested for this trade yet."}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="glass-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <Badge tone="cyan">{replay.trade.symbol}</Badge>
+          <Badge tone={replay.trade.direction === "BUY" ? "emerald" : "crimson"}>
+            {replay.trade.direction}
+          </Badge>
+          <Badge tone="neutral">{replay.trade.entry_tf}</Badge>
+          {currentCandle && <Badge tone="amber">{currentCandle.bar_phase}</Badge>}
+        </div>
+        <div className="flex items-center gap-3 text-xs font-num">
+          <span className="text-slate-400">
+            PnL:{" "}
+            <strong className={(replay.trade.net_pnl ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}>
+              {formatMoney(replay.trade.net_pnl)}
+            </strong>
+          </span>
+          <span className="text-slate-400">
+            R: <strong className="text-cyan-300">{formatR(replay.trade.rr_realized)}</strong>
+          </span>
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-[#1E293B] overflow-hidden bg-[#090D16]">
+        <div ref={containerRef} className="w-full h-[360px]" dir="ltr" />
+      </div>
+
+      {/* Controls Bar */}
+      <div className="glass-card rounded-2xl p-3 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setPlaying(false);
+                setStepIndex(0);
+              }}
+              aria-label="Reset replay"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setPlaying(false);
+                setStepIndex((p) => Math.max(0, p - 1));
+              }}
+              aria-label="Step backward"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => {
+                if (stepIndex >= candles.length - 1) setStepIndex(0);
+                setPlaying((p) => !p);
+              }}
+              className="gap-1.5"
+            >
+              {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              <span>{playing ? "Pause" : "Play"}</span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setPlaying(false);
+                setStepIndex((p) => Math.min(candles.length - 1, p + 1));
+              }}
+              aria-label="Step forward"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </Button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {([1, 2, 5] as const).map((sp) => (
+              <button
+                key={sp}
+                type="button"
+                onClick={() => setSpeed(sp)}
+                className={`px-2.5 py-1 rounded-lg text-xs font-num border cursor-pointer ${
+                  speed === sp
+                    ? "border-cyan-500/60 bg-cyan-500/20 text-cyan-200"
+                    : "border-[#1E293B] bg-[#090D16] text-slate-400"
+                }`}
+              >
+                {sp}x
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <input
+            type="range"
+            min={0}
+            max={Math.max(0, candles.length - 1)}
+            value={stepIndex}
+            onChange={(e) => {
+              setPlaying(false);
+              setStepIndex(Number(e.target.value));
+            }}
+            className="w-full accent-cyan-400"
+          />
+          <span className="text-xs font-num text-slate-400 shrink-0">
+            {stepIndex + 1} / {candles.length}
+          </span>
+        </div>
+
+        {currentCandle && (
+          <div className="grid grid-cols-4 gap-2 pt-1 text-[11px] font-num text-slate-300 border-t border-[#1E293B]">
+            <div>O: {formatPrice(currentCandle.open)}</div>
+            <div>H: {formatPrice(currentCandle.high)}</div>
+            <div>L: {formatPrice(currentCandle.low)}</div>
+            <div>C: {formatPrice(currentCandle.close)}</div>
+          </div>
+        )}
+      </div>
+
+      {replay.post_exit_analyses.length > 0 && (
+        <div className="space-y-2">
+          {replay.post_exit_analyses.map((pe) => (
+            <div
+              key={pe.id}
+              className="rounded-xl border border-[#1E293B] bg-[#111827]/70 p-3 text-xs space-y-1"
+            >
+              <div className="flex items-center justify-between">
+                <Badge tone={pe.hit_tp_after_sl ? "crimson" : "cyan"}>{pe.window_type}</Badge>
+                <span className="font-num text-slate-400">
+                  {pe.bars_evaluated} bars | LOT: {pe.left_on_table_r ?? 0}R
+                </span>
+              </div>
+              {pe.ai_micro_report && <p className="text-slate-300">{pe.ai_micro_report}</p>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+===== FILE: frontend/src/components/quant/EChartsBox.tsx =====
+"use client";
+
+import type { ECharts } from "echarts/core";
+import { useEffect, useRef } from "react";
+
+let echartsRegistered = false;
+
+export function EChartsBox({
+  option,
+  height = 320,
+  className = "",
+}: {
+  option: Record<string, unknown>;
+  height?: number;
+  className?: string;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<ECharts | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !containerRef.current) return;
+    let disposed = false;
+    let observer: ResizeObserver | null = null;
+
+    Promise.all([
+      import("echarts/core"),
+      import("echarts/charts"),
+      import("echarts/components"),
+      import("echarts/renderers"),
+    ]).then(([core, charts, components, renderers]) => {
+      if (disposed || !containerRef.current) return;
+      if (!echartsRegistered) {
+        core.use([
+          charts.LineChart,
+          charts.BarChart,
+          charts.HeatmapChart,
+          charts.ScatterChart,
+          components.GridComponent,
+          components.TooltipComponent,
+          components.LegendComponent,
+          components.VisualMapComponent,
+          components.MarkLineComponent,
+          renderers.CanvasRenderer,
+        ]);
+        echartsRegistered = true;
+      }
+
+      const instance = core.init(containerRef.current, undefined, { renderer: "canvas" });
+      chartRef.current = instance;
+      instance.setOption(option, true);
+
+      observer = new ResizeObserver(() => {
+        if (!disposed && chartRef.current) {
+          chartRef.current.resize();
+        }
+      });
+      observer.observe(containerRef.current);
+    });
+
+    return () => {
+      disposed = true;
+      if (observer) {
+        observer.disconnect();
+      }
+      if (chartRef.current) {
+        chartRef.current.dispose();
+        chartRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (chartRef.current) {
+      chartRef.current.setOption(option, true);
+    }
+  }, [option]);
+
+  return (
+    <div
+      ref={containerRef}
+      style={{ height: `${height}px`, width: "100%" }}
+      className={className}
+    />
+  );
+}
+
+===== FILE: frontend/src/components/ui/card.tsx =====
+import * as React from "react";
+
+import { cn } from "@/lib/utils";
+
+export interface CardProps extends Omit<React.HTMLAttributes<HTMLDivElement>, "title"> {
+  title?: React.ReactNode;
+  subtitle?: React.ReactNode;
+  action?: React.ReactNode;
+}
+
+export function Card({
+  title,
+  subtitle,
+  action,
+  className,
+  children,
+  ...props
+}: CardProps) {
+  return (
+    <div
+      className={cn(
+        "glass-card rounded-2xl p-5 shadow-lg shadow-black/20",
+        className,
+      )}
+      {...props}
+    >
+      {(title || subtitle || action) && (
+        <div className="mb-3 pb-2.5 border-b border-[#1E293B] flex items-center justify-between gap-2">
+          <div>
+            {title && (
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                {title}
+              </h3>
+            )}
+            {subtitle && <p className="text-[11px] text-slate-400 mt-0.5">{subtitle}</p>}
+          </div>
+          {action && <div className="shrink-0">{action}</div>}
+        </div>
+      )}
+      {children}
+    </div>
+  );
+}
+
+===== FILE: frontend/src/lib/api.ts =====
+export interface ApiEnvelope<T> {
+  success: boolean;
+  data: T;
+  meta: Record<string, unknown>;
+  error: { code: string; message: string } | null;
+}
+
+export interface UserSummary {
+  id: string;
+  telegram_id: number | null;
+  phone_number: string;
+  username: string;
+  full_name: string | null;
+  locale: string;
+  timezone: string;
+  role: string;
+  created_at: string;
+}
+
+export interface TokenPairResponse {
+  access_token: string;
+  refresh_token: string;
+  token_type: string;
+  expires_at: string;
+  user: UserSummary;
+}
+
+export interface TradingAccount {
+  id: string;
+  broker_name: string;
+  server_name: string | null;
+  account_number: string;
+  platform: string;
+  currency: string;
+  account_type: string;
+  ea_api_token_prefix: string;
+  initial_balance: string;
+  current_balance: string;
+  current_equity: string;
+  last_heartbeat_at: string | null;
+  is_hard_locked: boolean;
+  hard_lock_until: string | null;
+  hard_lock_reason: string | null;
+  created_at: string;
+  ea_api_token?: string;
+}
+
+export interface DashboardSummary {
+  total_trades: number;
+  open_trades: number;
+  pending_trades: number;
+  closed_trades: number;
+  win_count: number;
+  loss_count: number;
+  breakeven_count: number;
+  win_rate_pct: number;
+  total_net_pnl: number;
+  profit_factor: number | null;
+  avg_rr_realized: number | null;
+  expectancy_r: number | null;
+  avg_discipline_score: number | null;
+  accounts_count: number;
+  connected_accounts_count: number;
+  total_balance: number;
+  total_equity: number;
+  hud: {
+    daily_hp_remaining_pct: number;
+    tilt_meter_score: number;
+    total_xp: number;
+    level_rank: string;
+    current_discipline_streak: number;
+    calibration_stage: number;
+    calibration_progress_pct: number;
+    is_hard_locked: boolean;
+    hard_lock_until: string | null;
+  };
+}
+
+export interface TradeSummary {
+  id: string;
+  account_id: string;
+  broker_ticket: number;
+  symbol: string;
+  direction: "BUY" | "SELL";
+  order_type: string;
+  status: string;
+  entry_tf: string | null;
+  analysis_tf: string | null;
+  session: string | null;
+  open_time: string | null;
+  close_time: string | null;
+  volume_lots: string;
+  actual_entry_price: string | null;
+  exit_price: string | null;
+  initial_sl: string | null;
+  final_sl: string | null;
+  initial_tp: string | null;
+  final_tp: string | null;
+  net_pnl: string | null;
+  rr_planned: string | null;
+  rr_realized: string | null;
+  rr_max_potential: string | null;
+  mfe_pips: string | null;
+  mae_pips: string | null;
+  mfe_r: string | null;
+  mae_r: string | null;
+  discipline_score: number | null;
+  is_imported_history: boolean;
+  journal_completed: boolean;
+  updated_at: string;
+}
+
+export interface TradeIntervention {
+  id: string;
+  event_time: string;
+  intervention_type: string;
+  old_sl: string | null;
+  new_sl: string | null;
+  old_tp: string | null;
+  new_tp: string | null;
+  closed_volume: string | null;
+  price_at_event: string | null;
+  r_at_event: string | null;
+  user_justification: string | null;
+}
+
+export interface TradeMediaItem {
+  id: string;
+  media_type: string;
+  timeframe: string | null;
+  storage_path: string;
+  signed_url: string | null;
+  captured_at: string;
+}
+
+export interface TradeJournalEntry {
+  id: string;
+  trade_id: string;
+  setup_id: string | null;
+  setup_grade: string | null;
+  htf_bias: "BULLISH" | "BEARISH" | "NEUTRAL" | null;
+  htf_aligned: boolean | null;
+  sl_reason: string | null;
+  tp_reason: string | null;
+  confidence_pct: number | null;
+  emotion_before: string[] | null;
+  emotion_during: string[] | null;
+  emotion_after: string[] | null;
+  error_category: string;
+  error_tags: string[] | null;
+  notes_text: string | null;
+  checklist_snapshot?: Record<string, unknown> | null;
+  is_completed: boolean;
+  completed_via: string | null;
+  updated_at: string;
+}
+
+export interface PostExitAnalysisItem {
+  id: string;
+  window_type: string;
+  bars_evaluated: number;
+  hit_tp_after_sl: boolean;
+  max_favorable_after_exit_r: number | null;
+  left_on_table_r: number | null;
+  stop_hunt_distance_atr: number | null;
+  ai_micro_report: string | null;
+  evaluated_at?: string | null;
+}
+
+export interface TradeDetail extends TradeSummary {
+  planned_entry_price: string | null;
+  slippage_points: string | null;
+  spread_at_entry: string | null;
+  commission: string;
+  swap: string;
+  gross_pnl: string | null;
+  risk_amount_usd: string | null;
+  risk_percent: string | null;
+  entry_efficiency_pct: string | null;
+  exit_efficiency_pct: string | null;
+  holding_seconds: number | null;
+  atr_entry: string | null;
+  atr_exit: string | null;
+  stop_to_atr_ratio: string | null;
+  market_regime?: Record<string, unknown> | null;
+  news_proximity?: Record<string, unknown> | null;
+  potential_gap?: Record<string, unknown> | null;
+  post_exit_analyses?: PostExitAnalysisItem[];
+  journal_entry: TradeJournalEntry | null;
+  interventions: TradeIntervention[];
+  media: TradeMediaItem[];
+  candle_counts: Record<string, number>;
+}
+
+export interface BacktestStats {
+  total_trades: number;
+  win_count: number;
+  loss_count: number;
+  breakeven_count: number;
+  win_rate_pct: number;
+  buy_count: number;
+  buy_win_rate_pct: number | null;
+  sell_count: number;
+  sell_win_rate_pct: number | null;
+  expectancy_r: number | null;
+  avg_win_r: number | null;
+  avg_loss_r: number | null;
+  avg_rr_planned: number | null;
+  avg_rr_realized: number | null;
+  total_r: number;
+  gross_wins_usd: number;
+  gross_losses_abs_usd: number;
+  net_pnl_usd: number;
+  profit_factor: number | null;
+  profit_factor_infinite: boolean;
+  sharpe_ratio: number | null;
+  sortino_ratio: number | null;
+  sqn: number | null;
+  sqn_rating: string;
+  max_win_streak: number;
+  max_loss_streak: number;
+  current_streak: number;
+  max_drawdown_usd: number;
+  max_drawdown_pct: number;
+  max_drawdown_r: number;
+  avg_holding_win_seconds: number | null;
+  avg_holding_loss_seconds: number | null;
+  disposition_ratio: number | null;
+  disposition_bias_flag: boolean;
+  avg_entry_efficiency_pct: number | null;
+  avg_exit_efficiency_pct: number | null;
+  early_exit_fear_count: number;
+  greed_flag_count: number;
+  choked_stop_count: number;
+  equity_curve: Array<{
+    index: number;
+    trade_id: string;
+    symbol: string;
+    direction: string;
+    close_time: string | null;
+    net_pnl: number;
+    rr_realized: number | null;
+    cumulative_pnl: number;
+    cumulative_equity: number;
+    cumulative_r: number;
+    drawdown_usd: number;
+    drawdown_r: number;
+  }>;
+  hour_heatmap: Array<{ hour: number; trades: number; win_rate_pct: number; total_r: number; net_pnl: number }>;
+  day_of_week_heatmap: Array<{ day_index: number; day: string; trades: number; win_rate_pct: number; total_r: number; net_pnl: number }>;
+  hour_day_matrix: Array<{ day_index: number; day: string; hour: number; trades: number; win_rate_pct: number; total_r: number; net_pnl: number }>;
+  session_breakdown: Array<{ session: string; trades: number; win_rate_pct: number; expectancy_r: number | null; total_r: number; net_pnl: number }>;
+}
+
+export interface RegimeBreakdownItem {
+  regime: string;
+  trades: number;
+  win_rate_pct: number;
+  expectancy_r: number | null;
+  total_r: number;
+  net_pnl: number;
+  avg_adx: number | null;
+  choked_stops: number;
+}
+
+export interface QuantOverviewResponse {
+  starting_balance: number;
+  symbols_available: string[];
+  backtest: BacktestStats;
+  regime_breakdown: RegimeBreakdownItem[];
+  news_vs_normal: {
+    news_days: Record<string, number | null>;
+    normal_days: Record<string, number | null>;
+    delta_win_rate_pct: number;
+    delta_expectancy_r: number | null;
+  };
+}
+
+export interface MfeMaeResponse {
+  trade_count: number;
+  winner_count: number;
+  scatter_points: Array<{
+    trade_id: string;
+    symbol: string;
+    direction: string;
+    status: string;
+    outcome: "WIN" | "LOSS" | "BE";
+    mae_r: number | null;
+    mfe_r: number | null;
+    rr_realized: number | null;
+    net_pnl: number | null;
+  }>;
+  optimal_sl_80th_r: number | null;
+  optimal_sl_90th_r: number | null;
+  optimal_tp_median_r: number | null;
+  optimal_tp_75th_r: number | null;
+  baseline_expectancy_r: number | null;
+  simulated_sl_expectancy_r: number | null;
+  sl_expectancy_uplift_pct: number | null;
+  simulated_tp_expectancy_r: number | null;
+  tp_expectancy_uplift_pct: number | null;
+  sl_recommendation_en: string;
+  sl_recommendation_fa: string;
+  tp_recommendation_en: string;
+  tp_recommendation_fa: string;
+}
+
+export interface PostExitNearMissResponse {
+  stop_hunt_summary: {
+    total_analyzed: number;
+    stop_hunts_detected: number;
+    stop_hunt_rate_pct: number;
+    avg_left_on_table_r: number;
+    total_left_on_table_r: number;
+    items: Array<PostExitAnalysisItem & { trade_id: string; broker_ticket: number; symbol: string; direction: string }>;
+  };
+  near_miss_summary: {
+    total_near_misses: number;
+    would_have_won_count: number;
+    items: Array<{
+      id: string;
+      trade_id: string;
+      broker_ticket: number;
+      symbol: string;
+      direction: string;
+      requested_entry: number;
+      closest_market_price: number | null;
+      distance_points: number | null;
+      distance_to_atr_ratio: number | null;
+      spread_at_closest: number | null;
+      would_have_hit_tp: boolean | null;
+      hypothetical_rr: number | null;
+      tag: string | null;
+      evaluated_at: string | null;
+    }>;
+  };
+}
+
+export interface WhatIfResponse {
+  starting_balance: number;
+  real_curve: BacktestStats["equity_curve"];
+  simulated_curve: BacktestStats["equity_curve"];
+  real_stats: Omit<BacktestStats, "equity_curve">;
+  simulated_stats: Omit<BacktestStats, "equity_curve">;
+  excluded_trade_count: number;
+  modified_trade_count: number;
+  delta: {
+    net_pnl_usd: number | null;
+    total_r: number | null;
+    win_rate_pct: number | null;
+    expectancy_r: number | null;
+    profit_factor: number | null;
+    max_drawdown_usd: number | null;
+    max_drawdown_r: number | null;
+  };
+}
+
+export interface PlaybookChecklistItem {
+  id: string;
+  label: string;
+  weight: number;
+}
+
+export interface PlaybookStats {
+  total_trades: number;
+  closed_trades: number;
+  win_rate_pct: number;
+  expectancy_r: number | null;
+  profit_factor: number | null;
+  total_r: number;
+  net_pnl_usd: number;
+  best_session: string | null;
+  best_regime: string | null;
+  best_symbol: string | null;
+  grade_breakdown: Array<{ grade: string; trades: number; win_rate_pct: number; expectancy_r: number | null }>;
+  regime_breakdown: RegimeBreakdownItem[];
+  best_trades: Array<{ id: string; symbol: string; direction: string; net_pnl: number | null; rr_realized: number | null; setup_grade: string | null }>;
+  worst_trades: Array<{ id: string; symbol: string; direction: string; net_pnl: number | null; rr_realized: number | null; setup_grade: string | null }>;
+}
+
+export interface PlaybookItem {
+  id: string;
+  user_id: string;
+  name: string;
+  style_category: string | null;
+  description: string | null;
+  entry_rules: Record<string, unknown> | unknown[] | null;
+  exit_rules: Record<string, unknown> | unknown[] | null;
+  invalidation_rules: Record<string, unknown> | unknown[] | null;
+  checklist_items: PlaybookChecklistItem[];
+  preferred_sessions: string[];
+  preferred_symbols: string[];
+  allowed_htf_tfs: string[];
+  is_active: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  stats: PlaybookStats | null;
+}
+
+export interface GhostTradeItem {
+  id: string;
+  user_id: string;
+  account_id: string;
+  symbol: string;
+  direction: "BUY" | "SELL";
+  setup_id: string | null;
+  planned_entry: number;
+  planned_sl: number;
+  planned_tp: number;
+  planned_rr: number | null;
+  hesitation_reason: string | null;
+  emotion_tag: string | null;
+  status: string;
+  hypothetical_r: number | null;
+  cost_of_hesitation_usd: number | null;
+  created_at: string | null;
+  resolved_at: string | null;
+}
+
+export interface GhostTradesResponse {
+  items: GhostTradeItem[];
+  summary: {
+    total_count: number;
+    tracking_count: number;
+    won_count: number;
+    lost_count: number;
+    missed_win_rate_pct: number;
+    total_cost_of_hesitation_usd: number;
+    total_hypothetical_r: number;
+  };
+}
+
+export interface EconomicEventItem {
+  id: string;
+  event_time: string;
+  currency: string;
+  impact: "HIGH" | "MEDIUM";
+  title: string;
+  forecast: string | null;
+  previous: string | null;
+  actual: string | null;
+  source: string;
+}
+
+export interface TradeReplayResponse {
+  trade: {
+    id: string;
+    broker_ticket: number;
+    symbol: string;
+    direction: "BUY" | "SELL";
+    status: string;
+    entry_tf: string;
+    open_time: string | null;
+    close_time: string | null;
+    actual_entry_price: number | null;
+    exit_price: number | null;
+    initial_sl: number | null;
+    final_sl: number | null;
+    initial_tp: number | null;
+    final_tp: number | null;
+    net_pnl: number | null;
+    rr_planned: number | null;
+    rr_realized: number | null;
+    rr_max_potential: number | null;
+    mfe_r: number | null;
+    mae_r: number | null;
+    market_regime: Record<string, unknown> | null;
+    news_proximity: Record<string, unknown> | null;
+  };
+  candles: Array<{
+    bar_time: string;
+    time_unix: number;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    tick_volume: number;
+    bar_phase: string;
+    timeframe: string;
+  }>;
+  markers: Array<{
+    type: string;
+    time_unix: number;
+    time_iso: string;
+    price: number | null;
+    label: string;
+    direction?: string;
+    old_sl?: number | null;
+    new_sl?: number | null;
+    rr_realized?: number | null;
+  }>;
+  interventions: Array<{
+    id: string;
+    event_time: string;
+    intervention_type: string;
+    old_sl: number | null;
+    new_sl: number | null;
+    r_at_event: number | null;
+  }>;
+  post_exit_analyses: PostExitAnalysisItem[];
+  media: Array<{ id: string; media_type: string; timeframe: string | null; signed_url: string | null; captured_at: string }>;
+  journal: {
+    setup_id: string | null;
+    setup_grade: string | null;
+    htf_bias: string | null;
+    notes_text: string | null;
+  };
+}
+
+export interface NotificationPrefs {
+  id: string;
+  user_id: string;
+  risk_alerts_channels: string[];
+  trade_qna_channels: string[];
+  debrief_channels: string[];
+  scalper_throttle_enabled: boolean;
+  throttle_window_mins: number;
+  throttle_max_trades: number;
+  registered_devices_count: number;
+}
+
+const TOKEN_KEY = "ep_access_token";
+const REFRESH_KEY = "ep_refresh_token";
+
+export function getApiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_URL || "https://journal.samogroup.company/api/v1";
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if ((host === "localhost" || host === "127.0.0.1") && configured.includes("journal.samogroup.company")) {
+      return "http://127.0.0.1:8020/api/v1";
+    }
+  }
+  return configured.replace(/\/$/, "");
+}
+
+export function getWsBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_WS_URL || "wss://journal.samogroup.company/ws/v1";
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if ((host === "localhost" || host === "127.0.0.1") && configured.includes("journal.samogroup.company")) {
+      return "ws://127.0.0.1:8020/ws/v1";
+    }
+  }
+  return configured.replace(/\/$/, "");
+}
+
+export function saveTokens(access: string, refresh: string): void {
+  if (typeof window === "undefined") return;
+  localStorage.setItem(TOKEN_KEY, access);
+  localStorage.setItem(REFRESH_KEY, refresh);
+}
+
+export function clearTokens(): void {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(REFRESH_KEY);
+}
+
+export function getAccessToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function getRefreshToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(REFRESH_KEY);
+}
+
+let refreshInFlight: Promise<string | null> | null = null;
+
+export async function refreshAccessToken(): Promise<string | null> {
+  if (refreshInFlight) return refreshInFlight;
+  const rt = getRefreshToken();
+  if (!rt) return null;
+
+  refreshInFlight = (async () => {
+    try {
+      const resp = await fetch(`${getApiBaseUrl()}/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: rt }),
+      });
+      const json = (await resp.json()) as ApiEnvelope<TokenPairResponse>;
+      if (!resp.ok || !json.success) {
+        clearTokens();
+        return null;
+      }
+      saveTokens(json.data.access_token, json.data.refresh_token);
+      return json.data.access_token;
+    } catch {
+      return null;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+
+  return refreshInFlight;
+}
+
+export async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  auth = true,
+): Promise<ApiEnvelope<T>> {
+  const headers = new Headers(options.headers || {});
+  if (!headers.has("Content-Type") && options.body) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (auth) {
+    const token = getAccessToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+  }
+
+  const url = `${getApiBaseUrl()}${path}`;
+  let resp = await fetch(url, { ...options, headers });
+
+  if (resp.status === 401 && auth) {
+    const newAccess = await refreshAccessToken();
+    if (newAccess) {
+      headers.set("Authorization", `Bearer ${newAccess}`);
+      resp = await fetch(url, { ...options, headers });
+    }
+  }
+
+  const parsed = (await resp.json()) as ApiEnvelope<T>;
+  if (!resp.ok || !parsed.success) {
+    throw new Error(parsed.error?.message || `HTTP ${resp.status}`);
+  }
+  return parsed;
+}
+
+export const apiClient = {
+  login: (identifier: string, password: string) =>
+    apiRequest<TokenPairResponse>(
+      "/auth/login",
+      { method: "POST", body: JSON.stringify({ identifier, password }) },
+      false,
+    ),
+  magicLogin: (token: string) =>
+    apiRequest<TokenPairResponse>(
+      "/auth/magic-login",
+      { method: "POST", body: JSON.stringify({ token }) },
+      false,
+    ),
+  telegramMiniAppAuth: (initData: string) =>
+    apiRequest<TokenPairResponse>(
+      "/auth/telegram-miniapp",
+      { method: "POST", body: JSON.stringify({ init_data: initData }) },
+      false,
+    ),
+  logout: () =>
+    apiRequest<{ logged_out: boolean }>("/auth/logout", {
+      method: "POST",
+      body: JSON.stringify({ refresh_token: getRefreshToken() }),
+    }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    apiRequest<{ password_updated: boolean }>("/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    }),
+  getMe: () => apiRequest<UserSummary>("/auth/me"),
+  getAccounts: () => apiRequest<TradingAccount[]>("/accounts"),
+  createAccount: (payload: {
+    broker_name: string;
+    account_number: string;
+    platform: string;
+    currency: string;
+    account_type: string;
+    initial_balance: number;
+  }) =>
+    apiRequest<TradingAccount>("/accounts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  rotateAccountToken: (accountId: string) =>
+    apiRequest<{ account_id: string; ea_api_token: string; ea_api_token_prefix: string }>(
+      `/accounts/${accountId}/rotate-token`,
+      { method: "POST" },
+    ),
+  getNotificationPrefs: () => apiRequest<NotificationPrefs>("/notifications/preferences"),
+  updateNotificationPrefs: (payload: Partial<NotificationPrefs>) =>
+    apiRequest<NotificationPrefs>("/notifications/preferences", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  getDashboardSummary: (accountId?: string | null) => {
+    const qs = accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
+    return apiRequest<DashboardSummary>(`/dashboard/summary${qs}`);
+  },
+  listTrades: (params: Record<string, string | number | undefined>) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "") sp.set(k, String(v));
+    });
+    const qs = sp.toString();
+    return apiRequest<TradeSummary[]>(`/trades${qs ? `?${qs}` : ""}`);
+  },
+  getTradeDetail: (tradeId: string) => apiRequest<TradeDetail>(`/trades/${tradeId}`),
+  getTradeReplay: (tradeId: string) => apiRequest<TradeReplayResponse>(`/trades/${tradeId}/replay`),
+  patchTradeJournal: (
+    tradeId: string,
+    payload: {
+      setup_id?: string | null;
+      setup_grade?: "A+" | "A" | "B" | "C" | null;
+      htf_bias?: "BULLISH" | "BEARISH" | "NEUTRAL" | null;
+      confidence_pct?: number | null;
+      emotion_before?: string[] | null;
+      emotion_during?: string[] | null;
+      emotion_after?: string[] | null;
+      error_category?: "NONE" | "SYSTEMIC_STOP" | "HUMAN_ERROR" | null;
+      error_tags?: string[] | null;
+      sl_reason?: string | null;
+      tp_reason?: string | null;
+      notes_text?: string | null;
+      checklist_snapshot?: Record<string, unknown> | null;
+      completed_via?: "WEB" | "TELEGRAM" | "MT_PANEL" | "ANDROID";
+    },
+  ) =>
+    apiRequest<TradeJournalEntry>(`/trades/${tradeId}/journal`, {
+      method: "PATCH",
+      body: JSON.stringify({ ...payload, completed_via: payload.completed_via || "WEB" }),
+    }),
+  getQuantOverview: (params: Record<string, string | boolean | undefined>) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "" && v !== "ALL") sp.set(k, String(v));
+    });
+    const qs = sp.toString();
+    return apiRequest<QuantOverviewResponse>(`/quant/overview${qs ? `?${qs}` : ""}`);
+  },
+  getQuantMfeMae: (params: Record<string, string | boolean | undefined>) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "" && v !== "ALL") sp.set(k, String(v));
+    });
+    const qs = sp.toString();
+    return apiRequest<MfeMaeResponse>(`/quant/mfe-mae${qs ? `?${qs}` : ""}`);
+  },
+  getQuantPostExitNearMiss: (params: Record<string, string | undefined>) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "" && v !== "ALL") sp.set(k, String(v));
+    });
+    const qs = sp.toString();
+    return apiRequest<PostExitNearMissResponse>(`/quant/post-exit-and-near-miss${qs ? `?${qs}` : ""}`);
+  },
+  runWhatIf: (payload: {
+    account_id?: string | null;
+    symbol?: string | null;
+    set_and_forget?: boolean;
+    exclude_revenge_tilt?: boolean;
+    exclude_symbols?: string[];
+    exclude_sessions?: string[];
+    exclude_news_trades?: boolean;
+    fixed_risk_pct?: number | null;
+  }) =>
+    apiRequest<WhatIfResponse>("/quant/what-if", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listPlaybooks: (activeOnly = true) =>
+    apiRequest<{ items: PlaybookItem[]; total: number }>(`/playbooks?active_only=${activeOnly}`),
+  createPlaybook: (payload: {
+    name: string;
+    style_category?: string | null;
+    description?: string | null;
+    entry_rules?: Record<string, unknown> | unknown[] | null;
+    exit_rules?: Record<string, unknown> | unknown[] | null;
+    invalidation_rules?: Record<string, unknown> | unknown[] | null;
+    checklist_items?: PlaybookChecklistItem[];
+    preferred_sessions?: string[];
+    preferred_symbols?: string[];
+    allowed_htf_tfs?: string[];
+  }) =>
+    apiRequest<PlaybookItem>("/playbooks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updatePlaybook: (id: string, payload: Partial<PlaybookItem>) =>
+    apiRequest<PlaybookItem>(`/playbooks/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deletePlaybook: (id: string) =>
+    apiRequest<{ id: string; is_active: boolean; deleted: boolean }>(`/playbooks/${id}`, {
+      method: "DELETE",
+    }),
+  listGhostTrades: (status?: string) => {
+    const qs = status && status !== "ALL" ? `?status=${encodeURIComponent(status)}` : "";
+    return apiRequest<GhostTradesResponse>(`/ghost-trades${qs}`);
+  },
+  createGhostTrade: (payload: {
+    symbol: string;
+    direction: "BUY" | "SELL";
+    planned_entry: number;
+    planned_sl: number;
+    planned_tp: number;
+    hesitation_reason?: string;
+    emotion_tag?: string;
+  }) =>
+    apiRequest<GhostTradeItem>("/ghost-trades", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  resolveGhostTrade: (id: string, payload: { status: "WON" | "LOST" | "EXPIRED"; hypothetical_r?: number }) =>
+    apiRequest<GhostTradeItem>(`/ghost-trades/${id}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteGhostTrade: (id: string) =>
+    apiRequest<{ id: string; deleted: boolean }>(`/ghost-trades/${id}`, {
+      method: "DELETE",
+    }),
+  listCalendarEvents: (params: Record<string, string | undefined>) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "" && v !== "ALL") sp.set(k, v);
+    });
+    const qs = sp.toString();
+    return apiRequest<{ items: EconomicEventItem[]; total: number }>(`/calendar/events${qs ? `?${qs}` : ""}`);
+  },
+  syncCalendar: () =>
+    apiRequest<{ synced_count: number; skipped_low_impact: number; feed_errors: string[] }>("/calendar/sync", {
+      method: "POST",
+    }),
+};
