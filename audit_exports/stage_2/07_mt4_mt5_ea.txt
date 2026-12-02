@@ -1,0 +1,2255 @@
+===== FILE: metatrader/Include/EdgePulse_Common.mqh =====
+//+------------------------------------------------------------------+
+//|                                            EdgePulse_Common.mqh  |
+//|                       Copyright 2026, EdgePulse AI Platform      |
+//|  Shared JSON, WebRequest, Offline Queue, MFE/MAE, Screenshots    |
+//+------------------------------------------------------------------+
+#ifndef __EDGEPULSE_COMMON_MQH__
+#define __EDGEPULSE_COMMON_MQH__
+
+#property strict
+
+#define EP_HUD_PREFIX      "EP_HUD_"
+#define EP_QUEUE_DIR       "EdgePulseQueue"
+#define EP_STATE_DIR       "EdgePulseState"
+#define EP_MEDIA_DIR       "EdgePulseMedia"
+#define EP_TEMP_SNAP_DIR   "EdgePulseTemp"
+
+struct EP_TrackedTrade
+{
+   long     ticket;
+   string   symbol;
+   string   direction;
+   string   orderType;
+   double   volume;
+   double   entryPrice;
+   double   sl;
+   double   tp;
+   double   highWaterMark;
+   double   lowWaterMark;
+   double   maxFavDist;
+   double   maxAdvDist;
+   datetime openTime;
+   bool     seenThisCycle;
+};
+
+struct EP_TrackedPending
+{
+   long     ticket;
+   string   symbol;
+   string   direction;
+   string   orderType;
+   double   volume;
+   double   entryPrice;
+   double   sl;
+   double   tp;
+   double   closestPrice;
+   double   closestSpread;
+   double   atrAtPlace;
+   datetime placeTime;
+   bool     seenThisCycle;
+};
+
+struct EP_HudState
+{
+   bool     minimized;
+   bool     connected;
+   double   dailyHpPct;
+   int      tiltScore;
+   bool     hardLocked;
+   string   hardLockUntil;
+   string   activeSetup;
+   int      queuedCount;
+   string   statusText;
+};
+
+int      g_epQueueSeq            = 0;
+datetime g_epNextRetryAt         = 0;
+int      g_epRetryAttempt        = 0;
+long     g_epCachedBrokerOffsetSec = 0;
+bool     g_epHasBrokerOffset     = false;
+
+//+------------------------------------------------------------------+
+//| Convert broker server time to true UTC using weekend-safe cache  |
+//+------------------------------------------------------------------+
+datetime EP_BrokerTimeToUtc(datetime brokerTime)
+{
+   if(brokerTime <= 0) return TimeGMT();
+   long rawOffset = (long)TimeCurrent() - (long)TimeGMT();
+   if(rawOffset >= -43200 && rawOffset <= 50400)
+   {
+      g_epCachedBrokerOffsetSec = (long)(MathRound((double)rawOffset / 900.0) * 900.0);
+      g_epHasBrokerOffset = true;
+   }
+   long effectiveOffset = g_epHasBrokerOffset ? g_epCachedBrokerOffsetSec : 0;
+   return (datetime)((long)brokerTime - effectiveOffset);
+}
+
+//+------------------------------------------------------------------+
+//| Format UTC datetime to ISO-8601 string                           |
+//+------------------------------------------------------------------+
+string EP_TimeToIso8601(datetime utcTime)
+{
+   if(utcTime <= 0) utcTime = TimeGMT();
+   MqlDateTime dt;
+   TimeToStruct(utcTime, dt);
+   return StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ",
+                       dt.year, dt.mon, dt.day, dt.hour, dt.min, dt.sec);
+}
+
+//+------------------------------------------------------------------+
+//| Escape string safely for JSON                                    |
+//+------------------------------------------------------------------+
+string EP_JsonEscape(string src)
+{
+   string out = src;
+   StringReplace(out, "\\", "\\\\");
+   StringReplace(out, "\"", "\\\"");
+   StringReplace(out, "\r", "\\r");
+   StringReplace(out, "\n", "\\n");
+   StringReplace(out, "\t", "\\t");
+   return out;
+}
+
+//+------------------------------------------------------------------+
+//| Convert ENUM_TIMEFRAMES to canonical string                      |
+//+------------------------------------------------------------------+
+string EP_TimeframeToString(ENUM_TIMEFRAMES tf)
+{
+   if(tf == PERIOD_CURRENT) tf = (ENUM_TIMEFRAMES)Period();
+   switch(tf)
+   {
+      case PERIOD_M1:  return "M1";
+      case PERIOD_M5:  return "M5";
+      case PERIOD_M15: return "M15";
+      case PERIOD_M30: return "M30";
+      case PERIOD_H1:  return "H1";
+      case PERIOD_H4:  return "H4";
+      case PERIOD_D1:  return "D1";
+      case PERIOD_W1:  return "W1";
+      case PERIOD_MN1: return "MN1";
+      default:         return "M15";
+   }
+}
+
+ENUM_TIMEFRAMES EP_StringToTimeframe(string tfStr)
+{
+   string upper = tfStr;
+   StringToUpper(upper);
+   if(upper == "M1")  return PERIOD_M1;
+   if(upper == "M5")  return PERIOD_M5;
+   if(upper == "M15") return PERIOD_M15;
+   if(upper == "M30") return PERIOD_M30;
+   if(upper == "H1")  return PERIOD_H1;
+   if(upper == "H4")  return PERIOD_H4;
+   if(upper == "D1")  return PERIOD_D1;
+   if(upper == "W1")  return PERIOD_W1;
+   if(upper == "MN1") return PERIOD_MN1;
+   return PERIOD_M15;
+}
+
+//+------------------------------------------------------------------+
+//| Convert price excursion to pips cleanly                          |
+//+------------------------------------------------------------------+
+double EP_GetPipSize(string symbol)
+{
+   string upper = symbol;
+   StringToUpper(upper);
+   if(StringFind(upper, "JPY") >= 0) return 0.01;
+   if(StringFind(upper, "XAU") >= 0 || StringFind(upper, "GOLD") >= 0) return 0.1;
+   if(StringFind(upper, "XAG") >= 0) return 0.01;
+   if(StringFind(upper, "US30") >= 0 || StringFind(upper, "NAS100") >= 0 ||
+      StringFind(upper, "US500") >= 0 || StringFind(upper, "BTC") >= 0) return 1.0;
+   return 0.0001;
+}
+
+//+------------------------------------------------------------------+
+//| Build OHLCV JSON array for a symbol and timeframe                |
+//+------------------------------------------------------------------+
+string EP_BuildCandlesJson(string symbol, ENUM_TIMEFRAMES tf, int count, datetime afterBrokerTime = 0)
+{
+   string tfStr = EP_TimeframeToString(tf);
+   int available = Bars(symbol, tf);
+   if(available <= 1) return "[]";
+   int limit = MathMin(count, available - 1);
+   if(limit <= 0) return "[]";
+
+   string arr = "[";
+   int added = 0;
+   for(int shift = limit; shift >= 1; shift--)
+   {
+      datetime barTime = iTime(symbol, tf, shift);
+      if(afterBrokerTime > 0 && barTime < afterBrokerTime) continue;
+      double o = iOpen(symbol, tf, shift);
+      double h = iHigh(symbol, tf, shift);
+      double l = iLow(symbol, tf, shift);
+      double c = iClose(symbol, tf, shift);
+      long   v = (long)iVolume(symbol, tf, shift);
+      int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+      if(digits <= 0) digits = 5;
+
+      string item = StringFormat(
+         "{\"timeframe\":\"%s\",\"bar_time\":\"%s\",\"open\":%s,\"high\":%s,\"low\":%s,\"close\":%s,\"tick_volume\":%I64d}",
+         tfStr,
+         EP_TimeToIso8601(EP_BrokerTimeToUtc(barTime)),
+         DoubleToString(o, digits),
+         DoubleToString(h, digits),
+         DoubleToString(l, digits),
+         DoubleToString(c, digits),
+         v
+      );
+      if(added > 0) arr += ",";
+      arr += item;
+      added++;
+   }
+   arr += "]";
+   return arr;
+}
+
+//+------------------------------------------------------------------+
+//| Minimal deterministic JSON field extractors                      |
+//+------------------------------------------------------------------+
+string EP_JsonExtractRawValue(string json, string key)
+{
+   string needle = "\"" + key + "\":";
+   int idx = StringFind(json, needle);
+   if(idx < 0) return "";
+   int pos = idx + StringLen(needle);
+   int len = StringLen(json);
+   while(pos < len && (StringGetCharacter(json, pos) == ' ' || StringGetCharacter(json, pos) == '\t'))
+      pos++;
+   if(pos >= len) return "";
+
+   ushort first = StringGetCharacter(json, pos);
+   if(first == '"')
+   {
+      int start = pos + 1;
+      int cur = start;
+      while(cur < len)
+      {
+         ushort ch = StringGetCharacter(json, cur);
+         if(ch == '"' && StringGetCharacter(json, cur - 1) != '\\')
+            return StringSubstr(json, start, cur - start);
+         cur++;
+      }
+      return "";
+   }
+   int end = pos;
+   while(end < len)
+   {
+      ushort ch = StringGetCharacter(json, end);
+      if(ch == ',' || ch == '}' || ch == ']' || ch == ' ') break;
+      end++;
+   }
+   return StringSubstr(json, pos, end - pos);
+}
+
+double EP_JsonGetDouble(string json, string key, double fallback)
+{
+   string v = EP_JsonExtractRawValue(json, key);
+   if(v == "" || v == "null") return fallback;
+   return StringToDouble(v);
+}
+
+int EP_JsonGetInt(string json, string key, int fallback)
+{
+   string v = EP_JsonExtractRawValue(json, key);
+   if(v == "" || v == "null") return fallback;
+   return (int)StringToInteger(v);
+}
+
+long EP_JsonGetLong(string json, string key, long fallback)
+{
+   string v = EP_JsonExtractRawValue(json, key);
+   if(v == "" || v == "null") return fallback;
+   return (long)StringToInteger(v);
+}
+
+bool EP_JsonGetBool(string json, string key, bool fallback)
+{
+   string v = EP_JsonExtractRawValue(json, key);
+   if(v == "true") return true;
+   if(v == "false") return false;
+   return fallback;
+}
+
+string EP_JsonGetString(string json, string key, string fallback)
+{
+   string v = EP_JsonExtractRawValue(json, key);
+   if(v == "" || v == "null") return fallback;
+   return v;
+}
+
+//+------------------------------------------------------------------+
+//| Balanced brace-depth command array extractor                     |
+//+------------------------------------------------------------------+
+int EP_ExtractCommandChunks(string hbResponse, string &chunks[])
+{
+   ArrayResize(chunks, 0);
+   int keyPos = StringFind(hbResponse, "\"commands\":");
+   if(keyPos < 0) return 0;
+
+   int len = StringLen(hbResponse);
+   int pos = keyPos + StringLen("\"commands\":");
+   while(pos < len && StringGetCharacter(hbResponse, pos) != '[')
+   {
+      ushort c = StringGetCharacter(hbResponse, pos);
+      if(c != ' ' && c != '\t' && c != '\r' && c != '\n') return 0;
+      pos++;
+   }
+   if(pos >= len) return 0;
+   pos++; // step past '['
+
+   bool inString = false;
+   bool escaped  = false;
+   int  depth    = 0;
+   int  objStart = -1;
+
+   for(int i = pos; i < len; i++)
+   {
+      ushort ch = StringGetCharacter(hbResponse, i);
+      if(inString)
+      {
+         if(escaped)
+         {
+            escaped = false;
+         }
+         else if(ch == '\\')
+         {
+            escaped = true;
+         }
+         else if(ch == '"')
+         {
+            inString = false;
+         }
+         continue;
+      }
+
+      if(ch == '"')
+      {
+         inString = true;
+      }
+      else if(ch == '{')
+      {
+         if(depth == 0) objStart = i;
+         depth++;
+      }
+      else if(ch == '}')
+      {
+         if(depth > 0)
+         {
+            depth--;
+            if(depth == 0 && objStart >= 0)
+            {
+               int n = ArraySize(chunks);
+               ArrayResize(chunks, n + 1);
+               chunks[n] = StringSubstr(hbResponse, objStart, i - objStart + 1);
+               objStart = -1;
+            }
+         }
+      }
+      else if(ch == ']' && depth == 0)
+      {
+         break;
+      }
+   }
+   return ArraySize(chunks);
+}
+
+//+------------------------------------------------------------------+
+//| Append UTF-8 string bytes without trailing null byte             |
+//+------------------------------------------------------------------+
+void EP_AppendStringBytes(uchar &dst[], string text)
+{
+   if(StringLen(text) == 0) return;
+   uchar tmp[];
+   int n = StringToCharArray(text, tmp, 0, -1, CP_UTF8);
+   if(n <= 1) return;
+   int payloadLen = n - 1;
+   int cur = ArraySize(dst);
+   ArrayResize(dst, cur + payloadLen);
+   ArrayCopy(dst, tmp, cur, 0, payloadLen);
+}
+
+void EP_AppendRawBytes(uchar &dst[], const uchar &src[])
+{
+   int add = ArraySize(src);
+   if(add <= 0) return;
+   int cur = ArraySize(dst);
+   ArrayResize(dst, cur + add);
+   ArrayCopy(dst, src, cur, 0, add);
+}
+
+//+------------------------------------------------------------------+
+//| Queue failed request into FILE_COMMON\EdgePulseQueue\            |
+//+------------------------------------------------------------------+
+void EP_QueueFailedItem(string kind, string endpoint, string meta1, string meta2, string meta3, string payload)
+{
+   FolderCreate(EP_QUEUE_DIR, FILE_COMMON);
+   g_epQueueSeq++;
+   string fname = StringFormat("%s\\q_%I64d_%04d.epq", EP_QUEUE_DIR, (long)TimeGMT(), g_epQueueSeq % 10000);
+   int h = FileOpen(fname, FILE_WRITE|FILE_TXT|FILE_COMMON, '\n', CP_UTF8);
+   if(h == INVALID_HANDLE) return;
+   FileWriteString(h, kind + "\n");
+   FileWriteString(h, endpoint + "\n");
+   FileWriteString(h, meta1 + "\n");
+   FileWriteString(h, meta2 + "\n");
+   FileWriteString(h, meta3 + "\n");
+   FileWriteString(h, payload);
+   FileClose(h);
+}
+
+//+------------------------------------------------------------------+
+//| Count queued items in FILE_COMMON\EdgePulseQueue\                |
+//+------------------------------------------------------------------+
+int EP_CountQueuedItems()
+{
+   string fname = "";
+   long search = FileFindFirst(EP_QUEUE_DIR + "\\*.epq", fname, FILE_COMMON);
+   if(search == INVALID_HANDLE) return 0;
+   int cnt = 0;
+   do
+   {
+      if(fname != "") cnt++;
+   }
+   while(FileFindNext(search, fname));
+   FileFindClose(search);
+   return cnt;
+}
+
+//+------------------------------------------------------------------+
+//| Perform JSON POST request via WebRequest (safe multi-byte UTF-8) |
+//+------------------------------------------------------------------+
+bool EP_SendJsonRequest(string baseUrl, string endpoint, string token, string jsonBody, string &responseOut, bool allowQueue = true)
+{
+   responseOut = "";
+   string url = baseUrl;
+   if(StringSubstr(url, StringLen(url) - 1, 1) == "/")
+      url = StringSubstr(url, 0, StringLen(url) - 1);
+   url += endpoint;
+
+   string headers = "Content-Type: application/json\r\nX-EA-Token: " + token + "\r\n";
+   uchar postData[];
+   int len = StringToCharArray(jsonBody, postData, 0, -1, CP_UTF8);
+   if(len > 0) ArrayResize(postData, len - 1);
+
+   uchar resultData[];
+   string resultHeaders = "";
+   ResetLastError();
+   int code = WebRequest("POST", url, headers, 4000, postData, resultData, resultHeaders);
+   if(ArraySize(resultData) > 0)
+      responseOut = CharArrayToString(resultData, 0, WHOLE_ARRAY, CP_UTF8);
+
+   if(code >= 200 && code < 300)
+   {
+      g_epRetryAttempt = 0;
+      g_epNextRetryAt  = 0;
+      return true;
+   }
+
+   if(allowQueue)
+      EP_QueueFailedItem("JSON", endpoint, "", "", "", jsonBody);
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Perform Multipart PNG Upload from FILE_COMMON path               |
+//+------------------------------------------------------------------+
+bool EP_SendMultipartImage(string baseUrl, string token, long ticket, string mediaType, string timeframe, datetime capturedAtUtc, string commonFilePath, bool allowQueue = true)
+{
+   int fh = FileOpen(commonFilePath, FILE_READ|FILE_BIN|FILE_COMMON);
+   if(fh == INVALID_HANDLE) return false;
+   int fsize = (int)FileSize(fh);
+   if(fsize <= 0)
+   {
+      FileClose(fh);
+      return false;
+   }
+   uchar imgBytes[];
+   ArrayResize(imgBytes, fsize);
+   FileReadArray(fh, imgBytes, 0, fsize);
+   FileClose(fh);
+
+   string boundary = "----EdgePulseBoundary" + IntegerToString((long)GetTickCount());
+   uchar body[];
+   ArrayResize(body, 0);
+
+   string fields =
+      "--" + boundary + "\r\nContent-Disposition: form-data; name=\"broker_ticket\"\r\n\r\n" + IntegerToString(ticket) + "\r\n" +
+      "--" + boundary + "\r\nContent-Disposition: form-data; name=\"media_type\"\r\n\r\n" + mediaType + "\r\n" +
+      "--" + boundary + "\r\nContent-Disposition: form-data; name=\"timeframe\"\r\n\r\n" + timeframe + "\r\n" +
+      "--" + boundary + "\r\nContent-Disposition: form-data; name=\"captured_at\"\r\n\r\n" + EP_TimeToIso8601(capturedAtUtc) + "\r\n" +
+      "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"chart.png\"\r\nContent-Type: image/png\r\n\r\n";
+
+   EP_AppendStringBytes(body, fields);
+   EP_AppendRawBytes(body, imgBytes);
+   EP_AppendStringBytes(body, "\r\n--" + boundary + "--\r\n");
+
+   string url = baseUrl;
+   if(StringSubstr(url, StringLen(url) - 1, 1) == "/")
+      url = StringSubstr(url, 0, StringLen(url) - 1);
+   url += "/ea/media/upload";
+
+   string headers = "Content-Type: multipart/form-data; boundary=" + boundary + "\r\nX-EA-Token: " + token + "\r\n";
+   uchar resultData[];
+   string resultHeaders = "";
+   int code = WebRequest("POST", url, headers, 8000, body, resultData, resultHeaders);
+   if(code >= 200 && code < 300)
+   {
+      FileDelete(commonFilePath, FILE_COMMON);
+      return true;
+   }
+
+   if(allowQueue)
+      EP_QueueFailedItem("MEDIA", "/ea/media/upload", IntegerToString(ticket), mediaType, timeframe, commonFilePath);
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Flush offline queue with exponential backoff                     |
+//+------------------------------------------------------------------+
+void EP_FlushOfflineQueue(string baseUrl, string token, int maxPerTick = 3)
+{
+   if(g_epNextRetryAt > 0 && TimeGMT() < g_epNextRetryAt) return;
+
+   string files[];
+   string fname = "";
+   long search = FileFindFirst(EP_QUEUE_DIR + "\\*.epq", fname, FILE_COMMON);
+   if(search == INVALID_HANDLE) return;
+   do
+   {
+      if(fname != "")
+      {
+         int sz = ArraySize(files);
+         ArrayResize(files, sz + 1);
+         files[sz] = EP_QUEUE_DIR + "\\" + fname;
+      }
+   }
+   while(FileFindNext(search, fname) && ArraySize(files) < maxPerTick);
+   FileFindClose(search);
+
+   for(int i = 0; i < ArraySize(files); i++)
+   {
+      int h = FileOpen(files[i], FILE_READ|FILE_TXT|FILE_COMMON, '\n', CP_UTF8);
+      if(h == INVALID_HANDLE) continue;
+      string kind     = FileReadString(h);
+      string endpoint = FileReadString(h);
+      string meta1    = FileReadString(h);
+      string meta2    = FileReadString(h);
+      string meta3    = FileReadString(h);
+      string payload  = "";
+      while(!FileIsEnding(h))
+      {
+         string line = FileReadString(h);
+         if(payload != "") payload += "\n";
+         payload += line;
+      }
+      FileClose(h);
+
+      bool ok = false;
+      string resp = "";
+      if(kind == "JSON")
+         ok = EP_SendJsonRequest(baseUrl, endpoint, token, payload, resp, false);
+      else if(kind == "MEDIA")
+         ok = EP_SendMultipartImage(baseUrl, token, StringToInteger(meta1), meta2, meta3, TimeGMT(), payload, false);
+
+      if(ok)
+      {
+         FileDelete(files[i], FILE_COMMON);
+         g_epRetryAttempt = 0;
+         g_epNextRetryAt  = 0;
+      }
+      else
+      {
+         g_epRetryAttempt = MathMin(6, g_epRetryAttempt + 1);
+         int backoffSec = (int)MathPow(2, g_epRetryAttempt);
+         g_epNextRetryAt = TimeGMT() + backoffSec;
+         break;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Copy terminal Files\ image into FILE_COMMON\EdgePulseMedia\      |
+//+------------------------------------------------------------------+
+bool EP_MoveLocalShotToCommon(string localRelPath, string commonRelPath)
+{
+   FolderCreate(EP_MEDIA_DIR, FILE_COMMON);
+   int src = FileOpen(localRelPath, FILE_READ|FILE_BIN);
+   if(src == INVALID_HANDLE) return false;
+   int sz = (int)FileSize(src);
+   if(sz <= 0)
+   {
+      FileClose(src);
+      return false;
+   }
+   uchar buf[];
+   ArrayResize(buf, sz);
+   FileReadArray(src, buf, 0, sz);
+   FileClose(src);
+
+   int dst = FileOpen(commonRelPath, FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(dst == INVALID_HANDLE) return false;
+   FileWriteArray(dst, buf, 0, sz);
+   FileClose(dst);
+   FileDelete(localRelPath);
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Capture Entry TF (symbol-accurate) + non-flickering HTF shot     |
+//+------------------------------------------------------------------+
+void EP_CaptureAndUploadScreenshots(string baseUrl, string token, long ticket, string symbol, ENUM_TIMEFRAMES entryTf, ENUM_TIMEFRAMES htfTf, string phasePrefix)
+{
+   FolderCreate(EP_TEMP_SNAP_DIR, 0);
+   datetime now = TimeGMT();
+   string stamp = IntegerToString(ticket) + "_" + IntegerToString((long)now);
+
+   string entryLocal  = StringFormat("%s\\%s_entry_%s.png", EP_TEMP_SNAP_DIR, phasePrefix, stamp);
+   string entryCommon = StringFormat("%s\\%s_entry_%s.png", EP_MEDIA_DIR, phasePrefix, stamp);
+
+   string entryMediaType = (phasePrefix == "EA_POST_EXIT") ? "EA_POST_EXIT" : (phasePrefix + "_ENTRY_TF");
+
+   if(symbol == _Symbol)
+   {
+      if(ChartScreenShot(0, entryLocal, 1280, 720, ALIGN_RIGHT))
+      {
+         if(EP_MoveLocalShotToCommon(entryLocal, entryCommon))
+            EP_SendMultipartImage(baseUrl, token, ticket, entryMediaType, EP_TimeframeToString(entryTf), now, entryCommon, true);
+      }
+   }
+   else
+   {
+      long entryChart = ChartOpen(symbol, entryTf);
+      if(entryChart > 0)
+      {
+         ChartSetInteger(entryChart, CHART_MODE, CHART_CANDLES);
+         ChartSetInteger(entryChart, CHART_AUTOSCROLL, true);
+         ChartRedraw(entryChart);
+         if(ChartScreenShot(entryChart, entryLocal, 1280, 720, ALIGN_RIGHT))
+         {
+            if(EP_MoveLocalShotToCommon(entryLocal, entryCommon))
+               EP_SendMultipartImage(baseUrl, token, ticket, entryMediaType, EP_TimeframeToString(entryTf), now, entryCommon, true);
+         }
+         ChartClose(entryChart);
+      }
+   }
+
+   if(htfTf != entryTf && phasePrefix == "EA_OPEN")
+   {
+      long bgChart = ChartOpen(symbol, htfTf);
+      if(bgChart > 0)
+      {
+         ChartSetInteger(bgChart, CHART_MODE, CHART_CANDLES);
+         ChartSetInteger(bgChart, CHART_AUTOSCROLL, true);
+         ChartRedraw(bgChart);
+         string htfLocal  = StringFormat("%s\\%s_htf_%s.png", EP_TEMP_SNAP_DIR, phasePrefix, stamp);
+         string htfCommon = StringFormat("%s\\%s_htf_%s.png", EP_MEDIA_DIR, phasePrefix, stamp);
+         if(ChartScreenShot(bgChart, htfLocal, 1280, 720, ALIGN_RIGHT))
+         {
+            if(EP_MoveLocalShotToCommon(htfLocal, htfCommon))
+               EP_SendMultipartImage(baseUrl, token, ticket, "EA_OPEN_HTF", EP_TimeframeToString(htfTf), now, htfCommon, true);
+         }
+         ChartClose(bgChart);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Save & Load tick-level MFE/MAE state in FILE_COMMON              |
+//+------------------------------------------------------------------+
+void EP_SaveTicketExcursions(long acctNum, const EP_TrackedTrade &trades[])
+{
+   FolderCreate(EP_STATE_DIR, FILE_COMMON);
+   string path = StringFormat("%s\\state_%I64d.csv", EP_STATE_DIR, acctNum);
+   int h = FileOpen(path, FILE_WRITE|FILE_TXT|FILE_COMMON, '\n', CP_UTF8);
+   if(h == INVALID_HANDLE) return;
+   for(int i = 0; i < ArraySize(trades); i++)
+   {
+      string line = StringFormat(
+         "%I64d|%s|%s|%s|%.4f|%.8f|%.8f|%.8f|%.8f|%.8f|%.8f|%.8f|%I64d",
+         trades[i].ticket, trades[i].symbol, trades[i].direction, trades[i].orderType,
+         trades[i].volume, trades[i].entryPrice, trades[i].sl, trades[i].tp,
+         trades[i].highWaterMark, trades[i].lowWaterMark,
+         trades[i].maxFavDist, trades[i].maxAdvDist, (long)trades[i].openTime
+      );
+      FileWriteString(h, line + "\n");
+   }
+   FileClose(h);
+}
+
+void EP_LoadTicketExcursions(long acctNum, EP_TrackedTrade &trades[])
+{
+   ArrayResize(trades, 0);
+   string path = StringFormat("%s\\state_%I64d.csv", EP_STATE_DIR, acctNum);
+   int h = FileOpen(path, FILE_READ|FILE_TXT|FILE_COMMON, '\n', CP_UTF8);
+   if(h == INVALID_HANDLE) return;
+   while(!FileIsEnding(h))
+   {
+      string line = FileReadString(h);
+      if(StringLen(line) < 5) continue;
+      string parts[];
+      int cnt = StringSplit(line, '|', parts);
+      if(cnt < 13) continue;
+      int idx = ArraySize(trades);
+      ArrayResize(trades, idx + 1);
+      trades[idx].ticket        = StringToInteger(parts[0]);
+      trades[idx].symbol        = parts[1];
+      trades[idx].direction     = parts[2];
+      trades[idx].orderType     = parts[3];
+      trades[idx].volume        = StringToDouble(parts[4]);
+      trades[idx].entryPrice    = StringToDouble(parts[5]);
+      trades[idx].sl            = StringToDouble(parts[6]);
+      trades[idx].tp            = StringToDouble(parts[7]);
+      trades[idx].highWaterMark = StringToDouble(parts[8]);
+      trades[idx].lowWaterMark  = StringToDouble(parts[9]);
+      trades[idx].maxFavDist    = StringToDouble(parts[10]);
+      trades[idx].maxAdvDist    = StringToDouble(parts[11]);
+      trades[idx].openTime      = (datetime)StringToInteger(parts[12]);
+      trades[idx].seenThisCycle = false;
+   }
+   FileClose(h);
+}
+
+//+------------------------------------------------------------------+
+//| Pixel-Responsive Dark-Mode On-Chart HUD                          |
+//+------------------------------------------------------------------+
+void EP_HudCreateRect(string name, int x, int y, int w, int h, color bg, color border)
+{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, border);
+   ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(0, name, OBJPROP_BACK, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_ZORDER, 10);
+}
+
+void EP_HudCreateLabel(string name, int x, int y, string text, color clr, int fontSize, string font = "Segoe UI")
+{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetString(0, name, OBJPROP_FONT, font);
+   ObjectSetInteger(0, name, OBJPROP_BACK, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_ZORDER, 11);
+}
+
+void EP_HudCreateButton(string name, int x, int y, int w, int h, string text, color bg, color fg, int fontSize)
+{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_BUTTON, 0, 0, 0);
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, fg);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetString(0, name, OBJPROP_FONT, "Segoe UI");
+   ObjectSetInteger(0, name, OBJPROP_ZORDER, 12);
+}
+
+void EP_DeleteHud()
+{
+   ObjectsDeleteAll(0, EP_HUD_PREFIX);
+}
+
+void EP_RenderHud(bool showHud, int scalePct, const EP_HudState &hud)
+{
+   if(!showHud)
+   {
+      EP_DeleteHud();
+      return;
+   }
+
+   long chartW = ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+   long chartH = ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
+   double baseScale = MathMax(0.75, MathMin(1.5, ((double)chartW / 1400.0))) * ((double)scalePct / 100.0);
+   baseScale = MathMax(0.70, MathMin(1.80, baseScale));
+
+   int panelW = (int)MathRound(285 * baseScale);
+   int panelH = hud.minimized ? (int)MathRound(38 * baseScale) : (int)MathRound(196 * baseScale);
+   if(chartW > 40 && panelW > chartW - 24) panelW = (int)(chartW - 24);
+   if(chartH > 40 && panelH > chartH - 24) panelH = (int)(chartH - 24);
+
+   int x0 = 14;
+   int y0 = 24;
+   int fontSm = MathMax(8, (int)MathRound(8.5 * baseScale));
+   int fontMd = MathMax(9, (int)MathRound(9.5 * baseScale));
+
+   color canvasClr = C'9,13,22';
+   color cardClr   = C'17,24,39';
+   color borderClr = hud.hardLocked ? C'239,68,68' : C'30,41,59';
+   color emerald   = C'16,185,129';
+   color crimson   = C'239,68,68';
+   color amber     = C'245,158,11';
+   color cyan      = C'6,182,212';
+   color slateText = C'226,232,240';
+   color mutedText = C'148,163,184';
+
+   EP_HudCreateRect(EP_HUD_PREFIX + "BG", x0, y0, panelW, panelH, canvasClr, borderClr);
+   EP_HudCreateLabel(EP_HUD_PREFIX + "DOT", x0 + (int)(10 * baseScale), y0 + (int)(9 * baseScale),
+                     hud.connected ? "[ONLINE]" : "[OFFLINE]", hud.connected ? emerald : amber, fontSm);
+   EP_HudCreateLabel(EP_HUD_PREFIX + "TITLE", x0 + (int)(74 * baseScale), y0 + (int)(8 * baseScale),
+                     "EdgePulse AI", slateText, fontMd);
+   EP_HudCreateButton(EP_HUD_PREFIX + "BTN_MIN", x0 + panelW - (int)(28 * baseScale), y0 + (int)(6 * baseScale),
+                      (int)(22 * baseScale), (int)(22 * baseScale), hud.minimized ? "+" : "-", cardClr, slateText, fontSm);
+
+   if(hud.minimized)
+   {
+      ObjectDelete(0, EP_HUD_PREFIX + "HP_LBL");
+      ObjectDelete(0, EP_HUD_PREFIX + "HP_BG");
+      ObjectDelete(0, EP_HUD_PREFIX + "HP_FILL");
+      ObjectDelete(0, EP_HUD_PREFIX + "TILT");
+      ObjectDelete(0, EP_HUD_PREFIX + "LOCK");
+      ObjectDelete(0, EP_HUD_PREFIX + "QUEUE");
+      ObjectDelete(0, EP_HUD_PREFIX + "BTN_IMP");
+      ChartRedraw(0);
+      return;
+   }
+
+   int rowY = y0 + (int)(38 * baseScale);
+   int innerW = panelW - (int)(20 * baseScale);
+   double hpClamped = MathMax(0.0, MathMin(100.0, hud.dailyHpPct));
+   color hpClr = (hpClamped >= 60.0) ? emerald : ((hpClamped >= 30.0) ? amber : crimson);
+
+   EP_HudCreateLabel(EP_HUD_PREFIX + "HP_LBL", x0 + (int)(10 * baseScale), rowY,
+                     StringFormat("Daily Risk HP: %.1f%%", hpClamped), slateText, fontSm);
+   EP_HudCreateRect(EP_HUD_PREFIX + "HP_BG", x0 + (int)(10 * baseScale), rowY + (int)(18 * baseScale),
+                    innerW, (int)(10 * baseScale), cardClr, borderClr);
+   int fillW = MathMax(2, (int)MathRound(innerW * (hpClamped / 100.0)));
+   EP_HudCreateRect(EP_HUD_PREFIX + "HP_FILL", x0 + (int)(10 * baseScale), rowY + (int)(18 * baseScale),
+                    fillW, (int)(10 * baseScale), hpClr, hpClr);
+
+   rowY += (int)(36 * baseScale);
+   color tiltClr = (hud.tiltScore >= 70) ? crimson : ((hud.tiltScore >= 35) ? amber : emerald);
+   string tiltLevel = (hud.tiltScore >= 70) ? "HIGH RISK" : ((hud.tiltScore >= 35) ? "ELEVATED" : "CALM");
+   EP_HudCreateLabel(EP_HUD_PREFIX + "TILT", x0 + (int)(10 * baseScale), rowY,
+                     StringFormat("Tilt Meter: %d/100 (%s)", hud.tiltScore, tiltLevel), tiltClr, fontSm);
+
+   rowY += (int)(22 * baseScale);
+   EP_HudCreateLabel(EP_HUD_PREFIX + "LOCK", x0 + (int)(10 * baseScale), rowY,
+                     hud.hardLocked ? "PROP GUARD: HARD LOCKED!" : "Prop Guard: Armed",
+                     hud.hardLocked ? crimson : cyan, fontSm);
+
+   rowY += (int)(22 * baseScale);
+   EP_HudCreateLabel(EP_HUD_PREFIX + "QUEUE", x0 + (int)(10 * baseScale), rowY,
+                     StringFormat("Offline Queue: %d | %s", hud.queuedCount, hud.statusText), mutedText, fontSm);
+
+   rowY += (int)(26 * baseScale);
+   EP_HudCreateButton(EP_HUD_PREFIX + "BTN_IMP", x0 + (int)(10 * baseScale), rowY,
+                      innerW, (int)(26 * baseScale), "Import History (50/batch)", cardClr, cyan, fontSm);
+
+   ChartRedraw(0);
+}
+
+#endif // __EDGEPULSE_COMMON_MQH__
+
+===== FILE: metatrader/MQL4/Experts/EdgePulse_Bridge.mq4 =====
+//+------------------------------------------------------------------+
+//|                                          EdgePulse_Bridge.mq4    |
+//|                       Copyright 2026, EdgePulse AI Platform      |
+//|     MT4 Real-Time Telemetry, Tick MFE/MAE, Screenshots & Lock    |
+//+------------------------------------------------------------------+
+#property copyright "EdgePulse AI"
+#property version   "1.01"
+#property strict
+
+#include <EdgePulse_Common.mqh>
+
+input string          ServerURL              = "https://journal.samogroup.company/api/v1";
+input string          EA_API_Token           = "";
+input ENUM_TIMEFRAMES HTF_Analysis_Timeframe = PERIOD_H1;
+input bool            EnableAutoScreenshots  = true;
+input bool            EnableHardLock         = true;
+input bool            ShowOnChartHUD         = true;
+input int             HUD_Scale_Pct          = 100;
+
+EP_TrackedTrade   g_openTrades[];
+EP_TrackedPending g_pendings[];
+EP_HudState       g_hud;
+datetime          g_lastHeartbeatAt = 0;
+datetime          g_lastScanAt      = 0;
+long              g_knownClosedTickets[];
+
+bool IsMarketOrderType(int type) { return (type == OP_BUY || type == OP_SELL); }
+string DirectionFromType(int type) { return (type == OP_BUY || type == OP_BUYLIMIT || type == OP_BUYSTOP) ? "BUY" : "SELL"; }
+string OrderTypeString(int type)
+{
+   switch(type)
+   {
+      case OP_BUY:       return "MARKET";
+      case OP_SELL:      return "MARKET";
+      case OP_BUYLIMIT:  return "BUY_LIMIT";
+      case OP_SELLLIMIT: return "SELL_LIMIT";
+      case OP_BUYSTOP:   return "BUY_STOP";
+      case OP_SELLSTOP:  return "SELL_STOP";
+      default:           return "MARKET";
+   }
+}
+
+bool IsTicketKnownClosed(long ticket)
+{
+   for(int i = 0; i < ArraySize(g_knownClosedTickets); i++)
+      if(g_knownClosedTickets[i] == ticket) return true;
+   return false;
+}
+
+void MarkTicketKnownClosed(long ticket)
+{
+   if(IsTicketKnownClosed(ticket)) return;
+   int n = ArraySize(g_knownClosedTickets);
+   ArrayResize(g_knownClosedTickets, n + 1);
+   g_knownClosedTickets[n] = ticket;
+}
+
+bool SelectHistoryByTicketSafe(long ticket)
+{
+   for(int h = OrdersHistoryTotal() - 1; h >= 0; h--)
+   {
+      if(OrderSelect(h, SELECT_BY_POS, MODE_HISTORY) && (long)OrderTicket() == ticket)
+         return true;
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Hard Lock Watchdog: closes all positions & deletes pendings      |
+//+------------------------------------------------------------------+
+void EnforceHardLockWatchdog()
+{
+   if(!EnableHardLock || !g_hud.hardLocked) return;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
+      int t = OrderType();
+      int orderTk = OrderTicket();
+      if(t == OP_BUY)
+      {
+         double bid = MarketInfo(OrderSymbol(), MODE_BID);
+         if(!OrderClose(orderTk, OrderLots(), bid, 30, clrRed))
+            Print("EdgePulse HardLock BUY close failed ticket=", orderTk, " err=", GetLastError());
+      }
+      else if(t == OP_SELL)
+      {
+         double ask = MarketInfo(OrderSymbol(), MODE_ASK);
+         if(!OrderClose(orderTk, OrderLots(), ask, 30, clrRed))
+            Print("EdgePulse HardLock SELL close failed ticket=", orderTk, " err=", GetLastError());
+      }
+      else
+      {
+         if(!OrderDelete(orderTk, clrRed))
+            Print("EdgePulse HardLock pending delete failed ticket=", orderTk, " err=", GetLastError());
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Update tick-level MFE/MAE for open trades & closest pending      |
+//+------------------------------------------------------------------+
+void UpdateTickExcursions()
+{
+   bool changed = false;
+   for(int i = 0; i < ArraySize(g_openTrades); i++)
+   {
+      string sym = g_openTrades[i].symbol;
+      double bid = MarketInfo(sym, MODE_BID);
+      double ask = MarketInfo(sym, MODE_ASK);
+      if(bid <= 0 || ask <= 0) continue;
+
+      if(g_openTrades[i].direction == "BUY")
+      {
+         if(bid > g_openTrades[i].highWaterMark || g_openTrades[i].highWaterMark == 0)
+         {
+            g_openTrades[i].highWaterMark = bid;
+            double fav = MathMax(0.0, bid - g_openTrades[i].entryPrice);
+            if(fav > g_openTrades[i].maxFavDist) { g_openTrades[i].maxFavDist = fav; changed = true; }
+         }
+         if(bid < g_openTrades[i].lowWaterMark || g_openTrades[i].lowWaterMark == 0)
+         {
+            g_openTrades[i].lowWaterMark = bid;
+            double adv = MathMax(0.0, g_openTrades[i].entryPrice - bid);
+            if(adv > g_openTrades[i].maxAdvDist) { g_openTrades[i].maxAdvDist = adv; changed = true; }
+         }
+      }
+      else
+      {
+         if(ask < g_openTrades[i].lowWaterMark || g_openTrades[i].lowWaterMark == 0)
+         {
+            g_openTrades[i].lowWaterMark = ask;
+            double fav = MathMax(0.0, g_openTrades[i].entryPrice - ask);
+            if(fav > g_openTrades[i].maxFavDist) { g_openTrades[i].maxFavDist = fav; changed = true; }
+         }
+         if(ask > g_openTrades[i].highWaterMark || g_openTrades[i].highWaterMark == 0)
+         {
+            g_openTrades[i].highWaterMark = ask;
+            double adv = MathMax(0.0, ask - g_openTrades[i].entryPrice);
+            if(adv > g_openTrades[i].maxAdvDist) { g_openTrades[i].maxAdvDist = adv; changed = true; }
+         }
+      }
+   }
+
+   for(int p = 0; p < ArraySize(g_pendings); p++)
+   {
+      string sym = g_pendings[p].symbol;
+      double curPrice = (g_pendings[p].direction == "BUY") ? MarketInfo(sym, MODE_ASK) : MarketInfo(sym, MODE_BID);
+      double spread = MarketInfo(sym, MODE_SPREAD);
+      if(curPrice <= 0) continue;
+      double dist = MathAbs(curPrice - g_pendings[p].entryPrice);
+      double bestDist = MathAbs(g_pendings[p].closestPrice - g_pendings[p].entryPrice);
+      if(g_pendings[p].closestPrice <= 0 || dist < bestDist)
+      {
+         g_pendings[p].closestPrice = curPrice;
+         g_pendings[p].closestSpread = spread;
+      }
+   }
+
+   if(changed)
+      EP_SaveTicketExcursions((long)AccountNumber(), g_openTrades);
+}
+
+//+------------------------------------------------------------------+
+//| Scan MT4 orders for opens, modifications, pendings, and closes   |
+//+------------------------------------------------------------------+
+void SyncOrderLifecycle()
+{
+   for(int i = 0; i < ArraySize(g_openTrades); i++) g_openTrades[i].seenThisCycle = false;
+   for(int i = 0; i < ArraySize(g_pendings); i++)   g_pendings[i].seenThisCycle   = false;
+
+   for(int pos = 0; pos < OrdersTotal(); pos++)
+   {
+      if(!OrderSelect(pos, SELECT_BY_POS, MODE_TRADES)) continue;
+      int type = OrderType();
+      long ticket = (long)OrderTicket();
+      string sym = OrderSymbol();
+      int digits = (int)MarketInfo(sym, MODE_DIGITS);
+      if(digits <= 0) digits = 5;
+
+      if(IsMarketOrderType(type))
+      {
+         int found = -1;
+         for(int j = 0; j < ArraySize(g_openTrades); j++)
+            if(g_openTrades[j].ticket == ticket) { found = j; break; }
+
+         if(found < 0)
+         {
+            int idx = ArraySize(g_openTrades);
+            ArrayResize(g_openTrades, idx + 1);
+            g_openTrades[idx].ticket        = ticket;
+            g_openTrades[idx].symbol        = sym;
+            g_openTrades[idx].direction     = DirectionFromType(type);
+            g_openTrades[idx].orderType     = OrderTypeString(type);
+            g_openTrades[idx].volume        = OrderLots();
+            g_openTrades[idx].entryPrice    = OrderOpenPrice();
+            g_openTrades[idx].sl            = OrderStopLoss();
+            g_openTrades[idx].tp            = OrderTakeProfit();
+            g_openTrades[idx].highWaterMark = OrderOpenPrice();
+            g_openTrades[idx].lowWaterMark  = OrderOpenPrice();
+            g_openTrades[idx].maxFavDist    = 0.0;
+            g_openTrades[idx].maxAdvDist    = 0.0;
+            g_openTrades[idx].openTime      = OrderOpenTime();
+            g_openTrades[idx].seenThisCycle = true;
+
+            double atr = iATR(sym, (ENUM_TIMEFRAMES)Period(), 14, 1);
+            double spread = MarketInfo(sym, MODE_SPREAD);
+            string preBars = EP_BuildCandlesJson(sym, (ENUM_TIMEFRAMES)Period(), 100);
+            string payload = StringFormat(
+               "{\"broker_ticket\":%I64d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"%s\","
+               "\"entry_tf\":\"%s\",\"analysis_tf\":\"%s\",\"open_time\":\"%s\",\"volume_lots\":%.4f,"
+               "\"actual_entry_price\":%s,\"initial_sl\":%s,\"initial_tp\":%s,"
+               "\"spread_at_entry\":%.2f,\"atr_entry\":%s,\"pre_entry_candles\":%s}",
+               ticket, EP_JsonEscape(sym), g_openTrades[idx].direction, g_openTrades[idx].orderType,
+               EP_TimeframeToString((ENUM_TIMEFRAMES)Period()), EP_TimeframeToString(HTF_Analysis_Timeframe),
+               EP_TimeToIso8601(EP_BrokerTimeToUtc(OrderOpenTime())), OrderLots(),
+               DoubleToString(OrderOpenPrice(), digits),
+               DoubleToString(OrderStopLoss(), digits),
+               DoubleToString(OrderTakeProfit(), digits),
+               spread, DoubleToString(atr, digits), preBars
+            );
+            string resp = "";
+            EP_SendJsonRequest(ServerURL, "/ea/events/trade-opened", EA_API_Token, payload, resp, true);
+            if(EnableAutoScreenshots)
+               EP_CaptureAndUploadScreenshots(ServerURL, EA_API_Token, ticket, sym, (ENUM_TIMEFRAMES)Period(), HTF_Analysis_Timeframe, "EA_OPEN");
+            EP_SaveTicketExcursions((long)AccountNumber(), g_openTrades);
+         }
+         else
+         {
+            g_openTrades[found].seenThisCycle = true;
+            double newSl = OrderStopLoss();
+            double newTp = OrderTakeProfit();
+            double newVol = OrderLots();
+            if(MathAbs(newSl - g_openTrades[found].sl) > Point ||
+               MathAbs(newTp - g_openTrades[found].tp) > Point ||
+               MathAbs(newVol - g_openTrades[found].volume) > 0.0001)
+            {
+               double closedVol = (newVol < g_openTrades[found].volume) ? (g_openTrades[found].volume - newVol) : 0.0;
+               double curPrice = (g_openTrades[found].direction == "BUY") ? MarketInfo(sym, MODE_BID) : MarketInfo(sym, MODE_ASK);
+               string modPayload = StringFormat(
+                  "{\"broker_ticket\":%I64d,\"event_time\":\"%s\",\"old_sl\":%s,\"new_sl\":%s,"
+                  "\"old_tp\":%s,\"new_tp\":%s,\"closed_volume\":%.4f,\"price_at_event\":%s}",
+                  ticket, EP_TimeToIso8601(TimeGMT()),
+                  DoubleToString(g_openTrades[found].sl, digits),
+                  DoubleToString(newSl, digits),
+                  DoubleToString(g_openTrades[found].tp, digits),
+                  DoubleToString(newTp, digits),
+                  closedVol,
+                  DoubleToString(curPrice, digits)
+               );
+               string resp = "";
+               EP_SendJsonRequest(ServerURL, "/ea/events/trade-modified", EA_API_Token, modPayload, resp, true);
+               g_openTrades[found].sl = newSl;
+               g_openTrades[found].tp = newTp;
+               g_openTrades[found].volume = newVol;
+               EP_SaveTicketExcursions((long)AccountNumber(), g_openTrades);
+            }
+         }
+      }
+      else
+      {
+         int pFound = -1;
+         for(int k = 0; k < ArraySize(g_pendings); k++)
+            if(g_pendings[k].ticket == ticket) { pFound = k; break; }
+
+         if(pFound < 0)
+         {
+            int idx = ArraySize(g_pendings);
+            ArrayResize(g_pendings, idx + 1);
+            g_pendings[idx].ticket        = ticket;
+            g_pendings[idx].symbol        = sym;
+            g_pendings[idx].direction     = DirectionFromType(type);
+            g_pendings[idx].orderType     = OrderTypeString(type);
+            g_pendings[idx].volume        = OrderLots();
+            g_pendings[idx].entryPrice    = OrderOpenPrice();
+            g_pendings[idx].sl            = OrderStopLoss();
+            g_pendings[idx].tp            = OrderTakeProfit();
+            g_pendings[idx].closestPrice  = (g_pendings[idx].direction == "BUY") ? MarketInfo(sym, MODE_ASK) : MarketInfo(sym, MODE_BID);
+            g_pendings[idx].closestSpread = MarketInfo(sym, MODE_SPREAD);
+            g_pendings[idx].atrAtPlace    = iATR(sym, (ENUM_TIMEFRAMES)Period(), 14, 1);
+            g_pendings[idx].placeTime     = OrderOpenTime();
+            g_pendings[idx].seenThisCycle = true;
+
+            string pPayload = StringFormat(
+               "{\"broker_ticket\":%I64d,\"event_action\":\"PENDING_PLACED\",\"symbol\":\"%s\","
+               "\"direction\":\"%s\",\"order_type\":\"%s\",\"entry_price\":%s,\"sl\":%s,\"tp\":%s,"
+               "\"volume_lots\":%.4f,\"spread_at_event\":%.2f,\"atr_entry\":%s,\"entry_tf\":\"%s\",\"event_time\":\"%s\"}",
+               ticket, EP_JsonEscape(sym), g_pendings[idx].direction, g_pendings[idx].orderType,
+               DoubleToString(OrderOpenPrice(), digits),
+               DoubleToString(OrderStopLoss(), digits),
+               DoubleToString(OrderTakeProfit(), digits),
+               OrderLots(), g_pendings[idx].closestSpread,
+               DoubleToString(g_pendings[idx].atrAtPlace, digits),
+               EP_TimeframeToString((ENUM_TIMEFRAMES)Period()),
+               EP_TimeToIso8601(TimeGMT())
+            );
+            string resp = "";
+            EP_SendJsonRequest(ServerURL, "/ea/events/pending", EA_API_Token, pPayload, resp, true);
+         }
+         else
+         {
+            g_pendings[pFound].seenThisCycle = true;
+            if(MathAbs(OrderOpenPrice() - g_pendings[pFound].entryPrice) > Point ||
+               MathAbs(OrderStopLoss() - g_pendings[pFound].sl) > Point ||
+               MathAbs(OrderTakeProfit() - g_pendings[pFound].tp) > Point)
+            {
+               g_pendings[pFound].entryPrice = OrderOpenPrice();
+               g_pendings[pFound].sl = OrderStopLoss();
+               g_pendings[pFound].tp = OrderTakeProfit();
+               string mPayload = StringFormat(
+                  "{\"broker_ticket\":%I64d,\"event_action\":\"PENDING_MODIFIED\",\"symbol\":\"%s\","
+                  "\"direction\":\"%s\",\"order_type\":\"%s\",\"entry_price\":%s,\"sl\":%s,\"tp\":%s,"
+                  "\"volume_lots\":%.4f,\"event_time\":\"%s\"}",
+                  ticket, EP_JsonEscape(sym), g_pendings[pFound].direction, g_pendings[pFound].orderType,
+                  DoubleToString(OrderOpenPrice(), digits), DoubleToString(OrderStopLoss(), digits),
+                  DoubleToString(OrderTakeProfit(), digits), OrderLots(), EP_TimeToIso8601(TimeGMT())
+               );
+               string resp = "";
+               EP_SendJsonRequest(ServerURL, "/ea/events/pending", EA_API_Token, mPayload, resp, true);
+            }
+         }
+      }
+   }
+
+   for(int i = ArraySize(g_openTrades) - 1; i >= 0; i--)
+   {
+      if(g_openTrades[i].seenThisCycle) continue;
+      long ticket = g_openTrades[i].ticket;
+      if(SelectHistoryByTicketSafe(ticket) && OrderCloseTime() > 0)
+      {
+         string sym = OrderSymbol();
+         int digits = (int)MarketInfo(sym, MODE_DIGITS);
+         if(digits <= 0) digits = 5;
+         double pipSize = EP_GetPipSize(sym);
+         double mfePips = g_openTrades[i].maxFavDist / pipSize;
+         double maePips = g_openTrades[i].maxAdvDist / pipSize;
+         double grossPnl = OrderProfit();
+         double netPnl = OrderProfit() + OrderCommission() + OrderSwap();
+         double atrExit = iATR(sym, (ENUM_TIMEFRAMES)Period(), 14, 1);
+         string inBars = EP_BuildCandlesJson(sym, (ENUM_TIMEFRAMES)Period(), 100, g_openTrades[i].openTime);
+
+         string cPayload = StringFormat(
+            "{\"broker_ticket\":%I64d,\"close_time\":\"%s\",\"exit_price\":%s,"
+            "\"gross_pnl\":%.2f,\"net_pnl\":%.2f,\"commission\":%.2f,\"swap\":%.2f,"
+            "\"mfe_pips\":%.2f,\"mae_pips\":%.2f,\"mfe_price_distance\":%s,\"mae_price_distance\":%s,"
+            "\"atr_exit\":%s,\"final_sl\":%s,\"final_tp\":%s,\"in_trade_candles\":%s}",
+            ticket, EP_TimeToIso8601(EP_BrokerTimeToUtc(OrderCloseTime())), DoubleToString(OrderClosePrice(), digits),
+            grossPnl, netPnl, OrderCommission(), OrderSwap(),
+            mfePips, maePips,
+            DoubleToString(g_openTrades[i].maxFavDist, digits),
+            DoubleToString(g_openTrades[i].maxAdvDist, digits),
+            DoubleToString(atrExit, digits),
+            DoubleToString(OrderStopLoss(), digits),
+            DoubleToString(OrderTakeProfit(), digits),
+            inBars
+         );
+         string resp = "";
+         EP_SendJsonRequest(ServerURL, "/ea/events/trade-closed", EA_API_Token, cPayload, resp, true);
+         if(EnableAutoScreenshots)
+            EP_CaptureAndUploadScreenshots(ServerURL, EA_API_Token, ticket, sym, (ENUM_TIMEFRAMES)Period(), HTF_Analysis_Timeframe, "EA_CLOSE");
+         MarkTicketKnownClosed(ticket);
+      }
+
+      int last = ArraySize(g_openTrades) - 1;
+      if(i != last) g_openTrades[i] = g_openTrades[last];
+      ArrayResize(g_openTrades, last);
+      EP_SaveTicketExcursions((long)AccountNumber(), g_openTrades);
+   }
+
+   for(int p = ArraySize(g_pendings) - 1; p >= 0; p--)
+   {
+      if(g_pendings[p].seenThisCycle) continue;
+      long ticket = g_pendings[p].ticket;
+      bool becameOpen = false;
+      for(int j = 0; j < ArraySize(g_openTrades); j++)
+         if(g_openTrades[j].ticket == ticket) { becameOpen = true; break; }
+
+      if(!becameOpen && SelectHistoryByTicketSafe(ticket))
+      {
+         int digits = (int)MarketInfo(g_pendings[p].symbol, MODE_DIGITS);
+         if(digits <= 0) digits = 5;
+         string cPayload = StringFormat(
+            "{\"broker_ticket\":%I64d,\"event_action\":\"PENDING_CANCELLED\",\"symbol\":\"%s\","
+            "\"direction\":\"%s\",\"order_type\":\"%s\",\"entry_price\":%s,\"sl\":%s,\"tp\":%s,"
+            "\"volume_lots\":%.4f,\"closest_market_price\":%s,\"spread_at_event\":%.2f,\"atr_entry\":%s,\"event_time\":\"%s\"}",
+            ticket, EP_JsonEscape(g_pendings[p].symbol), g_pendings[p].direction, g_pendings[p].orderType,
+            DoubleToString(g_pendings[p].entryPrice, digits),
+            DoubleToString(g_pendings[p].sl, digits),
+            DoubleToString(g_pendings[p].tp, digits),
+            g_pendings[p].volume,
+            DoubleToString(g_pendings[p].closestPrice, digits),
+            g_pendings[p].closestSpread,
+            DoubleToString(g_pendings[p].atrAtPlace, digits),
+            EP_TimeToIso8601(TimeGMT())
+         );
+         string resp = "";
+         EP_SendJsonRequest(ServerURL, "/ea/events/pending", EA_API_Token, cPayload, resp, true);
+      }
+
+      int last = ArraySize(g_pendings) - 1;
+      if(p != last) g_pendings[p] = g_pendings[last];
+      ArrayResize(g_pendings, last);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Process server commands using balanced brace-depth parser        |
+//+------------------------------------------------------------------+
+void ProcessServerCommands(string hbResponse)
+{
+   string chunks[];
+   int count = EP_ExtractCommandChunks(hbResponse, chunks);
+   for(int i = 0; i < count; i++)
+   {
+      string cmdId = EP_JsonGetString(chunks[i], "id", "");
+      string cmdType = EP_JsonGetString(chunks[i], "command_type", "");
+
+      if(cmdType == "HARD_LOCK_CLOSE_ALL" || cmdType == "ENABLE_LOCK")
+      {
+         g_hud.hardLocked = true;
+         EnforceHardLockWatchdog();
+      }
+      else if(cmdType == "DISABLE_LOCK")
+      {
+         g_hud.hardLocked = false;
+      }
+      else if(cmdType == "FETCH_POST_EXIT_BARS")
+      {
+         long   ticket     = EP_JsonGetLong(chunks[i], "broker_ticket", 0);
+         string sym        = EP_JsonGetString(chunks[i], "symbol", Symbol());
+         string tfStr      = EP_JsonGetString(chunks[i], "timeframe", "M15");
+         string windowType = EP_JsonGetString(chunks[i], "window_type", "FIXED_30M");
+         int    barsCount  = EP_JsonGetInt(chunks[i], "bars_count", 25);
+         ENUM_TIMEFRAMES tf = EP_StringToTimeframe(tfStr);
+         string postBars   = EP_BuildCandlesJson(sym, tf, barsCount);
+         string cmdIdJson  = (cmdId != "") ? ("\"" + EP_JsonEscape(cmdId) + "\"") : "null";
+         string postBody   = StringFormat(
+            "{\"broker_ticket\":%I64d,\"window_type\":\"%s\",\"command_id\":%s,\"bars\":%s}",
+            ticket, EP_JsonEscape(windowType), cmdIdJson, postBars
+         );
+         string postResp = "";
+         EP_SendJsonRequest(ServerURL, "/ea/events/post-exit-bars", EA_API_Token, postBody, postResp, true);
+         if(EnableAutoScreenshots && ticket > 0)
+            EP_CaptureAndUploadScreenshots(ServerURL, EA_API_Token, ticket, sym, tf, HTF_Analysis_Timeframe, "EA_POST_EXIT");
+      }
+
+      if(cmdId != "")
+      {
+         string ackResp = "";
+         EP_SendJsonRequest(ServerURL, "/ea/commands/" + cmdId + "/ack", EA_API_Token,
+                            "{\"status\":\"ACKED\"}", ackResp, false);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Send 5-second Heartbeat                                          |
+//+------------------------------------------------------------------+
+void SendHeartbeat()
+{
+   string openTicketsJson = "[";
+   for(int i = 0; i < ArraySize(g_openTrades); i++)
+   {
+      if(i > 0) openTicketsJson += ",";
+      openTicketsJson += IntegerToString(g_openTrades[i].ticket);
+   }
+   openTicketsJson += "]";
+
+   string body = StringFormat(
+      "{\"broker_name\":\"%s\",\"server_name\":\"%s\",\"account_number\":\"%d\","
+      "\"platform\":\"MT4\",\"currency\":\"%s\",\"balance\":%.2f,\"equity\":%.2f,"
+      "\"margin\":%.2f,\"floating_pnl\":%.2f,\"open_tickets\":%s,\"chart_symbol\":\"%s\",\"chart_spread\":%.2f}",
+      EP_JsonEscape(AccountCompany()), EP_JsonEscape(AccountServer()), AccountNumber(),
+      EP_JsonEscape(AccountCurrency()), AccountBalance(), AccountEquity(),
+      AccountMargin(), AccountProfit(), openTicketsJson,
+      EP_JsonEscape(Symbol()), MarketInfo(Symbol(), MODE_SPREAD)
+   );
+
+   string resp = "";
+   if(EP_SendJsonRequest(ServerURL, "/ea/heartbeat", EA_API_Token, body, resp, false))
+   {
+      g_hud.connected   = true;
+      g_hud.dailyHpPct  = EP_JsonGetDouble(resp, "daily_hp_remaining_pct", g_hud.dailyHpPct);
+      g_hud.tiltScore   = EP_JsonGetInt(resp, "tilt_meter_score", g_hud.tiltScore);
+      g_hud.hardLocked  = EP_JsonGetBool(resp, "is_hard_locked", false);
+      g_hud.statusText  = "Synced";
+      ProcessServerCommands(resp);
+   }
+   else
+   {
+      g_hud.connected  = false;
+      g_hud.statusText = "Reconnecting";
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Upload closed broker history in 50-trade batches                 |
+//+------------------------------------------------------------------+
+void ImportClosedHistoryBatches()
+{
+   int total = OrdersHistoryTotal();
+   int sentTotal = 0;
+   string batchItems = "";
+   int batchCount = 0;
+
+   for(int i = 0; i < total; i++)
+   {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY)) continue;
+      int type = OrderType();
+      if(type != OP_BUY && type != OP_SELL) continue;
+
+      string sym = OrderSymbol();
+      int digits = (int)MarketInfo(sym, MODE_DIGITS);
+      if(digits <= 0) digits = 5;
+      double net = OrderProfit() + OrderCommission() + OrderSwap();
+      string item = StringFormat(
+         "{\"broker_ticket\":%I64d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"MARKET\","
+         "\"open_time\":\"%s\",\"close_time\":\"%s\",\"volume_lots\":%.4f,"
+         "\"actual_entry_price\":%s,\"exit_price\":%s,\"initial_sl\":%s,\"initial_tp\":%s,"
+         "\"commission\":%.2f,\"swap\":%.2f,\"gross_pnl\":%.2f,\"net_pnl\":%.2f}",
+         (long)OrderTicket(), EP_JsonEscape(sym), (type == OP_BUY ? "BUY" : "SELL"),
+         EP_TimeToIso8601(EP_BrokerTimeToUtc(OrderOpenTime())),
+         EP_TimeToIso8601(EP_BrokerTimeToUtc(OrderCloseTime())),
+         OrderLots(),
+         DoubleToString(OrderOpenPrice(), digits), DoubleToString(OrderClosePrice(), digits),
+         DoubleToString(OrderStopLoss(), digits), DoubleToString(OrderTakeProfit(), digits),
+         OrderCommission(), OrderSwap(), OrderProfit(), net
+      );
+
+      if(batchCount > 0) batchItems += ",";
+      batchItems += item;
+      batchCount++;
+
+      if(batchCount == 50 || i == total - 1)
+      {
+         string payload = "{\"trades\":[" + batchItems + "]}";
+         string resp = "";
+         if(EP_SendJsonRequest(ServerURL, "/ea/history-import", EA_API_Token, payload, resp, true))
+            sentTotal += batchCount;
+         batchItems = "";
+         batchCount = 0;
+      }
+   }
+   g_hud.statusText = StringFormat("Imported %d", sentTotal);
+   EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+}
+
+int OnInit()
+{
+   if(StringLen(EA_API_Token) < 10)
+      Print("EdgePulse_Bridge Warning: Please set EA_API_Token in EA inputs.");
+
+   g_hud.minimized   = false;
+   g_hud.connected   = false;
+   g_hud.dailyHpPct  = 100.0;
+   g_hud.tiltScore   = 0;
+   g_hud.hardLocked  = false;
+   g_hud.statusText  = "Initializing";
+
+   EP_LoadTicketExcursions((long)AccountNumber(), g_openTrades);
+   EventSetMillisecondTimer(200);
+   SendHeartbeat();
+   g_hud.queuedCount = EP_CountQueuedItems();
+   EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+   return(INIT_SUCCEEDED);
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   EP_SaveTicketExcursions((long)AccountNumber(), g_openTrades);
+   EP_DeleteHud();
+}
+
+void OnTick()
+{
+   UpdateTickExcursions();
+   EnforceHardLockWatchdog();
+}
+
+void OnTimer()
+{
+   EnforceHardLockWatchdog();
+   datetime now = TimeGMT();
+   if(now - g_lastScanAt >= 1)
+   {
+      g_lastScanAt = now;
+      SyncOrderLifecycle();
+      EP_FlushOfflineQueue(ServerURL, EA_API_Token, 3);
+   }
+   if(now - g_lastHeartbeatAt >= 5)
+   {
+      g_lastHeartbeatAt = now;
+      SendHeartbeat();
+      g_hud.queuedCount = EP_CountQueuedItems();
+      EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+   }
+}
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+   if(id == CHARTEVENT_CHART_CHANGE)
+   {
+      EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+   }
+   else if(id == CHARTEVENT_OBJECT_CLICK)
+   {
+      if(sparam == EP_HUD_PREFIX + "BTN_MIN")
+      {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         g_hud.minimized = !g_hud.minimized;
+         EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+      }
+      else if(sparam == EP_HUD_PREFIX + "BTN_IMP")
+      {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         ImportClosedHistoryBatches();
+      }
+   }
+}
+//+------------------------------------------------------------------+
+
+===== FILE: metatrader/MQL5/Experts/EdgePulse_Bridge.mq5 =====
+//+------------------------------------------------------------------+
+//|                                          EdgePulse_Bridge.mq5    |
+//|                       Copyright 2026, EdgePulse AI Platform      |
+//|     MT5 Real-Time Telemetry, Tick MFE/MAE, Screenshots & Lock    |
+//+------------------------------------------------------------------+
+#property copyright "EdgePulse AI"
+#property version   "1.01"
+
+#include <Trade\Trade.mqh>
+#include <EdgePulse_Common.mqh>
+
+input string          ServerURL              = "https://journal.samogroup.company/api/v1";
+input string          EA_API_Token           = "";
+input ENUM_TIMEFRAMES HTF_Analysis_Timeframe = PERIOD_H1;
+input bool            EnableAutoScreenshots  = true;
+input bool            EnableHardLock         = true;
+input bool            ShowOnChartHUD         = true;
+input int             HUD_Scale_Pct          = 100;
+
+struct EP_HistoryPosAgg
+{
+   long     posId;
+   long     entryOrderTicket;
+   string   symbol;
+   string   direction;
+   datetime openTime;
+   datetime closeTime;
+   double   entryPrice;
+   double   exitPrice;
+   double   volume;
+   double   commission;
+   double   swap;
+   double   grossPnl;
+   double   initialSl;
+   double   initialTp;
+   bool     hasInDeal;
+   bool     hasOutDeal;
+};
+
+CTrade            g_trade;
+EP_TrackedTrade   g_openTrades[];
+EP_TrackedPending g_pendings[];
+EP_HudState       g_hud;
+datetime          g_lastHeartbeatAt = 0;
+datetime          g_lastScanAt      = 0;
+
+string Mql5DirectionFromPosition(ENUM_POSITION_TYPE t) { return (t == POSITION_TYPE_BUY) ? "BUY" : "SELL"; }
+string Mql5DirectionFromOrder(ENUM_ORDER_TYPE t)
+{
+   return (t == ORDER_TYPE_BUY || t == ORDER_TYPE_BUY_LIMIT || t == ORDER_TYPE_BUY_STOP || t == ORDER_TYPE_BUY_STOP_LIMIT) ? "BUY" : "SELL";
+}
+string Mql5OrderTypeString(ENUM_ORDER_TYPE t)
+{
+   switch(t)
+   {
+      case ORDER_TYPE_BUY_LIMIT:  return "BUY_LIMIT";
+      case ORDER_TYPE_SELL_LIMIT: return "SELL_LIMIT";
+      case ORDER_TYPE_BUY_STOP:   return "BUY_STOP";
+      case ORDER_TYPE_SELL_STOP:  return "SELL_STOP";
+      default:                    return "MARKET";
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Hard Lock Watchdog: closes positions and removes pending orders  |
+//+------------------------------------------------------------------+
+void EnforceHardLockWatchdog()
+{
+   if(!EnableHardLock || !g_hud.hardLocked) return;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong posTk = PositionGetTicket(i);
+      if(posTk > 0 && PositionSelectByTicket(posTk))
+         g_trade.PositionClose(posTk, 30);
+   }
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong orderTk = OrderGetTicket(i);
+      if(orderTk > 0 && OrderSelect(orderTk))
+         g_trade.OrderDelete(orderTk);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Update tick-level MFE/MAE & pending near-miss closest price      |
+//+------------------------------------------------------------------+
+void UpdateTickExcursions()
+{
+   bool changed = false;
+   for(int i = 0; i < ArraySize(g_openTrades); i++)
+   {
+      string sym = g_openTrades[i].symbol;
+      double bid = SymbolInfoDouble(sym, SYMBOL_BID);
+      double ask = SymbolInfoDouble(sym, SYMBOL_ASK);
+      if(bid <= 0 || ask <= 0) continue;
+
+      if(g_openTrades[i].direction == "BUY")
+      {
+         if(bid > g_openTrades[i].highWaterMark || g_openTrades[i].highWaterMark == 0)
+         {
+            g_openTrades[i].highWaterMark = bid;
+            double fav = MathMax(0.0, bid - g_openTrades[i].entryPrice);
+            if(fav > g_openTrades[i].maxFavDist) { g_openTrades[i].maxFavDist = fav; changed = true; }
+         }
+         if(bid < g_openTrades[i].lowWaterMark || g_openTrades[i].lowWaterMark == 0)
+         {
+            g_openTrades[i].lowWaterMark = bid;
+            double adv = MathMax(0.0, g_openTrades[i].entryPrice - bid);
+            if(adv > g_openTrades[i].maxAdvDist) { g_openTrades[i].maxAdvDist = adv; changed = true; }
+         }
+      }
+      else
+      {
+         if(ask < g_openTrades[i].lowWaterMark || g_openTrades[i].lowWaterMark == 0)
+         {
+            g_openTrades[i].lowWaterMark = ask;
+            double fav = MathMax(0.0, g_openTrades[i].entryPrice - ask);
+            if(fav > g_openTrades[i].maxFavDist) { g_openTrades[i].maxFavDist = fav; changed = true; }
+         }
+         if(ask > g_openTrades[i].highWaterMark || g_openTrades[i].highWaterMark == 0)
+         {
+            g_openTrades[i].highWaterMark = ask;
+            double adv = MathMax(0.0, ask - g_openTrades[i].entryPrice);
+            if(adv > g_openTrades[i].maxAdvDist) { g_openTrades[i].maxAdvDist = adv; changed = true; }
+         }
+      }
+   }
+
+   for(int p = 0; p < ArraySize(g_pendings); p++)
+   {
+      string sym = g_pendings[p].symbol;
+      double curPrice = (g_pendings[p].direction == "BUY") ? SymbolInfoDouble(sym, SYMBOL_ASK) : SymbolInfoDouble(sym, SYMBOL_BID);
+      double spread = (double)SymbolInfoInteger(sym, SYMBOL_SPREAD);
+      if(curPrice <= 0) continue;
+      double dist = MathAbs(curPrice - g_pendings[p].entryPrice);
+      double bestDist = MathAbs(g_pendings[p].closestPrice - g_pendings[p].entryPrice);
+      if(g_pendings[p].closestPrice <= 0 || dist < bestDist)
+      {
+         g_pendings[p].closestPrice = curPrice;
+         g_pendings[p].closestSpread = spread;
+      }
+   }
+
+   if(changed)
+      EP_SaveTicketExcursions(AccountInfoInteger(ACCOUNT_LOGIN), g_openTrades);
+}
+
+//+------------------------------------------------------------------+
+//| Helper: read single indicator value in MQL5                      |
+//+------------------------------------------------------------------+
+double GetAtr14(string symbol, ENUM_TIMEFRAMES tf)
+{
+   int handle = iATR(symbol, tf, 14);
+   if(handle == INVALID_HANDLE) return 0.0;
+   double buf[];
+   ArraySetAsSeries(buf, true);
+   double val = 0.0;
+   if(CopyBuffer(handle, 0, 1, 1, buf) > 0) val = buf[0];
+   IndicatorRelease(handle);
+   return val;
+}
+
+//+------------------------------------------------------------------+
+//| Emit closed trade details from MT5 history deals                 |
+//+------------------------------------------------------------------+
+void EmitClosedTradeByPosition(long posTicket, const EP_TrackedTrade &tracked)
+{
+   datetime fromTime = tracked.openTime > 0 ? tracked.openTime - 60 : TimeCurrent() - 86400 * 7;
+   if(!HistorySelectByPosition(posTicket))
+      HistorySelect(fromTime, TimeCurrent() + 60);
+
+   double exitPrice = 0.0;
+   datetime closeBrokerTime = 0;
+   double grossPnl = 0.0;
+   double commission = 0.0;
+   double swap = 0.0;
+   int dealsCount = HistoryDealsTotal();
+   for(int d = 0; d < dealsCount; d++)
+   {
+      ulong dealTicket = HistoryDealGetTicket(d);
+      if(dealTicket == 0) continue;
+      if((long)HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID) != posTicket) continue;
+      commission += HistoryDealGetDouble(dealTicket, DEAL_COMMISSION);
+      swap       += HistoryDealGetDouble(dealTicket, DEAL_SWAP);
+      grossPnl   += HistoryDealGetDouble(dealTicket, DEAL_PROFIT);
+      long entryFlag = HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
+      if(entryFlag == DEAL_ENTRY_OUT || entryFlag == DEAL_ENTRY_INOUT || entryFlag == DEAL_ENTRY_OUT_BY)
+      {
+         exitPrice = HistoryDealGetDouble(dealTicket, DEAL_PRICE);
+         closeBrokerTime = (datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME);
+      }
+   }
+
+   datetime closeUtc = (closeBrokerTime > 0) ? EP_BrokerTimeToUtc(closeBrokerTime) : TimeGMT();
+   string sym = tracked.symbol;
+   int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   if(digits <= 0) digits = 5;
+   if(exitPrice <= 0)
+      exitPrice = (tracked.direction == "BUY") ? SymbolInfoDouble(sym, SYMBOL_BID) : SymbolInfoDouble(sym, SYMBOL_ASK);
+
+   double pipSize = EP_GetPipSize(sym);
+   double mfePips = tracked.maxFavDist / pipSize;
+   double maePips = tracked.maxAdvDist / pipSize;
+   double netPnl = grossPnl + commission + swap;
+   double atrExit = GetAtr14(sym, (ENUM_TIMEFRAMES)Period());
+   string inBars = EP_BuildCandlesJson(sym, (ENUM_TIMEFRAMES)Period(), 100, tracked.openTime);
+
+   string payload = StringFormat(
+      "{\"broker_ticket\":%I64d,\"close_time\":\"%s\",\"exit_price\":%s,"
+      "\"gross_pnl\":%.2f,\"net_pnl\":%.2f,\"commission\":%.2f,\"swap\":%.2f,"
+      "\"mfe_pips\":%.2f,\"mae_pips\":%.2f,\"mfe_price_distance\":%s,\"mae_price_distance\":%s,"
+      "\"atr_exit\":%s,\"final_sl\":%s,\"final_tp\":%s,\"in_trade_candles\":%s}",
+      posTicket, EP_TimeToIso8601(closeUtc), DoubleToString(exitPrice, digits),
+      grossPnl, netPnl, commission, swap,
+      mfePips, maePips,
+      DoubleToString(tracked.maxFavDist, digits),
+      DoubleToString(tracked.maxAdvDist, digits),
+      DoubleToString(atrExit, digits),
+      DoubleToString(tracked.sl, digits),
+      DoubleToString(tracked.tp, digits),
+      inBars
+   );
+   string resp = "";
+   EP_SendJsonRequest(ServerURL, "/ea/events/trade-closed", EA_API_Token, payload, resp, true);
+   if(EnableAutoScreenshots)
+      EP_CaptureAndUploadScreenshots(ServerURL, EA_API_Token, posTicket, sym, (ENUM_TIMEFRAMES)Period(), HTF_Analysis_Timeframe, "EA_CLOSE");
+}
+
+//+------------------------------------------------------------------+
+//| Sync open positions and pending orders in MT5                    |
+//+------------------------------------------------------------------+
+void SyncOrderLifecycle()
+{
+   for(int i = 0; i < ArraySize(g_openTrades); i++) g_openTrades[i].seenThisCycle = false;
+   for(int i = 0; i < ArraySize(g_pendings); i++)   g_pendings[i].seenThisCycle   = false;
+
+   for(int p = 0; p < PositionsTotal(); p++)
+   {
+      ulong posTicket = PositionGetTicket(p);
+      if(posTicket == 0 || !PositionSelectByTicket(posTicket)) continue;
+
+      long ticket = (long)PositionGetInteger(POSITION_IDENTIFIER);
+      string sym = PositionGetString(POSITION_SYMBOL);
+      int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+      if(digits <= 0) digits = 5;
+      ENUM_POSITION_TYPE pType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      double vol = PositionGetDouble(POSITION_VOLUME);
+      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      double sl = PositionGetDouble(POSITION_SL);
+      double tp = PositionGetDouble(POSITION_TP);
+      datetime openTime = (datetime)PositionGetInteger(POSITION_TIME);
+
+      int found = -1;
+      for(int j = 0; j < ArraySize(g_openTrades); j++)
+         if(g_openTrades[j].ticket == ticket) { found = j; break; }
+
+      if(found < 0)
+      {
+         int idx = ArraySize(g_openTrades);
+         ArrayResize(g_openTrades, idx + 1);
+         g_openTrades[idx].ticket        = ticket;
+         g_openTrades[idx].symbol        = sym;
+         g_openTrades[idx].direction     = Mql5DirectionFromPosition(pType);
+         g_openTrades[idx].orderType     = "MARKET";
+         g_openTrades[idx].volume        = vol;
+         g_openTrades[idx].entryPrice    = openPrice;
+         g_openTrades[idx].sl            = sl;
+         g_openTrades[idx].tp            = tp;
+         g_openTrades[idx].highWaterMark = openPrice;
+         g_openTrades[idx].lowWaterMark  = openPrice;
+         g_openTrades[idx].maxFavDist    = 0.0;
+         g_openTrades[idx].maxAdvDist    = 0.0;
+         g_openTrades[idx].openTime      = openTime;
+         g_openTrades[idx].seenThisCycle = true;
+
+         double atr = GetAtr14(sym, (ENUM_TIMEFRAMES)Period());
+         double spread = (double)SymbolInfoInteger(sym, SYMBOL_SPREAD);
+         string preBars = EP_BuildCandlesJson(sym, (ENUM_TIMEFRAMES)Period(), 100);
+         string payload = StringFormat(
+            "{\"broker_ticket\":%I64d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"MARKET\","
+            "\"entry_tf\":\"%s\",\"analysis_tf\":\"%s\",\"open_time\":\"%s\",\"volume_lots\":%.4f,"
+            "\"actual_entry_price\":%s,\"initial_sl\":%s,\"initial_tp\":%s,"
+            "\"spread_at_entry\":%.2f,\"atr_entry\":%s,\"pre_entry_candles\":%s}",
+            ticket, EP_JsonEscape(sym), g_openTrades[idx].direction,
+            EP_TimeframeToString((ENUM_TIMEFRAMES)Period()), EP_TimeframeToString(HTF_Analysis_Timeframe),
+            EP_TimeToIso8601(EP_BrokerTimeToUtc(openTime)), vol,
+            DoubleToString(openPrice, digits), DoubleToString(sl, digits), DoubleToString(tp, digits),
+            spread, DoubleToString(atr, digits), preBars
+         );
+         string resp = "";
+         EP_SendJsonRequest(ServerURL, "/ea/events/trade-opened", EA_API_Token, payload, resp, true);
+         if(EnableAutoScreenshots)
+            EP_CaptureAndUploadScreenshots(ServerURL, EA_API_Token, ticket, sym, (ENUM_TIMEFRAMES)Period(), HTF_Analysis_Timeframe, "EA_OPEN");
+         EP_SaveTicketExcursions(AccountInfoInteger(ACCOUNT_LOGIN), g_openTrades);
+      }
+      else
+      {
+         g_openTrades[found].seenThisCycle = true;
+         double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
+         if(pt <= 0) pt = 0.00001;
+         if(MathAbs(sl - g_openTrades[found].sl) > pt ||
+            MathAbs(tp - g_openTrades[found].tp) > pt ||
+            MathAbs(vol - g_openTrades[found].volume) > 0.0001)
+         {
+            double closedVol = (vol < g_openTrades[found].volume) ? (g_openTrades[found].volume - vol) : 0.0;
+            double curPrice = (g_openTrades[found].direction == "BUY") ? SymbolInfoDouble(sym, SYMBOL_BID) : SymbolInfoDouble(sym, SYMBOL_ASK);
+            string modPayload = StringFormat(
+               "{\"broker_ticket\":%I64d,\"event_time\":\"%s\",\"old_sl\":%s,\"new_sl\":%s,"
+               "\"old_tp\":%s,\"new_tp\":%s,\"closed_volume\":%.4f,\"price_at_event\":%s}",
+               ticket, EP_TimeToIso8601(TimeGMT()),
+               DoubleToString(g_openTrades[found].sl, digits), DoubleToString(sl, digits),
+               DoubleToString(g_openTrades[found].tp, digits), DoubleToString(tp, digits),
+               closedVol, DoubleToString(curPrice, digits)
+            );
+            string resp = "";
+            EP_SendJsonRequest(ServerURL, "/ea/events/trade-modified", EA_API_Token, modPayload, resp, true);
+            g_openTrades[found].sl = sl;
+            g_openTrades[found].tp = tp;
+            g_openTrades[found].volume = vol;
+            EP_SaveTicketExcursions(AccountInfoInteger(ACCOUNT_LOGIN), g_openTrades);
+         }
+      }
+   }
+
+   for(int o = 0; o < OrdersTotal(); o++)
+   {
+      ulong orderTicket = OrderGetTicket(o);
+      if(orderTicket == 0 || !OrderSelect(orderTicket)) continue;
+
+      long ticket = (long)orderTicket;
+      string sym = OrderGetString(ORDER_SYMBOL);
+      int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+      if(digits <= 0) digits = 5;
+      ENUM_ORDER_TYPE oType = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+      double vol = OrderGetDouble(ORDER_VOLUME_CURRENT);
+      double price = OrderGetDouble(ORDER_PRICE_OPEN);
+      double sl = OrderGetDouble(ORDER_SL);
+      double tp = OrderGetDouble(ORDER_TP);
+
+      int pFound = -1;
+      for(int k = 0; k < ArraySize(g_pendings); k++)
+         if(g_pendings[k].ticket == ticket) { pFound = k; break; }
+
+      if(pFound < 0)
+      {
+         int idx = ArraySize(g_pendings);
+         ArrayResize(g_pendings, idx + 1);
+         g_pendings[idx].ticket        = ticket;
+         g_pendings[idx].symbol        = sym;
+         g_pendings[idx].direction     = Mql5DirectionFromOrder(oType);
+         g_pendings[idx].orderType     = Mql5OrderTypeString(oType);
+         g_pendings[idx].volume        = vol;
+         g_pendings[idx].entryPrice    = price;
+         g_pendings[idx].sl            = sl;
+         g_pendings[idx].tp            = tp;
+         g_pendings[idx].closestPrice  = (g_pendings[idx].direction == "BUY") ? SymbolInfoDouble(sym, SYMBOL_ASK) : SymbolInfoDouble(sym, SYMBOL_BID);
+         g_pendings[idx].closestSpread = (double)SymbolInfoInteger(sym, SYMBOL_SPREAD);
+         g_pendings[idx].atrAtPlace    = GetAtr14(sym, (ENUM_TIMEFRAMES)Period());
+         g_pendings[idx].placeTime     = (datetime)OrderGetInteger(ORDER_TIME_SETUP);
+         g_pendings[idx].seenThisCycle = true;
+
+         string pPayload = StringFormat(
+            "{\"broker_ticket\":%I64d,\"event_action\":\"PENDING_PLACED\",\"symbol\":\"%s\","
+            "\"direction\":\"%s\",\"order_type\":\"%s\",\"entry_price\":%s,\"sl\":%s,\"tp\":%s,"
+            "\"volume_lots\":%.4f,\"spread_at_event\":%.2f,\"atr_entry\":%s,\"entry_tf\":\"%s\",\"event_time\":\"%s\"}",
+            ticket, EP_JsonEscape(sym), g_pendings[idx].direction, g_pendings[idx].orderType,
+            DoubleToString(price, digits), DoubleToString(sl, digits), DoubleToString(tp, digits),
+            vol, g_pendings[idx].closestSpread, DoubleToString(g_pendings[idx].atrAtPlace, digits),
+            EP_TimeframeToString((ENUM_TIMEFRAMES)Period()), EP_TimeToIso8601(TimeGMT())
+         );
+         string resp = "";
+         EP_SendJsonRequest(ServerURL, "/ea/events/pending", EA_API_Token, pPayload, resp, true);
+      }
+      else
+      {
+         g_pendings[pFound].seenThisCycle = true;
+         double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
+         if(pt <= 0) pt = 0.00001;
+         if(MathAbs(price - g_pendings[pFound].entryPrice) > pt ||
+            MathAbs(sl - g_pendings[pFound].sl) > pt ||
+            MathAbs(tp - g_pendings[pFound].tp) > pt)
+         {
+            g_pendings[pFound].entryPrice = price;
+            g_pendings[pFound].sl = sl;
+            g_pendings[pFound].tp = tp;
+            string mPayload = StringFormat(
+               "{\"broker_ticket\":%I64d,\"event_action\":\"PENDING_MODIFIED\",\"symbol\":\"%s\","
+               "\"direction\":\"%s\",\"order_type\":\"%s\",\"entry_price\":%s,\"sl\":%s,\"tp\":%s,"
+               "\"volume_lots\":%.4f,\"event_time\":\"%s\"}",
+               ticket, EP_JsonEscape(sym), g_pendings[pFound].direction, g_pendings[pFound].orderType,
+               DoubleToString(price, digits), DoubleToString(sl, digits), DoubleToString(tp, digits),
+               vol, EP_TimeToIso8601(TimeGMT())
+            );
+            string resp = "";
+            EP_SendJsonRequest(ServerURL, "/ea/events/pending", EA_API_Token, mPayload, resp, true);
+         }
+      }
+   }
+
+   for(int i = ArraySize(g_openTrades) - 1; i >= 0; i--)
+   {
+      if(g_openTrades[i].seenThisCycle) continue;
+      EmitClosedTradeByPosition(g_openTrades[i].ticket, g_openTrades[i]);
+      int last = ArraySize(g_openTrades) - 1;
+      if(i != last) g_openTrades[i] = g_openTrades[last];
+      ArrayResize(g_openTrades, last);
+      EP_SaveTicketExcursions(AccountInfoInteger(ACCOUNT_LOGIN), g_openTrades);
+   }
+
+   for(int p = ArraySize(g_pendings) - 1; p >= 0; p--)
+   {
+      if(g_pendings[p].seenThisCycle) continue;
+      long ticket = g_pendings[p].ticket;
+      if(HistoryOrderSelect(ticket))
+      {
+         ENUM_ORDER_STATE st = (ENUM_ORDER_STATE)HistoryOrderGetInteger(ticket, ORDER_STATE);
+         if(st == ORDER_STATE_CANCELED || st == ORDER_STATE_EXPIRED)
+         {
+            int digits = (int)SymbolInfoInteger(g_pendings[p].symbol, SYMBOL_DIGITS);
+            if(digits <= 0) digits = 5;
+            string action = (st == ORDER_STATE_EXPIRED) ? "PENDING_EXPIRED" : "PENDING_CANCELLED";
+            string cPayload = StringFormat(
+               "{\"broker_ticket\":%I64d,\"event_action\":\"%s\",\"symbol\":\"%s\","
+               "\"direction\":\"%s\",\"order_type\":\"%s\",\"entry_price\":%s,\"sl\":%s,\"tp\":%s,"
+               "\"volume_lots\":%.4f,\"closest_market_price\":%s,\"spread_at_event\":%.2f,\"atr_entry\":%s,\"event_time\":\"%s\"}",
+               ticket, action, EP_JsonEscape(g_pendings[p].symbol), g_pendings[p].direction, g_pendings[p].orderType,
+               DoubleToString(g_pendings[p].entryPrice, digits),
+               DoubleToString(g_pendings[p].sl, digits),
+               DoubleToString(g_pendings[p].tp, digits),
+               g_pendings[p].volume,
+               DoubleToString(g_pendings[p].closestPrice, digits),
+               g_pendings[p].closestSpread,
+               DoubleToString(g_pendings[p].atrAtPlace, digits),
+               EP_TimeToIso8601(TimeGMT())
+            );
+            string resp = "";
+            EP_SendJsonRequest(ServerURL, "/ea/events/pending", EA_API_Token, cPayload, resp, true);
+         }
+      }
+      int last = ArraySize(g_pendings) - 1;
+      if(p != last) g_pendings[p] = g_pendings[last];
+      ArrayResize(g_pendings, last);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Process server commands using balanced brace-depth parser        |
+//+------------------------------------------------------------------+
+void ProcessServerCommands(string hbResponse)
+{
+   string chunks[];
+   int count = EP_ExtractCommandChunks(hbResponse, chunks);
+   for(int i = 0; i < count; i++)
+   {
+      string cmdId = EP_JsonGetString(chunks[i], "id", "");
+      string cmdType = EP_JsonGetString(chunks[i], "command_type", "");
+
+      if(cmdType == "HARD_LOCK_CLOSE_ALL" || cmdType == "ENABLE_LOCK")
+      {
+         g_hud.hardLocked = true;
+         EnforceHardLockWatchdog();
+      }
+      else if(cmdType == "DISABLE_LOCK")
+      {
+         g_hud.hardLocked = false;
+      }
+      else if(cmdType == "FETCH_POST_EXIT_BARS")
+      {
+         long   ticket     = EP_JsonGetLong(chunks[i], "broker_ticket", 0);
+         string sym        = EP_JsonGetString(chunks[i], "symbol", _Symbol);
+         string tfStr      = EP_JsonGetString(chunks[i], "timeframe", "M15");
+         string windowType = EP_JsonGetString(chunks[i], "window_type", "FIXED_30M");
+         int    barsCount  = EP_JsonGetInt(chunks[i], "bars_count", 25);
+         ENUM_TIMEFRAMES tf = EP_StringToTimeframe(tfStr);
+         string postBars   = EP_BuildCandlesJson(sym, tf, barsCount);
+         string cmdIdJson  = (cmdId != "") ? ("\"" + EP_JsonEscape(cmdId) + "\"") : "null";
+         string postBody   = StringFormat(
+            "{\"broker_ticket\":%I64d,\"window_type\":\"%s\",\"command_id\":%s,\"bars\":%s}",
+            ticket, EP_JsonEscape(windowType), cmdIdJson, postBars
+         );
+         string postResp = "";
+         EP_SendJsonRequest(ServerURL, "/ea/events/post-exit-bars", EA_API_Token, postBody, postResp, true);
+         if(EnableAutoScreenshots && ticket > 0)
+            EP_CaptureAndUploadScreenshots(ServerURL, EA_API_Token, ticket, sym, tf, HTF_Analysis_Timeframe, "EA_POST_EXIT");
+      }
+
+      if(cmdId != "")
+      {
+         string ackResp = "";
+         EP_SendJsonRequest(ServerURL, "/ea/commands/" + cmdId + "/ack", EA_API_Token,
+                            "{\"status\":\"ACKED\"}", ackResp, false);
+      }
+   }
+}
+
+void SendHeartbeat()
+{
+   string openTicketsJson = "[";
+   for(int i = 0; i < ArraySize(g_openTrades); i++)
+   {
+      if(i > 0) openTicketsJson += ",";
+      openTicketsJson += IntegerToString(g_openTrades[i].ticket);
+   }
+   openTicketsJson += "]";
+
+   string body = StringFormat(
+      "{\"broker_name\":\"%s\",\"server_name\":\"%s\",\"account_number\":\"%I64d\","
+      "\"platform\":\"MT5\",\"currency\":\"%s\",\"balance\":%.2f,\"equity\":%.2f,"
+      "\"margin\":%.2f,\"floating_pnl\":%.2f,\"open_tickets\":%s,\"chart_symbol\":\"%s\",\"chart_spread\":%.2f}",
+      EP_JsonEscape(AccountInfoString(ACCOUNT_COMPANY)),
+      EP_JsonEscape(AccountInfoString(ACCOUNT_SERVER)),
+      AccountInfoInteger(ACCOUNT_LOGIN),
+      EP_JsonEscape(AccountInfoString(ACCOUNT_CURRENCY)),
+      AccountInfoDouble(ACCOUNT_BALANCE), AccountInfoDouble(ACCOUNT_EQUITY),
+      AccountInfoDouble(ACCOUNT_MARGIN), AccountInfoDouble(ACCOUNT_PROFIT),
+      openTicketsJson, EP_JsonEscape(_Symbol), (double)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD)
+   );
+
+   string resp = "";
+   if(EP_SendJsonRequest(ServerURL, "/ea/heartbeat", EA_API_Token, body, resp, false))
+   {
+      g_hud.connected  = true;
+      g_hud.dailyHpPct = EP_JsonGetDouble(resp, "daily_hp_remaining_pct", g_hud.dailyHpPct);
+      g_hud.tiltScore  = EP_JsonGetInt(resp, "tilt_meter_score", g_hud.tiltScore);
+      g_hud.hardLocked = EP_JsonGetBool(resp, "is_hard_locked", false);
+      g_hud.statusText = "Synced";
+      ProcessServerCommands(resp);
+   }
+   else
+   {
+      g_hud.connected  = false;
+      g_hud.statusText = "Reconnecting";
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Import MT5 closed history correlating IN & OUT deals by Pos ID   |
+//+------------------------------------------------------------------+
+void ImportClosedHistoryBatches()
+{
+   if(!HistorySelect(0, TimeCurrent() + 60)) return;
+   int total = HistoryDealsTotal();
+
+   EP_HistoryPosAgg positions[];
+   ArrayResize(positions, 0);
+
+   for(int i = 0; i < total; i++)
+   {
+      ulong dealTicket = HistoryDealGetTicket(i);
+      if(dealTicket == 0) continue;
+      long dealType = HistoryDealGetInteger(dealTicket, DEAL_TYPE);
+      if(dealType != DEAL_TYPE_BUY && dealType != DEAL_TYPE_SELL) continue;
+
+      long posId = HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
+      if(posId <= 0) continue;
+
+      int idx = -1;
+      for(int k = 0; k < ArraySize(positions); k++)
+      {
+         if(positions[k].posId == posId) { idx = k; break; }
+      }
+      if(idx < 0)
+      {
+         idx = ArraySize(positions);
+         ArrayResize(positions, idx + 1);
+         positions[idx].posId            = posId;
+         positions[idx].entryOrderTicket = (long)HistoryDealGetInteger(dealTicket, DEAL_ORDER);
+         positions[idx].symbol           = HistoryDealGetString(dealTicket, DEAL_SYMBOL);
+         positions[idx].direction        = (dealType == DEAL_TYPE_BUY) ? "BUY" : "SELL";
+         positions[idx].openTime         = 0;
+         positions[idx].closeTime        = 0;
+         positions[idx].entryPrice       = 0.0;
+         positions[idx].exitPrice        = 0.0;
+         positions[idx].volume           = 0.0;
+         positions[idx].commission       = 0.0;
+         positions[idx].swap             = 0.0;
+         positions[idx].grossPnl         = 0.0;
+         positions[idx].initialSl        = 0.0;
+         positions[idx].initialTp        = 0.0;
+         positions[idx].hasInDeal        = false;
+         positions[idx].hasOutDeal       = false;
+      }
+
+      long entryFlag = HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
+      datetime dealTime = (datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME);
+      double dealPrice  = HistoryDealGetDouble(dealTicket, DEAL_PRICE);
+      double dealVol    = HistoryDealGetDouble(dealTicket, DEAL_VOLUME);
+
+      positions[idx].commission += HistoryDealGetDouble(dealTicket, DEAL_COMMISSION);
+      positions[idx].swap       += HistoryDealGetDouble(dealTicket, DEAL_SWAP);
+      positions[idx].grossPnl   += HistoryDealGetDouble(dealTicket, DEAL_PROFIT);
+
+      if(entryFlag == DEAL_ENTRY_IN || entryFlag == DEAL_ENTRY_INOUT)
+      {
+         if(!positions[idx].hasInDeal || dealTime < positions[idx].openTime)
+         {
+            positions[idx].openTime         = dealTime;
+            positions[idx].entryPrice       = dealPrice;
+            positions[idx].direction        = (dealType == DEAL_TYPE_BUY) ? "BUY" : "SELL";
+            positions[idx].entryOrderTicket = (long)HistoryDealGetInteger(dealTicket, DEAL_ORDER);
+            positions[idx].hasInDeal        = true;
+         }
+      }
+      if(entryFlag == DEAL_ENTRY_OUT || entryFlag == DEAL_ENTRY_INOUT || entryFlag == DEAL_ENTRY_OUT_BY)
+      {
+         positions[idx].volume += dealVol;
+         if(!positions[idx].hasOutDeal || dealTime >= positions[idx].closeTime)
+         {
+            positions[idx].closeTime = dealTime;
+            positions[idx].exitPrice = dealPrice;
+            if(!positions[idx].hasInDeal)
+               positions[idx].direction = (dealType == DEAL_TYPE_SELL) ? "BUY" : "SELL";
+            positions[idx].hasOutDeal = true;
+         }
+      }
+   }
+
+   int closedCount = 0;
+   for(int k = 0; k < ArraySize(positions); k++)
+   {
+      if(!positions[k].hasOutDeal) continue;
+      if(!positions[k].hasInDeal)
+      {
+         positions[k].openTime   = positions[k].closeTime;
+         positions[k].entryPrice = positions[k].exitPrice;
+      }
+      long ordTicket = (positions[k].entryOrderTicket > 0) ? positions[k].entryOrderTicket : positions[k].posId;
+      if(HistoryOrderSelect(ordTicket))
+      {
+         positions[k].initialSl = HistoryOrderGetDouble(ordTicket, ORDER_SL);
+         positions[k].initialTp = HistoryOrderGetDouble(ordTicket, ORDER_TP);
+      }
+      else if(HistoryOrderSelect(positions[k].posId))
+      {
+         positions[k].initialSl = HistoryOrderGetDouble(positions[k].posId, ORDER_SL);
+         positions[k].initialTp = HistoryOrderGetDouble(positions[k].posId, ORDER_TP);
+      }
+      closedCount++;
+   }
+
+   int sentTotal = 0;
+   string batchItems = "";
+   int batchCount = 0;
+   int seenClosed = 0;
+
+   for(int k = 0; k < ArraySize(positions); k++)
+   {
+      if(!positions[k].hasOutDeal) continue;
+      seenClosed++;
+
+      string sym = positions[k].symbol;
+      int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+      if(digits <= 0) digits = 5;
+      double net = positions[k].grossPnl + positions[k].commission + positions[k].swap;
+
+      string item = StringFormat(
+         "{\"broker_ticket\":%I64d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"MARKET\","
+         "\"open_time\":\"%s\",\"close_time\":\"%s\",\"volume_lots\":%.4f,"
+         "\"actual_entry_price\":%s,\"exit_price\":%s,\"initial_sl\":%s,\"initial_tp\":%s,"
+         "\"commission\":%.2f,\"swap\":%.2f,\"gross_pnl\":%.2f,\"net_pnl\":%.2f}",
+         positions[k].posId, EP_JsonEscape(sym), positions[k].direction,
+         EP_TimeToIso8601(EP_BrokerTimeToUtc(positions[k].openTime)),
+         EP_TimeToIso8601(EP_BrokerTimeToUtc(positions[k].closeTime)),
+         MathMax(0.01, positions[k].volume),
+         DoubleToString(positions[k].entryPrice, digits),
+         DoubleToString(positions[k].exitPrice, digits),
+         DoubleToString(positions[k].initialSl, digits),
+         DoubleToString(positions[k].initialTp, digits),
+         positions[k].commission, positions[k].swap, positions[k].grossPnl, net
+      );
+
+      if(batchCount > 0) batchItems += ",";
+      batchItems += item;
+      batchCount++;
+
+      if(batchCount == 50 || seenClosed == closedCount)
+      {
+         string payload = "{\"trades\":[" + batchItems + "]}";
+         string resp = "";
+         if(EP_SendJsonRequest(ServerURL, "/ea/history-import", EA_API_Token, payload, resp, true))
+            sentTotal += batchCount;
+         batchItems = "";
+         batchCount = 0;
+      }
+   }
+   g_hud.statusText = StringFormat("Imported %d", sentTotal);
+   EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+}
+
+int OnInit()
+{
+   if(StringLen(EA_API_Token) < 10)
+      Print("EdgePulse_Bridge Warning: Please set EA_API_Token in EA inputs.");
+
+   g_hud.minimized   = false;
+   g_hud.connected   = false;
+   g_hud.dailyHpPct  = 100.0;
+   g_hud.tiltScore   = 0;
+   g_hud.hardLocked  = false;
+   g_hud.statusText  = "Initializing";
+
+   EP_LoadTicketExcursions(AccountInfoInteger(ACCOUNT_LOGIN), g_openTrades);
+   EventSetMillisecondTimer(200);
+   SendHeartbeat();
+   g_hud.queuedCount = EP_CountQueuedItems();
+   EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+   return(INIT_SUCCEEDED);
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   EP_SaveTicketExcursions(AccountInfoInteger(ACCOUNT_LOGIN), g_openTrades);
+   EP_DeleteHud();
+}
+
+void OnTick()
+{
+   UpdateTickExcursions();
+   EnforceHardLockWatchdog();
+}
+
+void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
+{
+   if(g_hud.hardLocked && (trans.type == TRADE_TRANSACTION_ORDER_ADD || trans.type == TRADE_TRANSACTION_POSITION || trans.type == TRADE_TRANSACTION_DEAL_ADD))
+      EnforceHardLockWatchdog();
+}
+
+void OnTimer()
+{
+   EnforceHardLockWatchdog();
+   datetime now = TimeGMT();
+   if(now - g_lastScanAt >= 1)
+   {
+      g_lastScanAt = now;
+      SyncOrderLifecycle();
+      EP_FlushOfflineQueue(ServerURL, EA_API_Token, 3);
+   }
+   if(now - g_lastHeartbeatAt >= 5)
+   {
+      g_lastHeartbeatAt = now;
+      SendHeartbeat();
+      g_hud.queuedCount = EP_CountQueuedItems();
+      EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+   }
+}
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+   if(id == CHARTEVENT_CHART_CHANGE)
+   {
+      EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+   }
+   else if(id == CHARTEVENT_OBJECT_CLICK)
+   {
+      if(sparam == EP_HUD_PREFIX + "BTN_MIN")
+      {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         g_hud.minimized = !g_hud.minimized;
+         EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+      }
+      else if(sparam == EP_HUD_PREFIX + "BTN_IMP")
+      {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         ImportClosedHistoryBatches();
+      }
+   }
+}
+//+------------------------------------------------------------------+
