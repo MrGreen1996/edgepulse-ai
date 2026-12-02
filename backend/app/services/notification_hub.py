@@ -19,6 +19,7 @@ class NotificationDispatcher:
         self,
         user_id: UUID,
         prefs: NotificationPreference | None,
+        event_type: str = "trade.opened",
     ) -> bool:
         if prefs is not None and not prefs.scalper_throttle_enabled:
             return False
@@ -26,10 +27,13 @@ class NotificationDispatcher:
         max_trades = prefs.throttle_max_trades if prefs else 3
         key = f"throttle:trades:{user_id}"
         try:
-            count = await self.redis_mgr.client.incr(key)
-            if count == 1:
-                await self.redis_mgr.client.expire(key, window_mins * 60)
-            return int(count) > max_trades
+            if event_type == "trade.opened":
+                count = await self.redis_mgr.client.incr(key)
+                if count == 1:
+                    await self.redis_mgr.client.expire(key, window_mins * 60)
+                return int(count) > max_trades
+            raw_count = await self.redis_mgr.client.get(key)
+            return int(raw_count or 0) > max_trades
         except Exception:
             return False
 
@@ -46,7 +50,9 @@ class NotificationDispatcher:
 
         throttled = False
         if event_type in ("trade.opened", "trade.closed"):
-            throttled = await self.should_throttle_scalper(user_id, prefs)
+            throttled = await self.should_throttle_scalper(
+                user_id, prefs, event_type=event_type
+            )
 
         delivered_channels: list[str] = []
         if "WEB" in channels:

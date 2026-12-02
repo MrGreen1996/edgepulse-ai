@@ -236,7 +236,7 @@ export function getRefreshToken(): string | null {
 
 let refreshInFlight: Promise<string | null> | null = null;
 
-async function refreshAccessToken(): Promise<string | null> {
+export async function refreshAccessToken(): Promise<string | null> {
   if (refreshInFlight) return refreshInFlight;
   const rt = getRefreshToken();
   if (!rt) return null;

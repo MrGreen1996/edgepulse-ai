@@ -244,6 +244,26 @@ async def ea_event_trade_opened(
         if body.atr_entry and body.atr_entry > 0:
             stop_to_atr = (risk_dist / body.atr_entry).quantize(Decimal("0.0001"))
 
+    prev_stmt = (
+        select(Trade.net_pnl)
+        .where(
+            Trade.account_id == account.id,
+            Trade.status == "CLOSED",
+            Trade.broker_ticket != body.broker_ticket,
+        )
+        .order_by(Trade.close_time.desc().nulls_last(), Trade.created_at.desc())
+        .limit(1)
+    )
+    prev_pnl = (await db.execute(prev_stmt)).scalar_one_or_none()
+    prev_trade_outcome: str | None = None
+    if prev_pnl is not None:
+        if prev_pnl > 0:
+            prev_trade_outcome = "WIN"
+        elif prev_pnl < 0:
+            prev_trade_outcome = "LOSS"
+        else:
+            prev_trade_outcome = "BE"
+
     stmt = select(Trade).where(
         Trade.account_id == account.id,
         Trade.broker_ticket == body.broker_ticket,
@@ -276,6 +296,7 @@ async def ea_event_trade_opened(
             risk_percent=body.risk_percent,
             rr_planned=rr_planned,
             stop_to_atr_ratio=stop_to_atr,
+            prev_trade_outcome=prev_trade_outcome,
         )
         db.add(trade)
         await db.flush()
@@ -300,6 +321,7 @@ async def ea_event_trade_opened(
         trade.risk_percent = body.risk_percent
         trade.rr_planned = rr_planned or trade.rr_planned
         trade.stop_to_atr_ratio = stop_to_atr
+        trade.prev_trade_outcome = prev_trade_outcome
 
     journal = (
         await db.execute(select(TradeJournalEntry).where(TradeJournalEntry.trade_id == trade.id))
@@ -366,10 +388,10 @@ async def ea_event_trade_modified(
             status_code=status.HTTP_404_NOT_FOUND,
         )
 
-    old_sl = body.old_sl if body.old_sl is not None else (trade.final_sl if trade.final_sl is not None else trade.initial_sl)
-    old_tp = body.old_tp if body.old_tp is not None else (trade.final_tp if trade.final_tp is not None else trade.initial_tp)
-    new_sl = body.new_sl if body.new_sl is not None else old_sl
-    new_tp = body.new_tp if body.new_tp is not None else old_tp
+    old_sl = body.old_sl if "old_sl" in body.model_fields_set else (trade.final_sl if trade.final_sl is not None else trade.initial_sl)
+    old_tp = body.old_tp if "old_tp" in body.model_fields_set else (trade.final_tp if trade.final_tp is not None else trade.initial_tp)
+    new_sl = body.new_sl if "new_sl" in body.model_fields_set else old_sl
+    new_tp = body.new_tp if "new_tp" in body.model_fields_set else old_tp
 
     intervention_type = classify_intervention(
         direction=trade.direction,

@@ -4,7 +4,7 @@
 //|     MT4 Real-Time Telemetry, Tick MFE/MAE, Screenshots & Lock    |
 //+------------------------------------------------------------------+
 #property copyright "EdgePulse AI"
-#property version   "1.00"
+#property version   "1.01"
 #property strict
 
 #include <EdgePulse_Common.mqh>
@@ -24,9 +24,6 @@ datetime          g_lastHeartbeatAt = 0;
 datetime          g_lastScanAt      = 0;
 long              g_knownClosedTickets[];
 
-//+------------------------------------------------------------------+
-//| Helpers for MQL4 order type mapping                              |
-//+------------------------------------------------------------------+
 bool IsMarketOrderType(int type) { return (type == OP_BUY || type == OP_SELL); }
 string DirectionFromType(int type) { return (type == OP_BUY || type == OP_BUYLIMIT || type == OP_BUYSTOP) ? "BUY" : "SELL"; }
 string OrderTypeString(int type)
@@ -58,6 +55,16 @@ void MarkTicketKnownClosed(long ticket)
    g_knownClosedTickets[n] = ticket;
 }
 
+bool SelectHistoryByTicketSafe(long ticket)
+{
+   for(int h = OrdersHistoryTotal() - 1; h >= 0; h--)
+   {
+      if(OrderSelect(h, SELECT_BY_POS, MODE_HISTORY) && (long)OrderTicket() == ticket)
+         return true;
+   }
+   return false;
+}
+
 //+------------------------------------------------------------------+
 //| Hard Lock Watchdog: closes all positions & deletes pendings      |
 //+------------------------------------------------------------------+
@@ -68,23 +75,23 @@ void EnforceHardLockWatchdog()
    {
       if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
       int t = OrderType();
-      int ticket = OrderTicket();
+      int orderTk = OrderTicket();
       if(t == OP_BUY)
       {
          double bid = MarketInfo(OrderSymbol(), MODE_BID);
-         if(!OrderClose(ticket, OrderLots(), bid, 30, clrRed))
-            Print("EdgePulse HardLock BUY close failed ticket=", ticket, " err=", GetLastError());
+         if(!OrderClose(orderTk, OrderLots(), bid, 30, clrRed))
+            Print("EdgePulse HardLock BUY close failed ticket=", orderTk, " err=", GetLastError());
       }
       else if(t == OP_SELL)
       {
          double ask = MarketInfo(OrderSymbol(), MODE_ASK);
-         if(!OrderClose(ticket, OrderLots(), ask, 30, clrRed))
-            Print("EdgePulse HardLock SELL close failed ticket=", ticket, " err=", GetLastError());
+         if(!OrderClose(orderTk, OrderLots(), ask, 30, clrRed))
+            Print("EdgePulse HardLock SELL close failed ticket=", orderTk, " err=", GetLastError());
       }
       else
       {
-         if(!OrderDelete(ticket, clrRed))
-            Print("EdgePulse HardLock pending delete failed ticket=", ticket, " err=", GetLastError());
+         if(!OrderDelete(orderTk, clrRed))
+            Print("EdgePulse HardLock pending delete failed ticket=", orderTk, " err=", GetLastError());
       }
    }
 }
@@ -165,7 +172,7 @@ void SyncOrderLifecycle()
    {
       if(!OrderSelect(pos, SELECT_BY_POS, MODE_TRADES)) continue;
       int type = OrderType();
-      long ticket = OrderTicket();
+      long ticket = (long)OrderTicket();
       string sym = OrderSymbol();
       int digits = (int)MarketInfo(sym, MODE_DIGITS);
       if(digits <= 0) digits = 5;
@@ -205,7 +212,7 @@ void SyncOrderLifecycle()
                "\"spread_at_entry\":%.2f,\"atr_entry\":%s,\"pre_entry_candles\":%s}",
                ticket, EP_JsonEscape(sym), g_openTrades[idx].direction, g_openTrades[idx].orderType,
                EP_TimeframeToString((ENUM_TIMEFRAMES)Period()), EP_TimeframeToString(HTF_Analysis_Timeframe),
-               EP_TimeToIso8601(OrderOpenTime()), OrderLots(),
+               EP_TimeToIso8601(EP_BrokerTimeToUtc(OrderOpenTime())), OrderLots(),
                DoubleToString(OrderOpenPrice(), digits),
                DoubleToString(OrderStopLoss(), digits),
                DoubleToString(OrderTakeProfit(), digits),
@@ -314,12 +321,11 @@ void SyncOrderLifecycle()
       }
    }
 
-   // Detect closed market trades
    for(int i = ArraySize(g_openTrades) - 1; i >= 0; i--)
    {
       if(g_openTrades[i].seenThisCycle) continue;
       long ticket = g_openTrades[i].ticket;
-      if(OrderSelect((int)ticket, SELECT_BY_TICKET, MODE_HISTORY) && OrderCloseTime() > 0)
+      if(SelectHistoryByTicketSafe(ticket) && OrderCloseTime() > 0)
       {
          string sym = OrderSymbol();
          int digits = (int)MarketInfo(sym, MODE_DIGITS);
@@ -337,7 +343,7 @@ void SyncOrderLifecycle()
             "\"gross_pnl\":%.2f,\"net_pnl\":%.2f,\"commission\":%.2f,\"swap\":%.2f,"
             "\"mfe_pips\":%.2f,\"mae_pips\":%.2f,\"mfe_price_distance\":%s,\"mae_price_distance\":%s,"
             "\"atr_exit\":%s,\"final_sl\":%s,\"final_tp\":%s,\"in_trade_candles\":%s}",
-            ticket, EP_TimeToIso8601(OrderCloseTime()), DoubleToString(OrderClosePrice(), digits),
+            ticket, EP_TimeToIso8601(EP_BrokerTimeToUtc(OrderCloseTime())), DoubleToString(OrderClosePrice(), digits),
             grossPnl, netPnl, OrderCommission(), OrderSwap(),
             mfePips, maePips,
             DoubleToString(g_openTrades[i].maxFavDist, digits),
@@ -354,14 +360,12 @@ void SyncOrderLifecycle()
          MarkTicketKnownClosed(ticket);
       }
 
-      // Remove from active open tracking
       int last = ArraySize(g_openTrades) - 1;
       if(i != last) g_openTrades[i] = g_openTrades[last];
       ArrayResize(g_openTrades, last);
       EP_SaveTicketExcursions((long)AccountNumber(), g_openTrades);
    }
 
-   // Detect cancelled / expired pendings (that didn't become open trades)
    for(int p = ArraySize(g_pendings) - 1; p >= 0; p--)
    {
       if(g_pendings[p].seenThisCycle) continue;
@@ -370,7 +374,7 @@ void SyncOrderLifecycle()
       for(int j = 0; j < ArraySize(g_openTrades); j++)
          if(g_openTrades[j].ticket == ticket) { becameOpen = true; break; }
 
-      if(!becameOpen && OrderSelect((int)ticket, SELECT_BY_TICKET, MODE_HISTORY))
+      if(!becameOpen && SelectHistoryByTicketSafe(ticket))
       {
          int digits = (int)MarketInfo(g_pendings[p].symbol, MODE_DIGITS);
          if(digits <= 0) digits = 5;
@@ -399,22 +403,16 @@ void SyncOrderLifecycle()
 }
 
 //+------------------------------------------------------------------+
-//| Process server commands returned from heartbeat                  |
+//| Process server commands using balanced brace-depth parser        |
 //+------------------------------------------------------------------+
 void ProcessServerCommands(string hbResponse)
 {
-   int pos = 0;
-   while(true)
+   string chunks[];
+   int count = EP_ExtractCommandChunks(hbResponse, chunks);
+   for(int i = 0; i < count; i++)
    {
-      int idKey = StringFind(hbResponse, "\"command_type\":", pos);
-      if(idKey < 0) break;
-      int objStart = idKey;
-      while(objStart > pos && StringGetCharacter(hbResponse, objStart) != '{') objStart--;
-      int objEnd = StringFind(hbResponse, "}", idKey);
-      if(objEnd < 0) break;
-      string chunk = StringSubstr(hbResponse, objStart, objEnd - objStart + 1);
-      string cmdId = EP_JsonGetString(chunk, "id", "");
-      string cmdType = EP_JsonGetString(chunk, "command_type", "");
+      string cmdId = EP_JsonGetString(chunks[i], "id", "");
+      string cmdType = EP_JsonGetString(chunks[i], "command_type", "");
 
       if(cmdType == "HARD_LOCK_CLOSE_ALL" || cmdType == "ENABLE_LOCK")
       {
@@ -432,7 +430,6 @@ void ProcessServerCommands(string hbResponse)
          EP_SendJsonRequest(ServerURL, "/ea/commands/" + cmdId + "/ack", EA_API_Token,
                             "{\"status\":\"ACKED\"}", ackResp, false);
       }
-      pos = objEnd + 1;
    }
 }
 
@@ -445,7 +442,7 @@ void SendHeartbeat()
    for(int i = 0; i < ArraySize(g_openTrades); i++)
    {
       if(i > 0) openTicketsJson += ",";
-      openTicketsJson += IntegerToString((int)g_openTrades[i].ticket);
+      openTicketsJson += IntegerToString(g_openTrades[i].ticket);
    }
    openTicketsJson += "]";
 
@@ -497,12 +494,14 @@ void ImportClosedHistoryBatches()
       if(digits <= 0) digits = 5;
       double net = OrderProfit() + OrderCommission() + OrderSwap();
       string item = StringFormat(
-         "{\"broker_ticket\":%d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"MARKET\","
+         "{\"broker_ticket\":%I64d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"MARKET\","
          "\"open_time\":\"%s\",\"close_time\":\"%s\",\"volume_lots\":%.4f,"
          "\"actual_entry_price\":%s,\"exit_price\":%s,\"initial_sl\":%s,\"initial_tp\":%s,"
          "\"commission\":%.2f,\"swap\":%.2f,\"gross_pnl\":%.2f,\"net_pnl\":%.2f}",
-         OrderTicket(), EP_JsonEscape(sym), (type == OP_BUY ? "BUY" : "SELL"),
-         EP_TimeToIso8601(OrderOpenTime()), EP_TimeToIso8601(OrderCloseTime()), OrderLots(),
+         (long)OrderTicket(), EP_JsonEscape(sym), (type == OP_BUY ? "BUY" : "SELL"),
+         EP_TimeToIso8601(EP_BrokerTimeToUtc(OrderOpenTime())),
+         EP_TimeToIso8601(EP_BrokerTimeToUtc(OrderCloseTime())),
+         OrderLots(),
          DoubleToString(OrderOpenPrice(), digits), DoubleToString(OrderClosePrice(), digits),
          DoubleToString(OrderStopLoss(), digits), DoubleToString(OrderTakeProfit(), digits),
          OrderCommission(), OrderSwap(), OrderProfit(), net
@@ -526,9 +525,6 @@ void ImportClosedHistoryBatches()
    EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
 }
 
-//+------------------------------------------------------------------+
-//| EA lifecycle handlers                                            |
-//+------------------------------------------------------------------+
 int OnInit()
 {
    if(StringLen(EA_API_Token) < 10)

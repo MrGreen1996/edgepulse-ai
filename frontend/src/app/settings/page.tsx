@@ -16,6 +16,7 @@ const CHANNELS = ["TELEGRAM", "WEB", "MT_PANEL", "FCM"] as const;
 
 export default function SettingsPage() {
   const locale = useAppStore((s) => s.locale);
+  const user = useAppStore((s) => s.user);
   const refreshDashboard = useAppStore((s) => s.refreshDashboard);
   const t = dictionary[locale];
 
@@ -44,8 +45,10 @@ export default function SettingsPage() {
   };
 
   useEffect(() => {
-    void loadAll();
-  }, []);
+    if (user) {
+      void loadAll();
+    }
+  }, [user]);
 
   const handleCopy = async (txt: string) => {
     await navigator.clipboard.writeText(txt);

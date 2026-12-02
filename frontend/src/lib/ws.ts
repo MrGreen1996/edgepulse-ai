@@ -1,6 +1,11 @@
 "use client";
 
-import { getAccessToken, getWsBaseUrl } from "@/lib/api";
+import {
+  clearTokens,
+  getAccessToken,
+  getWsBaseUrl,
+  refreshAccessToken,
+} from "@/lib/api";
 import { useAppStore } from "@/stores/appStore";
 
 export class EdgePulseWsClient {
@@ -70,15 +75,32 @@ export class EdgePulseWsClient {
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = async (event) => {
       if (this.pingTimer) clearInterval(this.pingTimer);
       this.pingTimer = null;
-      if (!this.stopped) {
-        this.attempt = Math.min(4, this.attempt + 1);
-        const delayMs = Math.min(15000, 1000 * 2 ** this.attempt);
+      this.ws = null;
+      if (this.stopped) return;
+
+      if (event.code === 4001) {
         useAppStore.getState().setWsStatus("reconnecting");
-        this.reconnectTimer = setTimeout(() => this.connect(), delayMs);
+        const newAccess = await refreshAccessToken();
+        if (this.stopped) return;
+        if (!newAccess) {
+          this.stopped = true;
+          clearTokens();
+          useAppStore.getState().setWsStatus("disconnected");
+          void useAppStore.getState().hydrateAuth();
+          return;
+        }
+        this.attempt = 0;
+        this.reconnectTimer = setTimeout(() => this.connect(), 250);
+        return;
       }
+
+      this.attempt = Math.min(4, this.attempt + 1);
+      const delayMs = Math.min(15000, 1000 * 2 ** this.attempt);
+      useAppStore.getState().setWsStatus("reconnecting");
+      this.reconnectTimer = setTimeout(() => this.connect(), delayMs);
     };
 
     socket.onerror = () => {

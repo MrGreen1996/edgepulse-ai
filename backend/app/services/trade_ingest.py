@@ -143,20 +143,19 @@ def compute_close_metrics(
     if risk_price is not None and risk_price <= 0:
         risk_price = None
 
-    risk_usd = trade.risk_amount_usd
-    if (risk_usd is None or risk_usd <= 0) and account_balance and account_balance > 0:
-        risk_usd = account_balance * Decimal("0.01")
-
     rr_planned = trade.rr_planned
     if rr_planned is None and entry is not None and init_tp is not None and risk_price:
         rr_planned = _q4(abs(init_tp - entry) / risk_price)
 
     rr_realized: Decimal | None = None
-    if risk_usd is not None and risk_usd > 0:
-        rr_realized = _q4(net_pnl / risk_usd)
+    if trade.risk_amount_usd is not None and trade.risk_amount_usd > 0:
+        rr_realized = _q4(net_pnl / trade.risk_amount_usd)
     elif entry is not None and risk_price:
         signed_move = (exit_price - entry) if trade.direction == "BUY" else (entry - exit_price)
         rr_realized = _q4(signed_move / risk_price)
+    elif account_balance is not None and account_balance > 0:
+        fallback_risk_usd = account_balance * Decimal("0.01")
+        rr_realized = _q4(net_pnl / fallback_risk_usd)
 
     mfe_dist = mfe_price_distance
     if mfe_dist is None and mfe_pips is not None:

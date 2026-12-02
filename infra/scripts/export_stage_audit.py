@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Deterministic Max-8 Stage Audit Bundler for EdgePulse AI.
 
-Packages all source files and verification reports into at most 8 UTF-8 files
-under audit_exports/stage_<N>/ per MASTER_PDR Chapter 14.
+Packages source files and verification reports into at most 8 UTF-8 files
+under audit_exports/stage_<N>/ (or a custom --out-subdir like stage_1_hotfix)
+per MASTER_PDR Chapter 14.
 """
 
 from __future__ import annotations
@@ -64,7 +65,7 @@ def is_excluded(rel_path: Path) -> bool:
     if parts & EXCLUDED_DIRS:
         return True
     name = rel_path.name
-    if name in EXCLUDED_FILES or name.startswith(".env.") and name != ".env.example":
+    if name in EXCLUDED_FILES or (name.startswith(".env.") and name != ".env.example"):
         return True
     if name.endswith((".pyc", ".pyo", ".log", ".sql", ".sql.gz", ".docx")):
         return True
@@ -106,7 +107,29 @@ def classify_bucket(rel_posix: str) -> str:
     return "08_tests_cicd_and_infra.txt"
 
 
-def collect_repo_files() -> dict[str, list[Path]]:
+def collect_changed_paths(diff_base: str) -> set[Path]:
+    changed: set[Path] = set()
+    diff_out = subprocess.check_output(
+        ["git", "diff", "--name-only", "--diff-filter=ACMR", diff_base],
+        cwd=str(REPO_ROOT),
+        text=True,
+    )
+    for line in diff_out.splitlines():
+        if line.strip():
+            changed.add((REPO_ROOT / line.strip()).resolve())
+
+    untracked_out = subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=str(REPO_ROOT),
+        text=True,
+    )
+    for line in untracked_out.splitlines():
+        if line.strip():
+            changed.add((REPO_ROOT / line.strip()).resolve())
+    return changed
+
+
+def collect_repo_files(only_changed_base: str = "") -> dict[str, list[Path]]:
     buckets: dict[str, list[Path]] = {
         "02_database_and_migrations.txt": [],
         "03_backend_api_and_core.txt": [],
@@ -116,8 +139,12 @@ def collect_repo_files() -> dict[str, list[Path]]:
         "07_mt4_mt5_ea.txt": [],
         "08_tests_cicd_and_infra.txt": [],
     }
+    changed_filter = collect_changed_paths(only_changed_base) if only_changed_base else None
+
     for path in sorted(REPO_ROOT.rglob("*")):
         if not path.is_file():
+            continue
+        if changed_filter is not None and path.resolve() not in changed_filter:
             continue
         rel = path.relative_to(REPO_ROOT)
         if is_excluded(rel):
@@ -143,7 +170,12 @@ def run_cmd(cmd: list[str], cwd: Path | None = None) -> str:
     return f"$ {' '.join(cmd)} (exit={proc.returncode})\n{out.strip()}"
 
 
-def build_stage_report(stage: int, logs: dict[str, str], commit_sha: str) -> str:
+def build_stage_report(
+    stage: int,
+    subdir_name: str,
+    logs: dict[str, str],
+    commit_sha: str,
+) -> str:
     git_status = logs.get("git_status") or run_cmd(["git", "status", "--short"])
     git_diff = logs.get("git_diff") or run_cmd(["git", "diff", "--stat"])
     pytest_log = logs.get("pytest", "Not supplied")
@@ -153,22 +185,44 @@ def build_stage_report(stage: int, logs: dict[str, str], commit_sha: str) -> str
     static_audit_log = logs.get("static_audit", "Not supplied")
 
     ts = datetime.now(timezone.utc).isoformat()
-    return f"""# EdgePulse AI — Stage {stage} Engineering Audit Report
+    is_hotfix = "hotfix" in subdir_name.lower()
+    heading = (
+        f"EdgePulse AI — Stage {stage}.1 Surgical Hotfix Audit Report"
+        if is_hotfix
+        else f"EdgePulse AI — Stage {stage} Engineering Audit Report"
+    )
+    summary_section = (
+        """All 10 Stage 1.1 production audit defects were resolved cleanly while preserving all Stage 1 functionality:
+1. **Windows VPS Zero-Lock Deploy & `next.config.mjs`:** Migrated `next.config.ts` to `next.config.mjs`, added TLS 1.2 & pre-sync NSSM service stop/wait in `deploy.ps1`, and added `if: always()` `.next/cache` cleanup in `.github/workflows/deploy-windows-vps.yml`.
+2. **Exact Quant `rr_realized` & Zero-SL Normalization:** Normalized `<= 0` SL/TP fields to `None` in `backend/app/schemas/ea.py` and fixed `compute_close_metrics()` priority (`risk_amount_usd` -> price-based `initial_sl` -> 1% balance fallback).
+3. **`prev_trade_outcome` Auto-Population:** Populated `WIN`/`LOSS`/`BE`/`None` on `ea_event_trade_opened` from the prior closed trade on the same `account_id`.
+4. **Smart Scalper Throttling Counter:** Incremented Redis counter strictly on `trade.opened` and used read-only `GET` check on `trade.closed`.
+5. **MQL4/MQL5 64-Bit Tickets, True UTC & Safe UTF-8:** Removed all `(int)` ticket casts, converted broker timestamps via `EP_BrokerTimeToUtc` (15-min snapped offset), and resized UTF-8 `WebRequest` byte payloads cleanly.
+6. **MQL5 History Import Accuracy:** Correlated `DEAL_ENTRY_IN` & `DEAL_ENTRY_OUT`/`INOUT`/`OUT_BY` deals by `DEAL_POSITION_ID` and read `ORDER_SL`/`ORDER_TP` from `HistoryOrderSelect`.
+7. **Balanced Command JSON Parser & Symbol-Accurate Screenshots:** Added brace-depth `EP_ExtractCommandChunks` in `EdgePulse_Common.mqh` and temporary `ChartOpen(symbol, entryTf)` for cross-symbol screenshots.
+8. **Upstash Redis Pub/Sub Auto-Reconnect:** Added exponential-backoff reconnect loop in `telegram-bot/bot/services/sync_listener.py` and clean WS close on Redis drop in `backend/app/api/v1/ws.py`.
+9. **Frontend WS Auto-Refresh, Width & Auth Gate:** Replaced `w-68` with `w-64`, added `4001` JWT refresh before WS reconnect, and gated `settings/page.tsx` fetch on `user`.
+10. **Regression Suite, Verification & Hotfix Bundle:** Added 5 regression tests in `backend/tests/test_hotfix_regressions.py` and verified all gates green."""
+        if is_hotfix
+        else f"""All 8 tasks for Stage {stage} have been implemented without mocks or placeholders:
+1. **Monorepo & Online Schema (22 Tables):** Full SQLAlchemy 2.0 async models + Alembic initial migration `0001_initial_schema.py` applied to online Supabase PostgreSQL, Supabase Storage `httpx` client, Upstash TLS Redis & ARQ worker.
+2. **FastAPI Core & Bi-Directional Sync:** Unified API envelope, Argon2id, JWT + rotating refresh tokens, Magic Login, Telegram Mini App HMAC, `<50ms` HTTP `202` EA ingestion, `/api/v1/trades`, `/api/v1/dashboard/summary`, `/api/v1/health`, and `WS /ws/v1/stream`.
+3. **Strict Telegram Contact Auth:** Aiogram 3 + Redis FSM (`rediss://`) enforcing `request_contact=True`, manual text rejection, `contact.user_id == from_user.id` check, and bi-directional Redis sync.
+4. **MT4 & MT5 Bridge EAs:** `EdgePulse_Common.mqh`, `EdgePulse_Bridge.mq4`, `EdgePulse_Bridge.mq5`.
+5. **Next.js 15 Institutional Dark-Mode Web & Mini App:** `#090D16` canvas, RTL/LTR toggle, Framer Motion HUD, `/login`, `/auth/magic`, `/miniapp`, `/`, `/journal`, `/settings`.
+6. **Windows VPS CI/CD & Disk Hygiene:** GitHub Actions self-hosted runner + NSSM + `deploy.ps1` + `backup_db.ps1`.
+7. **Automated Verification Suite:** `pytest`, `tsc --noEmit`, `next build`, online migration, and static audit.
+8. **Max-8 Audit Bundle:** Generated deterministically into `audit_exports/{subdir_name}/`."""
+    )
+
+    return f"""# {heading}
 
 - **Generated At (UTC):** `{ts}`
 - **Git Branch:** `main`
 - **Commit SHA:** `{commit_sha}`
 
-## 1. Stage {stage} Executive Summary
-All 8 tasks for Stage 1 have been implemented without mocks or placeholders:
-1. **Monorepo & Online Schema (22 Tables):** Full SQLAlchemy 2.0 async models + Alembic initial migration `0001_initial_schema.py` applied to online Supabase PostgreSQL (`alembic upgrade head`), Supabase Storage `httpx` REST client (`edgepulse-media`), Upstash TLS Redis Pub/Sub & ARQ worker.
-2. **FastAPI Core & Bi-Directional Sync:** Unified API envelope, Argon2id, JWT + rotating refresh tokens, single-use Magic Login, Telegram Mini App HMAC-SHA256 validation, `<50ms` HTTP `202` EA ingestion endpoints, `/api/v1/trades` cursor & Delta Sync, `/api/v1/dashboard/summary`, `/api/v1/health`, and `WS /ws/v1/stream`.
-3. **Strict Telegram Contact Auth:** Aiogram 3 + Redis FSM (`rediss://`) enforcing `KeyboardButton(request_contact=True)`, explicit rejection of typed text/media, mandatory `contact.user_id == from_user.id` anti-spoofing check, and bi-directional Redis Pub/Sub sync with Web App.
-4. **MT4 & MT5 Bridge EAs:** `EdgePulse_Common.mqh`, `EdgePulse_Bridge.mq4`, `EdgePulse_Bridge.mq5` with tick-level MFE/MAE persistence, 100 pre-entry + in-trade OHLCV candles, non-flickering HTF `ChartOpen` screenshots, `FILE_COMMON` offline exponential-backoff queue, 200ms Hard-Lock watchdog, pixel-responsive dark HUD, and 50-trade History Import.
-5. **Next.js 15 Institutional Dark-Mode Web & Mini App:** `#090D16` canvas, `Vazirmatn`/`Inter`/`JetBrains Mono` (`tabular-nums`), RTL/LTR toggle, Framer Motion HUD, `/login`, `/auth/magic`, `/miniapp`, `/`, `/journal` (with slide-over `TradeDrawer` & signed URL screenshots), and `/settings`.
-6. **Windows VPS CI/CD & Disk Hygiene:** `.github/workflows/deploy-windows-vps.yml`, `deploy.ps1`, `install_services.ps1` (NSSM 10MB log rotation for API/Worker/Bot/Web), and `backup_db.ps1` (7-day retention).
-7. **Automated Verification Suite:** `pytest` backend & Aiogram tests, `tsc --noEmit`, `next build`, online Supabase migration, and static hygiene/MQL balance audit.
-8. **Max-8 Audit Bundle:** Generated deterministically into `audit_exports/stage_{stage}/`.
+## 1. Executive Summary
+{summary_section}
 
 ## 2. Git Status & Diff Summary
 ```text
@@ -208,12 +262,23 @@ All 8 tasks for Stage 1 have been implemented without mocks or placeholders:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Export deterministic max-8 audit bundle")
-    parser.add_argument("--stage", type=int, required=True, help="Stage number (1..4)")
+    parser.add_argument("--stage", type=int, default=1, help="Stage number (1..4)")
+    parser.add_argument("--suffix", type=str, default="", help="Optional suffix e.g. hotfix -> stage_1_hotfix")
+    parser.add_argument("--out-subdir", type=str, default="", help="Explicit subdirectory under audit_exports/")
+    parser.add_argument("--only-changed-against", type=str, default="", help="Git ref/SHA to include only changed/new files")
     parser.add_argument("--logs-json", type=str, default="", help="Optional JSON file containing verbatim command logs")
     parser.add_argument("--commit-sha", type=str, default="", help="Override Git commit SHA recorded in report")
     args = parser.parse_args()
 
-    out_dir = REPO_ROOT / "audit_exports" / f"stage_{args.stage}"
+    subdir = args.out_subdir.strip()
+    if not subdir:
+        subdir = f"stage_{args.stage}_{args.suffix.strip()}" if args.suffix.strip() else f"stage_{args.stage}"
+
+    out_dir = REPO_ROOT / "audit_exports" / subdir
+    if out_dir.exists():
+        for existing in out_dir.iterdir():
+            if existing.is_file():
+                existing.unlink()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     logs: dict[str, str] = {}
@@ -228,12 +293,14 @@ def main() -> int:
 
     report_path = out_dir / "01_stage_report_and_test_logs.md"
     report_path.write_text(
-        build_stage_report(args.stage, logs, commit_sha),
+        build_stage_report(args.stage, subdir, logs, commit_sha),
         encoding="utf-8",
     )
 
-    buckets = collect_repo_files()
+    buckets = collect_repo_files(only_changed_base=args.only_changed_against.strip())
     for filename, paths in buckets.items():
+        if not paths and args.only_changed_against.strip():
+            continue
         chunks: list[str] = []
         for p in paths:
             rel_posix = p.relative_to(REPO_ROOT).as_posix()

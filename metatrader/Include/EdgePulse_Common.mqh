@@ -67,13 +67,24 @@ datetime g_epNextRetryAt  = 0;
 int      g_epRetryAttempt = 0;
 
 //+------------------------------------------------------------------+
-//| Format datetime to UTC ISO-8601 string                           |
+//| Convert broker server time to true UTC using snapped 15m offset  |
 //+------------------------------------------------------------------+
-string EP_TimeToIso8601(datetime t)
+datetime EP_BrokerTimeToUtc(datetime brokerTime)
 {
-   if(t <= 0) t = TimeGMT();
+   if(brokerTime <= 0) return TimeGMT();
+   long rawOffset = (long)TimeCurrent() - (long)TimeGMT();
+   long snappedOffset = (long)(MathRound((double)rawOffset / 900.0) * 900.0);
+   return (datetime)((long)brokerTime - snappedOffset);
+}
+
+//+------------------------------------------------------------------+
+//| Format UTC datetime to ISO-8601 string                           |
+//+------------------------------------------------------------------+
+string EP_TimeToIso8601(datetime utcTime)
+{
+   if(utcTime <= 0) utcTime = TimeGMT();
    MqlDateTime dt;
-   TimeToStruct(t, dt);
+   TimeToStruct(utcTime, dt);
    return StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ",
                        dt.year, dt.mon, dt.day, dt.hour, dt.min, dt.sec);
 }
@@ -131,7 +142,7 @@ double EP_GetPipSize(string symbol)
 //+------------------------------------------------------------------+
 //| Build OHLCV JSON array for a symbol and timeframe                |
 //+------------------------------------------------------------------+
-string EP_BuildCandlesJson(string symbol, ENUM_TIMEFRAMES tf, int count, datetime afterTime = 0)
+string EP_BuildCandlesJson(string symbol, ENUM_TIMEFRAMES tf, int count, datetime afterBrokerTime = 0)
 {
    string tfStr = EP_TimeframeToString(tf);
    int available = Bars(symbol, tf);
@@ -144,7 +155,7 @@ string EP_BuildCandlesJson(string symbol, ENUM_TIMEFRAMES tf, int count, datetim
    for(int shift = limit; shift >= 1; shift--)
    {
       datetime barTime = iTime(symbol, tf, shift);
-      if(afterTime > 0 && barTime < afterTime) continue;
+      if(afterBrokerTime > 0 && barTime < afterBrokerTime) continue;
       double o = iOpen(symbol, tf, shift);
       double h = iHigh(symbol, tf, shift);
       double l = iLow(symbol, tf, shift);
@@ -156,7 +167,7 @@ string EP_BuildCandlesJson(string symbol, ENUM_TIMEFRAMES tf, int count, datetim
       string item = StringFormat(
          "{\"timeframe\":\"%s\",\"bar_time\":\"%s\",\"open\":%s,\"high\":%s,\"low\":%s,\"close\":%s,\"tick_volume\":%I64d}",
          tfStr,
-         EP_TimeToIso8601(barTime),
+         EP_TimeToIso8601(EP_BrokerTimeToUtc(barTime)),
          DoubleToString(o, digits),
          DoubleToString(h, digits),
          DoubleToString(l, digits),
@@ -239,17 +250,94 @@ string EP_JsonGetString(string json, string key, string fallback)
 }
 
 //+------------------------------------------------------------------+
-//| Append byte array helper for multipart upload                    |
+//| Balanced brace-depth command array extractor                     |
+//+------------------------------------------------------------------+
+int EP_ExtractCommandChunks(string hbResponse, string &chunks[])
+{
+   ArrayResize(chunks, 0);
+   int keyPos = StringFind(hbResponse, "\"commands\":");
+   if(keyPos < 0) return 0;
+
+   int len = StringLen(hbResponse);
+   int pos = keyPos + StringLen("\"commands\":");
+   while(pos < len && StringGetCharacter(hbResponse, pos) != '[')
+   {
+      ushort c = StringGetCharacter(hbResponse, pos);
+      if(c != ' ' && c != '\t' && c != '\r' && c != '\n') return 0;
+      pos++;
+   }
+   if(pos >= len) return 0;
+   pos++; // step past '['
+
+   bool inString = false;
+   bool escaped  = false;
+   int  depth    = 0;
+   int  objStart = -1;
+
+   for(int i = pos; i < len; i++)
+   {
+      ushort ch = StringGetCharacter(hbResponse, i);
+      if(inString)
+      {
+         if(escaped)
+         {
+            escaped = false;
+         }
+         else if(ch == '\\')
+         {
+            escaped = true;
+         }
+         else if(ch == '"')
+         {
+            inString = false;
+         }
+         continue;
+      }
+
+      if(ch == '"')
+      {
+         inString = true;
+      }
+      else if(ch == '{')
+      {
+         if(depth == 0) objStart = i;
+         depth++;
+      }
+      else if(ch == '}')
+      {
+         if(depth > 0)
+         {
+            depth--;
+            if(depth == 0 && objStart >= 0)
+            {
+               int n = ArraySize(chunks);
+               ArrayResize(chunks, n + 1);
+               chunks[n] = StringSubstr(hbResponse, objStart, i - objStart + 1);
+               objStart = -1;
+            }
+         }
+      }
+      else if(ch == ']' && depth == 0)
+      {
+         break;
+      }
+   }
+   return ArraySize(chunks);
+}
+
+//+------------------------------------------------------------------+
+//| Append UTF-8 string bytes without trailing null byte             |
 //+------------------------------------------------------------------+
 void EP_AppendStringBytes(uchar &dst[], string text)
 {
    if(StringLen(text) == 0) return;
    uchar tmp[];
-   int n = StringToCharArray(text, tmp, 0, StringLen(text), CP_UTF8);
-   if(n <= 0) return;
+   int n = StringToCharArray(text, tmp, 0, -1, CP_UTF8);
+   if(n <= 1) return;
+   int payloadLen = n - 1;
    int cur = ArraySize(dst);
-   ArrayResize(dst, cur + n);
-   ArrayCopy(dst, tmp, cur, 0, n);
+   ArrayResize(dst, cur + payloadLen);
+   ArrayCopy(dst, tmp, cur, 0, payloadLen);
 }
 
 void EP_AppendRawBytes(uchar &dst[], const uchar &src[])
@@ -299,7 +387,7 @@ int EP_CountQueuedItems()
 }
 
 //+------------------------------------------------------------------+
-//| Perform JSON POST request via WebRequest                         |
+//| Perform JSON POST request via WebRequest (safe multi-byte UTF-8) |
 //+------------------------------------------------------------------+
 bool EP_SendJsonRequest(string baseUrl, string endpoint, string token, string jsonBody, string &responseOut, bool allowQueue = true)
 {
@@ -311,8 +399,8 @@ bool EP_SendJsonRequest(string baseUrl, string endpoint, string token, string js
 
    string headers = "Content-Type: application/json\r\nX-EA-Token: " + token + "\r\n";
    uchar postData[];
-   int bodyLen = StringLen(jsonBody);
-   StringToCharArray(jsonBody, postData, 0, bodyLen, CP_UTF8);
+   int len = StringToCharArray(jsonBody, postData, 0, -1, CP_UTF8);
+   if(len > 0) ArrayResize(postData, len - 1);
 
    uchar resultData[];
    string resultHeaders = "";
@@ -336,7 +424,7 @@ bool EP_SendJsonRequest(string baseUrl, string endpoint, string token, string js
 //+------------------------------------------------------------------+
 //| Perform Multipart PNG Upload from FILE_COMMON path               |
 //+------------------------------------------------------------------+
-bool EP_SendMultipartImage(string baseUrl, string token, long ticket, string mediaType, string timeframe, datetime capturedAt, string commonFilePath, bool allowQueue = true)
+bool EP_SendMultipartImage(string baseUrl, string token, long ticket, string mediaType, string timeframe, datetime capturedAtUtc, string commonFilePath, bool allowQueue = true)
 {
    int fh = FileOpen(commonFilePath, FILE_READ|FILE_BIN|FILE_COMMON);
    if(fh == INVALID_HANDLE) return false;
@@ -351,15 +439,15 @@ bool EP_SendMultipartImage(string baseUrl, string token, long ticket, string med
    FileReadArray(fh, imgBytes, 0, fsize);
    FileClose(fh);
 
-   string boundary = "----EdgePulseBoundary" + IntegerToString((int)GetTickCount());
+   string boundary = "----EdgePulseBoundary" + IntegerToString((long)GetTickCount());
    uchar body[];
    ArrayResize(body, 0);
 
    string fields =
-      "--" + boundary + "\r\nContent-Disposition: form-data; name=\"broker_ticket\"\r\n\r\n" + IntegerToString((int)ticket) + "\r\n" +
+      "--" + boundary + "\r\nContent-Disposition: form-data; name=\"broker_ticket\"\r\n\r\n" + IntegerToString(ticket) + "\r\n" +
       "--" + boundary + "\r\nContent-Disposition: form-data; name=\"media_type\"\r\n\r\n" + mediaType + "\r\n" +
       "--" + boundary + "\r\nContent-Disposition: form-data; name=\"timeframe\"\r\n\r\n" + timeframe + "\r\n" +
-      "--" + boundary + "\r\nContent-Disposition: form-data; name=\"captured_at\"\r\n\r\n" + EP_TimeToIso8601(capturedAt) + "\r\n" +
+      "--" + boundary + "\r\nContent-Disposition: form-data; name=\"captured_at\"\r\n\r\n" + EP_TimeToIso8601(capturedAtUtc) + "\r\n" +
       "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"chart.png\"\r\nContent-Type: image/png\r\n\r\n";
 
    EP_AppendStringBytes(body, fields);
@@ -382,7 +470,7 @@ bool EP_SendMultipartImage(string baseUrl, string token, long ticket, string med
    }
 
    if(allowQueue)
-      EP_QueueFailedItem("MEDIA", "/ea/media/upload", IntegerToString((int)ticket), mediaType, timeframe, commonFilePath);
+      EP_QueueFailedItem("MEDIA", "/ea/media/upload", IntegerToString(ticket), mediaType, timeframe, commonFilePath);
    return false;
 }
 
@@ -478,20 +566,40 @@ bool EP_MoveLocalShotToCommon(string localRelPath, string commonRelPath)
 }
 
 //+------------------------------------------------------------------+
-//| Capture Entry TF + non-flickering HTF ChartOpen screenshot       |
+//| Capture Entry TF (symbol-accurate) + non-flickering HTF shot     |
 //+------------------------------------------------------------------+
 void EP_CaptureAndUploadScreenshots(string baseUrl, string token, long ticket, string symbol, ENUM_TIMEFRAMES entryTf, ENUM_TIMEFRAMES htfTf, string phasePrefix)
 {
    FolderCreate(EP_TEMP_SNAP_DIR, 0);
    datetime now = TimeGMT();
-   string stamp = IntegerToString((int)ticket) + "_" + IntegerToString((int)now);
+   string stamp = IntegerToString(ticket) + "_" + IntegerToString((long)now);
 
    string entryLocal  = StringFormat("%s\\%s_entry_%s.png", EP_TEMP_SNAP_DIR, phasePrefix, stamp);
    string entryCommon = StringFormat("%s\\%s_entry_%s.png", EP_MEDIA_DIR, phasePrefix, stamp);
-   if(ChartScreenShot(0, entryLocal, 1280, 720, ALIGN_RIGHT))
+
+   if(symbol == _Symbol)
    {
-      if(EP_MoveLocalShotToCommon(entryLocal, entryCommon))
-         EP_SendMultipartImage(baseUrl, token, ticket, phasePrefix + "_ENTRY_TF", EP_TimeframeToString(entryTf), now, entryCommon, true);
+      if(ChartScreenShot(0, entryLocal, 1280, 720, ALIGN_RIGHT))
+      {
+         if(EP_MoveLocalShotToCommon(entryLocal, entryCommon))
+            EP_SendMultipartImage(baseUrl, token, ticket, phasePrefix + "_ENTRY_TF", EP_TimeframeToString(entryTf), now, entryCommon, true);
+      }
+   }
+   else
+   {
+      long entryChart = ChartOpen(symbol, entryTf);
+      if(entryChart > 0)
+      {
+         ChartSetInteger(entryChart, CHART_MODE, CHART_CANDLES);
+         ChartSetInteger(entryChart, CHART_AUTOSCROLL, true);
+         ChartRedraw(entryChart);
+         if(ChartScreenShot(entryChart, entryLocal, 1280, 720, ALIGN_RIGHT))
+         {
+            if(EP_MoveLocalShotToCommon(entryLocal, entryCommon))
+               EP_SendMultipartImage(baseUrl, token, ticket, phasePrefix + "_ENTRY_TF", EP_TimeframeToString(entryTf), now, entryCommon, true);
+         }
+         ChartClose(entryChart);
+      }
    }
 
    if(htfTf != entryTf && phasePrefix == "EA_OPEN")

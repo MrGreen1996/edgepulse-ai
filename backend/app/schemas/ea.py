@@ -3,7 +3,13 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _zero_to_none(v: Decimal | None) -> Decimal | None:
+    if v is None or v <= 0:
+        return None
+    return v
 
 
 class CandleBarIn(BaseModel):
@@ -52,6 +58,11 @@ class EaPendingEventRequest(BaseModel):
     entry_tf: str | None = Field(default=None, max_length=10)
     event_time: datetime
 
+    @field_validator("sl", "tp", mode="after")
+    @classmethod
+    def _normalize_sl_tp(cls, v: Decimal | None) -> Decimal | None:
+        return _zero_to_none(v)
+
 
 class EaTradeOpenedRequest(BaseModel):
     broker_ticket: int
@@ -73,6 +84,11 @@ class EaTradeOpenedRequest(BaseModel):
     risk_percent: Decimal | None = None
     pre_entry_candles: list[CandleBarIn] = Field(default_factory=list)
 
+    @field_validator("initial_sl", "initial_tp", mode="after")
+    @classmethod
+    def _normalize_sl_tp(cls, v: Decimal | None) -> Decimal | None:
+        return _zero_to_none(v)
+
 
 class EaTradeModifiedRequest(BaseModel):
     broker_ticket: int
@@ -84,6 +100,11 @@ class EaTradeModifiedRequest(BaseModel):
     closed_volume: Decimal | None = Field(default=None, ge=0)
     price_at_event: Decimal | None = None
     intervention_hint: str | None = None
+
+    @field_validator("old_sl", "new_sl", "old_tp", "new_tp", mode="after")
+    @classmethod
+    def _normalize_sl_tp(cls, v: Decimal | None) -> Decimal | None:
+        return _zero_to_none(v)
 
 
 class EaTradeClosedRequest(BaseModel):
@@ -103,6 +124,11 @@ class EaTradeClosedRequest(BaseModel):
     final_tp: Decimal | None = None
     in_trade_candles: list[CandleBarIn] = Field(default_factory=list)
 
+    @field_validator("final_sl", "final_tp", mode="after")
+    @classmethod
+    def _normalize_sl_tp(cls, v: Decimal | None) -> Decimal | None:
+        return _zero_to_none(v)
+
 
 class EaHistoryTradeIn(BaseModel):
     broker_ticket: int
@@ -120,6 +146,11 @@ class EaHistoryTradeIn(BaseModel):
     swap: Decimal = Decimal("0.0000")
     gross_pnl: Decimal
     net_pnl: Decimal
+
+    @field_validator("initial_sl", "initial_tp", mode="after")
+    @classmethod
+    def _normalize_sl_tp(cls, v: Decimal | None) -> Decimal | None:
+        return _zero_to_none(v)
 
 
 class EaHistoryImportRequest(BaseModel):

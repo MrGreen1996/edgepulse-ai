@@ -6,6 +6,7 @@ from uuid import UUID
 
 import jwt
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
+from redis.exceptions import RedisError
 
 from app.core.config import get_settings
 from app.core.db import AsyncSessionLocal
@@ -47,7 +48,16 @@ async def websocket_stream(
 
     channel = f"user:{user_id}:events"
     pubsub = redis_manager.client.pubsub()
-    await pubsub.subscribe(channel)
+    try:
+        await pubsub.subscribe(channel)
+    except (RedisError, ConnectionError, OSError) as exc:
+        logger.warning("WebSocket Redis subscribe error for %s: %s", user_id, exc)
+        try:
+            await pubsub.aclose()
+        except Exception:
+            pass
+        await websocket.close(code=1012, reason="Event stream temporarily unavailable")
+        return
 
     async def reader_loop() -> None:
         while True:
@@ -65,15 +75,22 @@ async def websocket_stream(
                 )
 
     async def pubsub_loop() -> None:
-        while True:
-            message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-            if message and message.get("data"):
-                data = message["data"]
-                if isinstance(data, bytes):
-                    data = data.decode("utf-8")
-                await websocket.send_text(str(data))
-            else:
-                await asyncio.sleep(0.05)
+        try:
+            while True:
+                message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                if message and message.get("data"):
+                    data = message["data"]
+                    if isinstance(data, bytes):
+                        data = data.decode("utf-8")
+                    await websocket.send_text(str(data))
+                else:
+                    await asyncio.sleep(0.05)
+        except (RedisError, ConnectionError, OSError) as exc:
+            logger.warning("WebSocket Redis Pub/Sub disconnected for %s: %s", user_id, exc)
+            try:
+                await websocket.close(code=1012, reason="Stream reconnecting")
+            except Exception:
+                pass
 
     reader_task = asyncio.create_task(reader_loop())
     pubsub_task = asyncio.create_task(pubsub_loop())

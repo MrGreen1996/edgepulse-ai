@@ -4,7 +4,7 @@
 //|     MT5 Real-Time Telemetry, Tick MFE/MAE, Screenshots & Lock    |
 //+------------------------------------------------------------------+
 #property copyright "EdgePulse AI"
-#property version   "1.00"
+#property version   "1.01"
 
 #include <Trade\Trade.mqh>
 #include <EdgePulse_Common.mqh>
@@ -16,6 +16,26 @@ input bool            EnableAutoScreenshots  = true;
 input bool            EnableHardLock         = true;
 input bool            ShowOnChartHUD         = true;
 input int             HUD_Scale_Pct          = 100;
+
+struct EP_HistoryPosAgg
+{
+   long     posId;
+   long     entryOrderTicket;
+   string   symbol;
+   string   direction;
+   datetime openTime;
+   datetime closeTime;
+   double   entryPrice;
+   double   exitPrice;
+   double   volume;
+   double   commission;
+   double   swap;
+   double   grossPnl;
+   double   initialSl;
+   double   initialTp;
+   bool     hasInDeal;
+   bool     hasOutDeal;
+};
 
 CTrade            g_trade;
 EP_TrackedTrade   g_openTrades[];
@@ -50,15 +70,15 @@ void EnforceHardLockWatchdog()
 
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket > 0 && PositionSelectByTicket(ticket))
-         g_trade.PositionClose(ticket, 30);
+      ulong posTk = PositionGetTicket(i);
+      if(posTk > 0 && PositionSelectByTicket(posTk))
+         g_trade.PositionClose(posTk, 30);
    }
    for(int i = OrdersTotal() - 1; i >= 0; i--)
    {
-      ulong orderTicket = OrderGetTicket(i);
-      if(orderTicket > 0 && OrderSelect(orderTicket))
-         g_trade.OrderDelete(orderTicket);
+      ulong orderTk = OrderGetTicket(i);
+      if(orderTk > 0 && OrderSelect(orderTk))
+         g_trade.OrderDelete(orderTk);
    }
 }
 
@@ -151,7 +171,7 @@ void EmitClosedTradeByPosition(long posTicket, const EP_TrackedTrade &tracked)
       HistorySelect(fromTime, TimeCurrent() + 60);
 
    double exitPrice = 0.0;
-   datetime closeTime = TimeGMT();
+   datetime closeBrokerTime = 0;
    double grossPnl = 0.0;
    double commission = 0.0;
    double swap = 0.0;
@@ -168,10 +188,11 @@ void EmitClosedTradeByPosition(long posTicket, const EP_TrackedTrade &tracked)
       if(entryFlag == DEAL_ENTRY_OUT || entryFlag == DEAL_ENTRY_INOUT || entryFlag == DEAL_ENTRY_OUT_BY)
       {
          exitPrice = HistoryDealGetDouble(dealTicket, DEAL_PRICE);
-         closeTime = (datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME);
+         closeBrokerTime = (datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME);
       }
    }
 
+   datetime closeUtc = (closeBrokerTime > 0) ? EP_BrokerTimeToUtc(closeBrokerTime) : TimeGMT();
    string sym = tracked.symbol;
    int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
    if(digits <= 0) digits = 5;
@@ -190,7 +211,7 @@ void EmitClosedTradeByPosition(long posTicket, const EP_TrackedTrade &tracked)
       "\"gross_pnl\":%.2f,\"net_pnl\":%.2f,\"commission\":%.2f,\"swap\":%.2f,"
       "\"mfe_pips\":%.2f,\"mae_pips\":%.2f,\"mfe_price_distance\":%s,\"mae_price_distance\":%s,"
       "\"atr_exit\":%s,\"final_sl\":%s,\"final_tp\":%s,\"in_trade_candles\":%s}",
-      posTicket, EP_TimeToIso8601(closeTime), DoubleToString(exitPrice, digits),
+      posTicket, EP_TimeToIso8601(closeUtc), DoubleToString(exitPrice, digits),
       grossPnl, netPnl, commission, swap,
       mfePips, maePips,
       DoubleToString(tracked.maxFavDist, digits),
@@ -263,7 +284,7 @@ void SyncOrderLifecycle()
             "\"spread_at_entry\":%.2f,\"atr_entry\":%s,\"pre_entry_candles\":%s}",
             ticket, EP_JsonEscape(sym), g_openTrades[idx].direction,
             EP_TimeframeToString((ENUM_TIMEFRAMES)Period()), EP_TimeframeToString(HTF_Analysis_Timeframe),
-            EP_TimeToIso8601(openTime), vol,
+            EP_TimeToIso8601(EP_BrokerTimeToUtc(openTime)), vol,
             DoubleToString(openPrice, digits), DoubleToString(sl, digits), DoubleToString(tp, digits),
             spread, DoubleToString(atr, digits), preBars
          );
@@ -423,20 +444,17 @@ void SyncOrderLifecycle()
    }
 }
 
+//+------------------------------------------------------------------+
+//| Process server commands using balanced brace-depth parser        |
+//+------------------------------------------------------------------+
 void ProcessServerCommands(string hbResponse)
 {
-   int pos = 0;
-   while(true)
+   string chunks[];
+   int count = EP_ExtractCommandChunks(hbResponse, chunks);
+   for(int i = 0; i < count; i++)
    {
-      int idKey = StringFind(hbResponse, "\"command_type\":", pos);
-      if(idKey < 0) break;
-      int objStart = idKey;
-      while(objStart > pos && StringGetCharacter(hbResponse, objStart) != '{') objStart--;
-      int objEnd = StringFind(hbResponse, "}", idKey);
-      if(objEnd < 0) break;
-      string chunk = StringSubstr(hbResponse, objStart, objEnd - objStart + 1);
-      string cmdId = EP_JsonGetString(chunk, "id", "");
-      string cmdType = EP_JsonGetString(chunk, "command_type", "");
+      string cmdId = EP_JsonGetString(chunks[i], "id", "");
+      string cmdType = EP_JsonGetString(chunks[i], "command_type", "");
 
       if(cmdType == "HARD_LOCK_CLOSE_ALL" || cmdType == "ENABLE_LOCK")
       {
@@ -454,7 +472,6 @@ void ProcessServerCommands(string hbResponse)
          EP_SendJsonRequest(ServerURL, "/ea/commands/" + cmdId + "/ack", EA_API_Token,
                             "{\"status\":\"ACKED\"}", ackResp, false);
       }
-      pos = objEnd + 1;
    }
 }
 
@@ -464,7 +481,7 @@ void SendHeartbeat()
    for(int i = 0; i < ArraySize(g_openTrades); i++)
    {
       if(i > 0) openTicketsJson += ",";
-      openTicketsJson += IntegerToString((int)g_openTrades[i].ticket);
+      openTicketsJson += IntegerToString(g_openTrades[i].ticket);
    }
    openTicketsJson += "]";
 
@@ -499,54 +516,146 @@ void SendHeartbeat()
 }
 
 //+------------------------------------------------------------------+
-//| Import MT5 closed history deals in 50-trade batches              |
+//| Import MT5 closed history correlating IN & OUT deals by Pos ID   |
 //+------------------------------------------------------------------+
 void ImportClosedHistoryBatches()
 {
    if(!HistorySelect(0, TimeCurrent() + 60)) return;
    int total = HistoryDealsTotal();
-   int sentTotal = 0;
-   string batchItems = "";
-   int batchCount = 0;
+
+   EP_HistoryPosAgg positions[];
+   ArrayResize(positions, 0);
 
    for(int i = 0; i < total; i++)
    {
       ulong dealTicket = HistoryDealGetTicket(i);
       if(dealTicket == 0) continue;
-      long entryFlag = HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
-      if(entryFlag != DEAL_ENTRY_OUT && entryFlag != DEAL_ENTRY_INOUT) continue;
       long dealType = HistoryDealGetInteger(dealTicket, DEAL_TYPE);
       if(dealType != DEAL_TYPE_BUY && dealType != DEAL_TYPE_SELL) continue;
 
       long posId = HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
-      string sym = HistoryDealGetString(dealTicket, DEAL_SYMBOL);
+      if(posId <= 0) continue;
+
+      int idx = -1;
+      for(int k = 0; k < ArraySize(positions); k++)
+      {
+         if(positions[k].posId == posId) { idx = k; break; }
+      }
+      if(idx < 0)
+      {
+         idx = ArraySize(positions);
+         ArrayResize(positions, idx + 1);
+         positions[idx].posId            = posId;
+         positions[idx].entryOrderTicket = (long)HistoryDealGetInteger(dealTicket, DEAL_ORDER);
+         positions[idx].symbol           = HistoryDealGetString(dealTicket, DEAL_SYMBOL);
+         positions[idx].direction        = (dealType == DEAL_TYPE_BUY) ? "BUY" : "SELL";
+         positions[idx].openTime         = 0;
+         positions[idx].closeTime        = 0;
+         positions[idx].entryPrice       = 0.0;
+         positions[idx].exitPrice        = 0.0;
+         positions[idx].volume           = 0.0;
+         positions[idx].commission       = 0.0;
+         positions[idx].swap             = 0.0;
+         positions[idx].grossPnl         = 0.0;
+         positions[idx].initialSl        = 0.0;
+         positions[idx].initialTp        = 0.0;
+         positions[idx].hasInDeal        = false;
+         positions[idx].hasOutDeal       = false;
+      }
+
+      long entryFlag = HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
+      datetime dealTime = (datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME);
+      double dealPrice  = HistoryDealGetDouble(dealTicket, DEAL_PRICE);
+      double dealVol    = HistoryDealGetDouble(dealTicket, DEAL_VOLUME);
+
+      positions[idx].commission += HistoryDealGetDouble(dealTicket, DEAL_COMMISSION);
+      positions[idx].swap       += HistoryDealGetDouble(dealTicket, DEAL_SWAP);
+      positions[idx].grossPnl   += HistoryDealGetDouble(dealTicket, DEAL_PROFIT);
+
+      if(entryFlag == DEAL_ENTRY_IN || entryFlag == DEAL_ENTRY_INOUT)
+      {
+         if(!positions[idx].hasInDeal || dealTime < positions[idx].openTime)
+         {
+            positions[idx].openTime         = dealTime;
+            positions[idx].entryPrice       = dealPrice;
+            positions[idx].direction        = (dealType == DEAL_TYPE_BUY) ? "BUY" : "SELL";
+            positions[idx].entryOrderTicket = (long)HistoryDealGetInteger(dealTicket, DEAL_ORDER);
+            positions[idx].hasInDeal        = true;
+         }
+      }
+      if(entryFlag == DEAL_ENTRY_OUT || entryFlag == DEAL_ENTRY_INOUT || entryFlag == DEAL_ENTRY_OUT_BY)
+      {
+         positions[idx].volume += dealVol;
+         if(!positions[idx].hasOutDeal || dealTime >= positions[idx].closeTime)
+         {
+            positions[idx].closeTime = dealTime;
+            positions[idx].exitPrice = dealPrice;
+            if(!positions[idx].hasInDeal)
+               positions[idx].direction = (dealType == DEAL_TYPE_SELL) ? "BUY" : "SELL";
+            positions[idx].hasOutDeal = true;
+         }
+      }
+   }
+
+   int closedCount = 0;
+   for(int k = 0; k < ArraySize(positions); k++)
+   {
+      if(!positions[k].hasOutDeal) continue;
+      if(!positions[k].hasInDeal)
+      {
+         positions[k].openTime   = positions[k].closeTime;
+         positions[k].entryPrice = positions[k].exitPrice;
+      }
+      long ordTicket = (positions[k].entryOrderTicket > 0) ? positions[k].entryOrderTicket : positions[k].posId;
+      if(HistoryOrderSelect(ordTicket))
+      {
+         positions[k].initialSl = HistoryOrderGetDouble(ordTicket, ORDER_SL);
+         positions[k].initialTp = HistoryOrderGetDouble(ordTicket, ORDER_TP);
+      }
+      else if(HistoryOrderSelect(positions[k].posId))
+      {
+         positions[k].initialSl = HistoryOrderGetDouble(positions[k].posId, ORDER_SL);
+         positions[k].initialTp = HistoryOrderGetDouble(positions[k].posId, ORDER_TP);
+      }
+      closedCount++;
+   }
+
+   int sentTotal = 0;
+   string batchItems = "";
+   int batchCount = 0;
+   int seenClosed = 0;
+
+   for(int k = 0; k < ArraySize(positions); k++)
+   {
+      if(!positions[k].hasOutDeal) continue;
+      seenClosed++;
+
+      string sym = positions[k].symbol;
       int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
       if(digits <= 0) digits = 5;
-      double vol = HistoryDealGetDouble(dealTicket, DEAL_VOLUME);
-      double exitPrice = HistoryDealGetDouble(dealTicket, DEAL_PRICE);
-      datetime closeTime = (datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME);
-      double profit = HistoryDealGetDouble(dealTicket, DEAL_PROFIT);
-      double comm = HistoryDealGetDouble(dealTicket, DEAL_COMMISSION);
-      double swap = HistoryDealGetDouble(dealTicket, DEAL_SWAP);
-      double net = profit + comm + swap;
-      string dir = (dealType == DEAL_TYPE_SELL) ? "BUY" : "SELL"; // Out deal reverses position type
+      double net = positions[k].grossPnl + positions[k].commission + positions[k].swap;
 
       string item = StringFormat(
          "{\"broker_ticket\":%I64d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"MARKET\","
          "\"open_time\":\"%s\",\"close_time\":\"%s\",\"volume_lots\":%.4f,"
-         "\"actual_entry_price\":%s,\"exit_price\":%s,"
+         "\"actual_entry_price\":%s,\"exit_price\":%s,\"initial_sl\":%s,\"initial_tp\":%s,"
          "\"commission\":%.2f,\"swap\":%.2f,\"gross_pnl\":%.2f,\"net_pnl\":%.2f}",
-         posId, EP_JsonEscape(sym), dir,
-         EP_TimeToIso8601(closeTime), EP_TimeToIso8601(closeTime), vol,
-         DoubleToString(exitPrice, digits), DoubleToString(exitPrice, digits),
-         comm, swap, profit, net
+         positions[k].posId, EP_JsonEscape(sym), positions[k].direction,
+         EP_TimeToIso8601(EP_BrokerTimeToUtc(positions[k].openTime)),
+         EP_TimeToIso8601(EP_BrokerTimeToUtc(positions[k].closeTime)),
+         MathMax(0.01, positions[k].volume),
+         DoubleToString(positions[k].entryPrice, digits),
+         DoubleToString(positions[k].exitPrice, digits),
+         DoubleToString(positions[k].initialSl, digits),
+         DoubleToString(positions[k].initialTp, digits),
+         positions[k].commission, positions[k].swap, positions[k].grossPnl, net
       );
 
       if(batchCount > 0) batchItems += ",";
       batchItems += item;
       batchCount++;
 
-      if(batchCount == 50 || i == total - 1)
+      if(batchCount == 50 || seenClosed == closedCount)
       {
          string payload = "{\"trades\":[" + batchItems + "]}";
          string resp = "";

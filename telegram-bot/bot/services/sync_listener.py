@@ -1,9 +1,11 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import redis.asyncio as aioredis
+from redis.exceptions import RedisError
 from aiogram import Bot
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
@@ -128,31 +130,72 @@ async def handle_outbound_event(
                 pass
 
 
-async def run_outbound_sync_listener(bot: Bot, redis_url: str) -> None:
-    """Background task listening to Redis Pub/Sub channel telegram:outbound."""
-    redis_client = aioredis.from_url(redis_url, decode_responses=True)
-    pubsub = redis_client.pubsub()
-    await pubsub.subscribe("telegram:outbound")
-    logger.info("Telegram outbound Redis sync listener subscribed")
+async def run_outbound_sync_listener(
+    bot: Bot,
+    redis_url: str,
+    *,
+    redis_factory: Callable[..., Any] = aioredis.from_url,
+    base_backoff: float = 1.0,
+    max_backoff: float = 30.0,
+) -> None:
+    """Background task listening to Redis Pub/Sub channel telegram:outbound with auto-reconnect."""
+    backoff = base_backoff
+    while True:
+        redis_client = None
+        pubsub = None
+        try:
+            redis_client = redis_factory(redis_url, decode_responses=True)
+            pubsub = redis_client.pubsub()
+            await pubsub.subscribe("telegram:outbound")
+            logger.info("Telegram outbound Redis sync listener subscribed")
+            backoff = base_backoff
 
-    try:
-        while True:
-            try:
-                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-                if msg and msg.get("data"):
-                    raw_data = msg["data"]
-                    if isinstance(raw_data, bytes):
-                        raw_data = raw_data.decode("utf-8")
-                    envelope = json.loads(raw_data)
-                    await handle_outbound_event(bot, redis_client, envelope)
-                else:
-                    await asyncio.sleep(0.05)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.error("Error in Telegram sync listener: %s", exc)
-                await asyncio.sleep(1.0)
-    finally:
-        await pubsub.unsubscribe("telegram:outbound")
-        await pubsub.aclose()
-        await redis_client.aclose()
+            while True:
+                try:
+                    msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                    if msg and msg.get("data"):
+                        raw_data = msg["data"]
+                        if isinstance(raw_data, bytes):
+                            raw_data = raw_data.decode("utf-8")
+                        envelope = json.loads(raw_data)
+                        await handle_outbound_event(bot, redis_client, envelope)
+                    else:
+                        await asyncio.sleep(0.05)
+                except asyncio.CancelledError:
+                    raise
+                except (RedisError, ConnectionError, OSError) as exc:
+                    logger.warning(
+                        "Telegram Redis Pub/Sub connection lost (%s); reconnecting in %.1fs",
+                        exc,
+                        backoff,
+                    )
+                    break
+                except Exception as exc:
+                    logger.error("Error processing outbound Telegram event: %s", exc)
+                    await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            raise
+        except (RedisError, ConnectionError, OSError) as exc:
+            logger.warning(
+                "Failed subscribing to Redis Pub/Sub (%s); retrying in %.1fs",
+                exc,
+                backoff,
+            )
+        finally:
+            if pubsub is not None:
+                try:
+                    await pubsub.unsubscribe("telegram:outbound")
+                except Exception:
+                    pass
+                try:
+                    await pubsub.aclose()
+                except Exception:
+                    pass
+            if redis_client is not None:
+                try:
+                    await redis_client.aclose()
+                except Exception:
+                    pass
+
+        await asyncio.sleep(backoff)
+        backoff = min(max_backoff, backoff * 2.0)

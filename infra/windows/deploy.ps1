@@ -6,6 +6,7 @@
     [string]$CommitSha = "manual"
 )
 
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ErrorActionPreference = "Stop"
 $env:PATH = "C:\Program Files\Git\cmd;C:\Program Files\PostgreSQL\16\bin;" + $env:PATH
 
@@ -63,28 +64,7 @@ foreach ($k in $envMap.Keys) {
 $shortSha = if ($CommitSha.Length -ge 7) { $CommitSha.Substring(0, 7) } else { $CommitSha }
 Write-Host "Deploying EdgePulse AI commit $shortSha into $DeployDir (preserving .env and venv)"
 
-# 1. Sync repository files without touching .env or existing .venv/node_modules
-& robocopy $SourceDir $DeployDir /MIR `
-    /XD ".git" ".venv" "venv" "node_modules" ".next" "audit_exports" "__pycache__" ".pytest_cache" `
-    /XF ".env" ".env.*" "*.log" "*.sql" "*.sql.gz" `
-    /NFL /NDL /NJH /NJS /NP
-if ($LASTEXITCODE -ge 8) {
-    throw "Robocopy repository sync failed with exit code $LASTEXITCODE"
-}
-
-# 2. Ensure Python 3.14 venv and install packages without pip cache (disk hygiene)
-$venvDir = Join-Path $DeployDir ".venv"
-$venvPy = Join-Path $venvDir "Scripts\python.exe"
-$venvPip = Join-Path $venvDir "Scripts\pip.exe"
-$venvAlembic = Join-Path $venvDir "Scripts\alembic.exe"
-
-if (-not (Test-Path $venvPy)) {
-    python -m venv $venvDir
-}
-& $venvPip install --no-cache-dir -r (Join-Path $DeployDir "backend\requirements.txt") -r (Join-Path $DeployDir "telegram-bot\requirements.txt")
-if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
-
-# 3. Pre-migration online PostgreSQL snapshot via pg_dump -> .sql.gz + 7-day pruning
+# 1. Pre-migration online PostgreSQL snapshot via pg_dump -> .sql.gz + 7-day pruning (BEFORE stopping services)
 $pgDump = "C:\Program Files\PostgreSQL\16\bin\pg_dump.exe"
 if (-not (Test-Path $pgDump)) {
     $cmdPg = Get-Command pg_dump.exe -ErrorAction SilentlyContinue
@@ -128,7 +108,56 @@ Remove-Item -Path $rawSql -Force
 # Prune backups older than 7 days
 Get-ChildItem -Path $BackupDir -Filter "*.sql.gz" | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } | Remove-Item -Force
 
-# 4. Run Alembic migrations against online Supabase PostgreSQL
+# 2. Stop all existing EdgePulse NSSM services and wait up to 10s to prevent Windows file locks (EBUSY / WinError 5)
+$stopOrder = @("EdgePulse-Web", "EdgePulse-TelegramBot", "EdgePulse-Worker", "EdgePulse-API")
+foreach ($name in $stopOrder) {
+    $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -ne "Stopped") {
+        Write-Host "Stopping NSSM service: $name"
+        & nssm stop $name
+        if ($LASTEXITCODE -ne 0) {
+            Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+$deadline = (Get-Date).AddSeconds(10)
+foreach ($name in $stopOrder) {
+    while ((Get-Date) -lt $deadline) {
+        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if (-not $svc -or $svc.Status -eq "Stopped") { break }
+        Start-Sleep -Milliseconds 250
+    }
+    $svcFinal = Get-Service -Name $name -ErrorAction SilentlyContinue
+    if ($svcFinal -and $svcFinal.Status -ne "Stopped") {
+        Write-Warning "Force-stopping lingering service $name"
+        Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+# 3. Sync repository files without touching .env or existing .venv/node_modules
+& robocopy $SourceDir $DeployDir /MIR `
+    /XD ".git" ".venv" "venv" "node_modules" ".next" "audit_exports" "__pycache__" ".pytest_cache" `
+    /XF ".env" ".env.*" "*.log" "*.sql" "*.sql.gz" `
+    /NFL /NDL /NJH /NJS /NP
+if ($LASTEXITCODE -ge 8) {
+    throw "Robocopy repository sync failed with exit code $LASTEXITCODE"
+}
+
+# 4. Ensure Python 3.14 venv and install packages without pip cache (disk hygiene)
+$venvDir = Join-Path $DeployDir ".venv"
+$venvPy = Join-Path $venvDir "Scripts\python.exe"
+$venvPip = Join-Path $venvDir "Scripts\pip.exe"
+$venvAlembic = Join-Path $venvDir "Scripts\alembic.exe"
+
+if (-not (Test-Path $venvPy)) {
+    python -m venv $venvDir
+}
+& $venvPip install --no-cache-dir -r (Join-Path $DeployDir "backend\requirements.txt") -r (Join-Path $DeployDir "telegram-bot\requirements.txt")
+if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+
+# 5. Run Alembic migrations against online Supabase PostgreSQL
 Push-Location (Join-Path $DeployDir "backend")
 try {
     & $venvAlembic upgrade head
@@ -141,7 +170,7 @@ try {
     Pop-Location
 }
 
-# 5. Frontend production sync & build cache hygiene
+# 6. Frontend production sync & build cache hygiene
 $deployFrontend = Join-Path $DeployDir "frontend"
 $sourceNext = Join-Path $SourceDir "frontend\.next"
 $deployNext = Join-Path $deployFrontend ".next"
@@ -168,10 +197,10 @@ try {
     Pop-Location
 }
 
-# 6. Install NSSM services if missing and gracefully restart all 4 services
-$serviceNames = @("EdgePulse-API", "EdgePulse-Worker", "EdgePulse-TelegramBot", "EdgePulse-Web")
+# 7. Install NSSM services if missing and start all 4 services cleanly
+$startOrder = @("EdgePulse-API", "EdgePulse-Worker", "EdgePulse-TelegramBot", "EdgePulse-Web")
 $missingService = $false
-foreach ($name in $serviceNames) {
+foreach ($name in $startOrder) {
     if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) {
         $missingService = $true
     }
@@ -180,15 +209,15 @@ if ($missingService) {
     & (Join-Path $PSScriptRoot "install_services.ps1") -DeployDir $DeployDir -LogsDir $LogsDir
 }
 
-foreach ($name in $serviceNames) {
-    Write-Host "Restarting service: $name"
-    & nssm restart $name
+foreach ($name in $startOrder) {
+    Write-Host "Starting service: $name"
+    & nssm start $name
     if ($LASTEXITCODE -ne 0) {
-        & nssm start $name
+        Start-Service -Name $name
     }
 }
 
-# 7. Live HTTP health smoke tests (up to 30s retry)
+# 8. Live HTTP health smoke tests (up to 30s retry)
 $apiHealthy = $false
 $webHealthy = $false
 for ($i = 0; $i -lt 15; $i++) {

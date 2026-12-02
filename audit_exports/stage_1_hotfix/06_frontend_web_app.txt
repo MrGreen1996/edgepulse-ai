@@ -1,0 +1,1081 @@
+===== FILE: frontend/next.config.mjs =====
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  reactStrictMode: true,
+  poweredByHeader: false,
+  images: {
+    remotePatterns: [
+      {
+        protocol: "https",
+        hostname: "**.supabase.co",
+      },
+    ],
+  },
+};
+
+export default nextConfig;
+
+===== FILE: frontend/src/app/settings/page.tsx =====
+"use client";
+
+import { Bell, Check, Copy, KeyRound, Plus, RefreshCw, Shield } from "lucide-react";
+import { useEffect, useState } from "react";
+
+import { AppShell } from "@/components/layout/AppShell";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { apiClient, NotificationPrefs, TradingAccount } from "@/lib/api";
+import { dictionary } from "@/lib/i18n";
+import { useAppStore } from "@/stores/appStore";
+
+const CHANNELS = ["TELEGRAM", "WEB", "MT_PANEL", "FCM"] as const;
+
+export default function SettingsPage() {
+  const locale = useAppStore((s) => s.locale);
+  const user = useAppStore((s) => s.user);
+  const refreshDashboard = useAppStore((s) => s.refreshDashboard);
+  const t = dictionary[locale];
+
+  const [accounts, setAccounts] = useState<TradingAccount[]>([]);
+  const [revealedToken, setRevealedToken] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const [brokerName, setBrokerName] = useState("");
+  const [accountNumber, setAccountNumber] = useState("");
+  const [platform, setPlatform] = useState("MT5");
+
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [pwMessage, setPwMessage] = useState<string | null>(null);
+
+  const [prefs, setPrefs] = useState<NotificationPrefs | null>(null);
+  const [prefsSaved, setPrefsSaved] = useState(false);
+
+  const loadAll = async () => {
+    const [acctRes, prefRes] = await Promise.all([
+      apiClient.getAccounts(),
+      apiClient.getNotificationPrefs(),
+    ]);
+    setAccounts(acctRes.data);
+    setPrefs(prefRes.data);
+  };
+
+  useEffect(() => {
+    if (user) {
+      void loadAll();
+    }
+  }, [user]);
+
+  const handleCopy = async (txt: string) => {
+    await navigator.clipboard.writeText(txt);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleRotate = async (accountId: string) => {
+    const res = await apiClient.rotateAccountToken(accountId);
+    setRevealedToken(res.data.ea_api_token);
+    await loadAll();
+  };
+
+  const handleAddAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await apiClient.createAccount({
+      broker_name: brokerName.trim(),
+      account_number: accountNumber.trim(),
+      platform,
+      currency: "USD",
+      account_type: "personal",
+      initial_balance: 0,
+    });
+    if (res.data.ea_api_token) setRevealedToken(res.data.ea_api_token);
+    setBrokerName("");
+    setAccountNumber("");
+    await loadAll();
+    await refreshDashboard();
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwMessage(null);
+    try {
+      await apiClient.changePassword(currentPassword, newPassword);
+      setCurrentPassword("");
+      setNewPassword("");
+      setPwMessage("OK");
+    } catch (err) {
+      setPwMessage(err instanceof Error ? err.message : "Error");
+    }
+  };
+
+  const toggleChannel = (
+    group: "risk_alerts_channels" | "trade_qna_channels" | "debrief_channels",
+    channel: string,
+  ) => {
+    if (!prefs) return;
+    const current = prefs[group];
+    const next = current.includes(channel)
+      ? current.filter((c) => c !== channel)
+      : [...current, channel];
+    setPrefs({ ...prefs, [group]: next });
+  };
+
+  const handleSavePrefs = async () => {
+    if (!prefs) return;
+    setPrefsSaved(false);
+    const res = await apiClient.updateNotificationPrefs({
+      risk_alerts_channels: prefs.risk_alerts_channels,
+      trade_qna_channels: prefs.trade_qna_channels,
+      debrief_channels: prefs.debrief_channels,
+      scalper_throttle_enabled: prefs.scalper_throttle_enabled,
+    });
+    setPrefs(res.data);
+    setPrefsSaved(true);
+  };
+
+  return (
+    <AppShell>
+      <h1 className="text-xl font-bold text-slate-100">{t.settings.title}</h1>
+
+      {revealedToken && (
+        <Card className="border-emerald-500/40 bg-emerald-500/10 space-y-2">
+          <div className="text-xs font-semibold text-emerald-300">{t.settings.newTokenWarning}</div>
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#090D16] rounded-xl px-3 py-2 border border-[#1E293B]">
+            <code className="font-num text-xs text-emerald-300 break-all" dir="ltr">
+              {revealedToken}
+            </code>
+            <Button size="sm" variant="outline" onClick={() => void handleCopy(revealedToken)}>
+              {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copied ? t.settings.copied : t.settings.copy}</span>
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {/* Trading Accounts & EA Tokens */}
+      <Card className="space-y-4">
+        <div className="flex items-center gap-2">
+          <KeyRound className="w-4 h-4 text-cyan-400" />
+          <h2 className="text-sm font-semibold text-slate-100">{t.settings.accountsTitle}</h2>
+        </div>
+
+        <div className="space-y-3">
+          {accounts.map((acc) => (
+            <div
+              key={acc.id}
+              className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-4 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-sm text-slate-100">{acc.broker_name}</span>
+                  <Badge tone="cyan">{acc.platform}</Badge>
+                  <span className="font-num text-xs text-slate-400">{acc.account_number}</span>
+                </div>
+                <div className="text-xs text-slate-400 font-num">
+                  {t.settings.tokenPrefix}: {acc.ea_api_token_prefix}...
+                </div>
+              </div>
+              <Button variant="outline" size="sm" onClick={() => void handleRotate(acc.id)}>
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>{t.settings.rotateToken}</span>
+              </Button>
+            </div>
+          ))}
+        </div>
+
+        <form
+          onSubmit={handleAddAccount}
+          className="pt-4 border-t border-[#1E293B] grid grid-cols-1 sm:grid-cols-4 gap-3"
+        >
+          <Input
+            placeholder={t.settings.broker}
+            value={brokerName}
+            onChange={(e) => setBrokerName(e.target.value)}
+            required
+          />
+          <Input
+            placeholder={t.settings.accountNo}
+            value={accountNumber}
+            onChange={(e) => setAccountNumber(e.target.value)}
+            required
+            dir="ltr"
+          />
+          <select
+            value={platform}
+            onChange={(e) => setPlatform(e.target.value)}
+            className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-200"
+          >
+            <option value="MT5">MT5</option>
+            <option value="MT4">MT4</option>
+          </select>
+          <Button type="submit" variant="secondary">
+            <Plus className="w-4 h-4" />
+            <span>{t.settings.createAccount}</span>
+          </Button>
+        </form>
+      </Card>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Change Password */}
+        <Card className="space-y-4">
+          <div className="flex items-center gap-2">
+            <Shield className="w-4 h-4 text-emerald-400" />
+            <h2 className="text-sm font-semibold text-slate-100">{t.settings.passwordTitle}</h2>
+          </div>
+
+          <form onSubmit={handleChangePassword} className="space-y-3">
+            <Input
+              type="password"
+              placeholder={t.settings.currentPassword}
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              required
+              dir="ltr"
+            />
+            <Input
+              type="password"
+              placeholder={t.settings.newPassword}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              minLength={8}
+              required
+              dir="ltr"
+            />
+            {pwMessage && (
+              <div className="text-xs text-cyan-300 font-num">{pwMessage}</div>
+            )}
+            <Button type="submit" variant="primary" size="sm">
+              {t.settings.updatePassword}
+            </Button>
+          </form>
+        </Card>
+
+        {/* Notification Hub */}
+        <Card className="space-y-4">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-amber-400" />
+            <h2 className="text-sm font-semibold text-slate-100">{t.settings.notifTitle}</h2>
+          </div>
+
+          {prefs && (
+            <div className="space-y-4 text-xs">
+              {(
+                [
+                  ["risk_alerts_channels", t.settings.riskChannels],
+                  ["trade_qna_channels", t.settings.qnaChannels],
+                  ["debrief_channels", t.settings.debriefChannels],
+                ] as const
+              ).map(([group, label]) => (
+                <div key={group} className="space-y-1.5">
+                  <div className="text-slate-400">{label}</div>
+                  <div className="flex flex-wrap gap-2">
+                    {CHANNELS.map((ch) => {
+                      const active = prefs[group].includes(ch);
+                      return (
+                        <button
+                          key={ch}
+                          type="button"
+                          onClick={() => toggleChannel(group, ch)}
+                          className={`px-3 py-1.5 rounded-lg border font-num cursor-pointer transition-colors ${
+                            active
+                              ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
+                              : "bg-[#090D16] border-[#1E293B] text-slate-400"
+                          }`}
+                        >
+                          {ch}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+
+              <label className="flex items-center gap-2.5 cursor-pointer pt-2">
+                <input
+                  type="checkbox"
+                  checked={prefs.scalper_throttle_enabled}
+                  onChange={(e) =>
+                    setPrefs({ ...prefs, scalper_throttle_enabled: e.target.checked })
+                  }
+                  className="rounded border-slate-700 bg-[#090D16]"
+                />
+                <span className="text-slate-300">{t.settings.scalperThrottle}</span>
+              </label>
+
+              <div className="flex items-center gap-3">
+                <Button size="sm" onClick={() => void handleSavePrefs()}>
+                  {t.settings.savePrefs}
+                </Button>
+                {prefsSaved && <Badge tone="emerald">Saved</Badge>}
+              </div>
+            </div>
+          )}
+        </Card>
+      </div>
+    </AppShell>
+  );
+}
+
+===== FILE: frontend/src/components/layout/AppShell.tsx =====
+"use client";
+
+import {
+  Activity,
+  BookOpen,
+  Bot,
+  ChevronRight,
+  Cpu,
+  FlaskConical,
+  Globe,
+  LayoutDashboard,
+  Lock,
+  LogOut,
+  Menu,
+  NotebookPen,
+  Settings,
+  ShieldAlert,
+  Trophy,
+  X,
+} from "lucide-react";
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { dictionary } from "@/lib/i18n";
+import { cn } from "@/lib/utils";
+import { useAppStore } from "@/stores/appStore";
+
+export function AppShell({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const locale = useAppStore((s) => s.locale);
+  const setLocale = useAppStore((s) => s.setLocale);
+  const user = useAppStore((s) => s.user);
+  const authChecked = useAppStore((s) => s.authChecked);
+  const wsStatus = useAppStore((s) => s.wsStatus);
+  const accounts = useAppStore((s) => s.accounts);
+  const selectedAccountId = useAppStore((s) => s.selectedAccountId);
+  const setSelectedAccountId = useAppStore((s) => s.setSelectedAccountId);
+  const logout = useAppStore((s) => s.logout);
+
+  const t = dictionary[locale];
+
+  useEffect(() => {
+    if (authChecked && !user) {
+      router.replace("/login");
+    }
+  }, [authChecked, user, router]);
+
+  if (!authChecked || !user) {
+    return (
+      <div className="min-h-screen bg-[#090D16] flex items-center justify-center">
+        <div className="glass-card rounded-2xl px-6 py-4 flex items-center gap-3">
+          <Activity className="w-5 h-5 text-cyan-400 animate-spin" />
+          <span className="text-sm text-slate-300">{t.brand}</span>
+        </div>
+      </div>
+    );
+  }
+
+  const activeNav = [
+    { href: "/", label: t.nav.commandCenter, icon: LayoutDashboard },
+    { href: "/journal", label: t.nav.journal, icon: NotebookPen },
+    { href: "/settings", label: t.nav.settings, icon: Settings },
+  ];
+
+  const upcomingNav = [
+    { label: t.nav.quantLab, icon: FlaskConical },
+    { label: t.nav.playbook, icon: BookOpen },
+    { label: t.nav.aiCopilot, icon: Bot },
+    { label: t.nav.propGuard, icon: ShieldAlert },
+    { label: t.nav.arena, icon: Trophy },
+  ];
+
+  const wsTone =
+    wsStatus === "connected"
+      ? "emerald"
+      : wsStatus === "reconnecting" || wsStatus === "connecting"
+        ? "amber"
+        : "neutral";
+
+  const sidebarContent = (
+    <div className="flex flex-col h-full p-4 justify-between">
+      <div className="space-y-6">
+        <div className="flex items-center justify-between px-2">
+          <Link href="/" className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500/20 to-cyan-500/20 border border-emerald-500/40 flex items-center justify-center">
+              <Cpu className="w-5 h-5 text-emerald-400" />
+            </div>
+            <div>
+              <div className="text-sm font-bold text-slate-100 tracking-tight">{t.brand}</div>
+              <div className="text-[11px] text-slate-400">{t.subtitle}</div>
+            </div>
+          </Link>
+          <button
+            type="button"
+            aria-label="Close navigation"
+            onClick={() => setMobileNavOpen(false)}
+            className="lg:hidden p-1.5 rounded-lg text-slate-400 hover:bg-slate-800 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <nav className="space-y-1.5" aria-label="Primary Navigation">
+          {activeNav.map((item) => {
+            const Icon = item.icon;
+            const active = pathname === item.href;
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                onClick={() => setMobileNavOpen(false)}
+                className={cn(
+                  "flex items-center justify-between px-3 py-2.5 rounded-xl text-sm transition-colors",
+                  active
+                    ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-medium"
+                    : "text-slate-300 hover:bg-slate-800/60 border border-transparent",
+                )}
+              >
+                <span className="flex items-center gap-3">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                </span>
+                {active && <ChevronRight className="w-4 h-4 rtl:rotate-180 opacity-70" />}
+              </Link>
+            );
+          })}
+        </nav>
+
+        <div className="pt-4 border-t border-[#1E293B] space-y-1.5">
+          {upcomingNav.map((item) => {
+            const Icon = item.icon;
+            return (
+              <div
+                key={item.label}
+                aria-disabled="true"
+                className="flex items-center justify-between px-3 py-2 rounded-xl text-xs text-slate-500 select-none"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Icon className="w-4 h-4 shrink-0 opacity-60" />
+                  <span>{item.label}</span>
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-slate-900/90 border border-slate-800 px-2 py-0.5 text-[10px] text-slate-500">
+                  <Lock className="w-2.5 h-2.5" />
+                  {t.nav.phaseLock}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="pt-4 border-t border-[#1E293B] space-y-3">
+        <div className="px-2">
+          <div className="text-xs font-medium text-slate-200 truncate">{user.username}</div>
+          <div className="text-[11px] font-num text-slate-500 truncate">{user.phone_number}</div>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          className="w-full justify-start"
+          onClick={async () => {
+            await logout();
+            router.replace("/login");
+          }}
+        >
+          <LogOut className="w-4 h-4" />
+          <span>{t.auth.logout}</span>
+        </Button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-[#090D16] text-slate-100 flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block w-64 shrink-0 border-e border-[#1E293B] bg-[#0B101C]">
+        <div className="sticky top-0 h-screen">{sidebarContent}</div>
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileNavOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/70 backdrop-blur-sm"
+            onClick={() => setMobileNavOpen(false)}
+          />
+          <aside className="relative z-10 w-72 bg-[#0B101C] border-e border-[#1E293B] h-full">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="sticky top-0 z-30 h-16 border-b border-[#1E293B] bg-[#090D16]/85 backdrop-blur-md px-4 lg:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              aria-label="Open menu"
+              onClick={() => setMobileNavOpen(true)}
+              className="lg:hidden p-2 rounded-xl border border-[#1E293B] text-slate-300 hover:bg-slate-800 cursor-pointer"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+
+            <select
+              aria-label="Select trading account"
+              value={selectedAccountId || ""}
+              onChange={(e) => setSelectedAccountId(e.target.value || null)}
+              className="h-9 rounded-xl border border-[#1E293B] bg-[#111827] px-3 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-cyan-500/30"
+            >
+              <option value="">{t.hud.allAccounts}</option>
+              {accounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.broker_name} ({acc.account_number}) • {acc.platform}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <Badge tone={wsTone}>
+              <span
+                className={cn(
+                  "w-2 h-2 rounded-full",
+                  wsStatus === "connected"
+                    ? "bg-emerald-400 animate-pulse"
+                    : wsStatus === "reconnecting" || wsStatus === "connecting"
+                      ? "bg-amber-400"
+                      : "bg-slate-500",
+                )}
+              />
+              <span>{t.ws[wsStatus]}</span>
+            </Badge>
+
+            <Button
+              variant="outline"
+              size="sm"
+              aria-label="Toggle language"
+              onClick={() => setLocale(locale === "fa" ? "en" : "fa")}
+              className="font-num"
+            >
+              <Globe className="w-3.5 h-3.5 text-cyan-400" />
+              <span>{locale === "fa" ? "EN" : "FA"}</span>
+            </Button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 lg:p-6 max-w-7xl w-full mx-auto space-y-6">
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+===== FILE: frontend/src/lib/api.ts =====
+export interface ApiEnvelope<T> {
+  success: boolean;
+  data: T;
+  meta: Record<string, unknown>;
+  error: { code: string; message: string } | null;
+}
+
+export interface UserSummary {
+  id: string;
+  telegram_id: number | null;
+  phone_number: string;
+  username: string;
+  full_name: string | null;
+  locale: string;
+  timezone: string;
+  role: string;
+  created_at: string;
+}
+
+export interface TokenPairResponse {
+  access_token: string;
+  refresh_token: string;
+  token_type: string;
+  expires_at: string;
+  user: UserSummary;
+}
+
+export interface TradingAccount {
+  id: string;
+  broker_name: string;
+  server_name: string | null;
+  account_number: string;
+  platform: string;
+  currency: string;
+  account_type: string;
+  ea_api_token_prefix: string;
+  initial_balance: string;
+  current_balance: string;
+  current_equity: string;
+  last_heartbeat_at: string | null;
+  is_hard_locked: boolean;
+  hard_lock_until: string | null;
+  hard_lock_reason: string | null;
+  created_at: string;
+  ea_api_token?: string;
+}
+
+export interface DashboardSummary {
+  total_trades: number;
+  open_trades: number;
+  pending_trades: number;
+  closed_trades: number;
+  win_count: number;
+  loss_count: number;
+  breakeven_count: number;
+  win_rate_pct: number;
+  total_net_pnl: number;
+  profit_factor: number | null;
+  avg_rr_realized: number | null;
+  expectancy_r: number | null;
+  avg_discipline_score: number | null;
+  accounts_count: number;
+  connected_accounts_count: number;
+  total_balance: number;
+  total_equity: number;
+  hud: {
+    daily_hp_remaining_pct: number;
+    tilt_meter_score: number;
+    total_xp: number;
+    level_rank: string;
+    current_discipline_streak: number;
+    calibration_stage: number;
+    calibration_progress_pct: number;
+    is_hard_locked: boolean;
+    hard_lock_until: string | null;
+  };
+}
+
+export interface TradeSummary {
+  id: string;
+  account_id: string;
+  broker_ticket: number;
+  symbol: string;
+  direction: "BUY" | "SELL";
+  order_type: string;
+  status: string;
+  entry_tf: string | null;
+  analysis_tf: string | null;
+  session: string | null;
+  open_time: string | null;
+  close_time: string | null;
+  volume_lots: string;
+  actual_entry_price: string | null;
+  exit_price: string | null;
+  initial_sl: string | null;
+  final_sl: string | null;
+  initial_tp: string | null;
+  final_tp: string | null;
+  net_pnl: string | null;
+  rr_planned: string | null;
+  rr_realized: string | null;
+  rr_max_potential: string | null;
+  mfe_pips: string | null;
+  mae_pips: string | null;
+  mfe_r: string | null;
+  mae_r: string | null;
+  discipline_score: number | null;
+  is_imported_history: boolean;
+  journal_completed: boolean;
+  updated_at: string;
+}
+
+export interface TradeIntervention {
+  id: string;
+  event_time: string;
+  intervention_type: string;
+  old_sl: string | null;
+  new_sl: string | null;
+  old_tp: string | null;
+  new_tp: string | null;
+  closed_volume: string | null;
+  price_at_event: string | null;
+  r_at_event: string | null;
+  user_justification: string | null;
+}
+
+export interface TradeMediaItem {
+  id: string;
+  media_type: string;
+  timeframe: string | null;
+  storage_path: string;
+  signed_url: string | null;
+  captured_at: string;
+}
+
+export interface TradeJournalEntry {
+  id: string;
+  trade_id: string;
+  setup_id: string | null;
+  setup_grade: string | null;
+  htf_bias: "BULLISH" | "BEARISH" | "NEUTRAL" | null;
+  htf_aligned: boolean | null;
+  sl_reason: string | null;
+  tp_reason: string | null;
+  confidence_pct: number | null;
+  emotion_before: string[] | null;
+  emotion_during: string[] | null;
+  emotion_after: string[] | null;
+  error_category: string;
+  error_tags: string[] | null;
+  notes_text: string | null;
+  is_completed: boolean;
+  completed_via: string | null;
+  updated_at: string;
+}
+
+export interface TradeDetail extends TradeSummary {
+  planned_entry_price: string | null;
+  slippage_points: string | null;
+  spread_at_entry: string | null;
+  commission: string;
+  swap: string;
+  gross_pnl: string | null;
+  risk_amount_usd: string | null;
+  risk_percent: string | null;
+  entry_efficiency_pct: string | null;
+  exit_efficiency_pct: string | null;
+  holding_seconds: number | null;
+  atr_entry: string | null;
+  atr_exit: string | null;
+  stop_to_atr_ratio: string | null;
+  journal_entry: TradeJournalEntry | null;
+  interventions: TradeIntervention[];
+  media: TradeMediaItem[];
+  candle_counts: Record<string, number>;
+}
+
+export interface NotificationPrefs {
+  id: string;
+  user_id: string;
+  risk_alerts_channels: string[];
+  trade_qna_channels: string[];
+  debrief_channels: string[];
+  scalper_throttle_enabled: boolean;
+  throttle_window_mins: number;
+  throttle_max_trades: number;
+  registered_devices_count: number;
+}
+
+const TOKEN_KEY = "ep_access_token";
+const REFRESH_KEY = "ep_refresh_token";
+
+export function getApiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_URL || "https://journal.samogroup.company/api/v1";
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if ((host === "localhost" || host === "127.0.0.1") && configured.includes("journal.samogroup.company")) {
+      return "http://127.0.0.1:8020/api/v1";
+    }
+  }
+  return configured.replace(/\/$/, "");
+}
+
+export function getWsBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_WS_URL || "wss://journal.samogroup.company/ws/v1";
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if ((host === "localhost" || host === "127.0.0.1") && configured.includes("journal.samogroup.company")) {
+      return "ws://127.0.0.1:8020/ws/v1";
+    }
+  }
+  return configured.replace(/\/$/, "");
+}
+
+export function saveTokens(access: string, refresh: string): void {
+  if (typeof window === "undefined") return;
+  localStorage.setItem(TOKEN_KEY, access);
+  localStorage.setItem(REFRESH_KEY, refresh);
+}
+
+export function clearTokens(): void {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(REFRESH_KEY);
+}
+
+export function getAccessToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function getRefreshToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(REFRESH_KEY);
+}
+
+let refreshInFlight: Promise<string | null> | null = null;
+
+export async function refreshAccessToken(): Promise<string | null> {
+  if (refreshInFlight) return refreshInFlight;
+  const rt = getRefreshToken();
+  if (!rt) return null;
+
+  refreshInFlight = (async () => {
+    try {
+      const resp = await fetch(`${getApiBaseUrl()}/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: rt }),
+      });
+      const json = (await resp.json()) as ApiEnvelope<TokenPairResponse>;
+      if (!resp.ok || !json.success) {
+        clearTokens();
+        return null;
+      }
+      saveTokens(json.data.access_token, json.data.refresh_token);
+      return json.data.access_token;
+    } catch {
+      return null;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+
+  return refreshInFlight;
+}
+
+export async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  auth = true,
+): Promise<ApiEnvelope<T>> {
+  const headers = new Headers(options.headers || {});
+  if (!headers.has("Content-Type") && options.body) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (auth) {
+    const token = getAccessToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+  }
+
+  const url = `${getApiBaseUrl()}${path}`;
+  let resp = await fetch(url, { ...options, headers });
+
+  if (resp.status === 401 && auth) {
+    const newAccess = await refreshAccessToken();
+    if (newAccess) {
+      headers.set("Authorization", `Bearer ${newAccess}`);
+      resp = await fetch(url, { ...options, headers });
+    }
+  }
+
+  const parsed = (await resp.json()) as ApiEnvelope<T>;
+  if (!resp.ok || !parsed.success) {
+    throw new Error(parsed.error?.message || `HTTP ${resp.status}`);
+  }
+  return parsed;
+}
+
+export const apiClient = {
+  login: (identifier: string, password: string) =>
+    apiRequest<TokenPairResponse>(
+      "/auth/login",
+      { method: "POST", body: JSON.stringify({ identifier, password }) },
+      false,
+    ),
+  magicLogin: (token: string) =>
+    apiRequest<TokenPairResponse>(
+      "/auth/magic-login",
+      { method: "POST", body: JSON.stringify({ token }) },
+      false,
+    ),
+  telegramMiniAppAuth: (initData: string) =>
+    apiRequest<TokenPairResponse>(
+      "/auth/telegram-miniapp",
+      { method: "POST", body: JSON.stringify({ init_data: initData }) },
+      false,
+    ),
+  logout: () =>
+    apiRequest<{ logged_out: boolean }>("/auth/logout", {
+      method: "POST",
+      body: JSON.stringify({ refresh_token: getRefreshToken() }),
+    }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    apiRequest<{ password_updated: boolean }>("/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    }),
+  getMe: () => apiRequest<UserSummary>("/auth/me"),
+  getAccounts: () => apiRequest<TradingAccount[]>("/accounts"),
+  createAccount: (payload: {
+    broker_name: string;
+    account_number: string;
+    platform: string;
+    currency: string;
+    account_type: string;
+    initial_balance: number;
+  }) =>
+    apiRequest<TradingAccount>("/accounts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  rotateAccountToken: (accountId: string) =>
+    apiRequest<{ account_id: string; ea_api_token: string; ea_api_token_prefix: string }>(
+      `/accounts/${accountId}/rotate-token`,
+      { method: "POST" },
+    ),
+  getNotificationPrefs: () => apiRequest<NotificationPrefs>("/notifications/preferences"),
+  updateNotificationPrefs: (payload: Partial<NotificationPrefs>) =>
+    apiRequest<NotificationPrefs>("/notifications/preferences", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  getDashboardSummary: (accountId?: string | null) => {
+    const qs = accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
+    return apiRequest<DashboardSummary>(`/dashboard/summary${qs}`);
+  },
+  listTrades: (params: Record<string, string | number | undefined>) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "") sp.set(k, String(v));
+    });
+    const qs = sp.toString();
+    return apiRequest<TradeSummary[]>(`/trades${qs ? `?${qs}` : ""}`);
+  },
+  getTradeDetail: (tradeId: string) => apiRequest<TradeDetail>(`/trades/${tradeId}`),
+  patchTradeJournal: (
+    tradeId: string,
+    payload: {
+      htf_bias?: "BULLISH" | "BEARISH" | "NEUTRAL" | null;
+      confidence_pct?: number | null;
+      emotion_before?: string[] | null;
+      sl_reason?: string | null;
+      tp_reason?: string | null;
+      notes_text?: string | null;
+      completed_via?: "WEB" | "TELEGRAM" | "MT_PANEL" | "ANDROID";
+    },
+  ) =>
+    apiRequest<TradeJournalEntry>(`/trades/${tradeId}/journal`, {
+      method: "PATCH",
+      body: JSON.stringify({ ...payload, completed_via: payload.completed_via || "WEB" }),
+    }),
+};
+
+===== FILE: frontend/src/lib/ws.ts =====
+"use client";
+
+import {
+  clearTokens,
+  getAccessToken,
+  getWsBaseUrl,
+  refreshAccessToken,
+} from "@/lib/api";
+import { useAppStore } from "@/stores/appStore";
+
+export class EdgePulseWsClient {
+  private ws: WebSocket | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private attempt = 0;
+  private stopped = false;
+
+  start(): void {
+    this.stopped = false;
+    this.connect();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.pingTimer = null;
+    this.reconnectTimer = null;
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+    useAppStore.getState().setWsStatus("disconnected");
+  }
+
+  private connect(): void {
+    if (this.stopped || typeof window === "undefined") return;
+    const token = getAccessToken();
+    if (!token) {
+      useAppStore.getState().setWsStatus("disconnected");
+      return;
+    }
+
+    useAppStore.getState().setWsStatus(this.attempt > 0 ? "reconnecting" : "connecting");
+    const wsUrl = `${getWsBaseUrl()}/stream?token=${encodeURIComponent(token)}`;
+    const socket = new WebSocket(wsUrl);
+    this.ws = socket;
+
+    socket.onopen = () => {
+      this.attempt = 0;
+      useAppStore.getState().setWsStatus("connected");
+      if (this.pingTimer) clearInterval(this.pingTimer);
+      this.pingTimer = setInterval(() => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: "ping" }));
+        }
+      }, 25000);
+    };
+
+    socket.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data as string) as {
+          type?: string;
+          payload?: Record<string, unknown>;
+        };
+        if (
+          msg.type &&
+          msg.type !== "connected" &&
+          msg.type !== "pong"
+        ) {
+          useAppStore.getState().handleRealtimeEvent(msg.type, msg.payload || {});
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+
+    socket.onclose = async (event) => {
+      if (this.pingTimer) clearInterval(this.pingTimer);
+      this.pingTimer = null;
+      this.ws = null;
+      if (this.stopped) return;
+
+      if (event.code === 4001) {
+        useAppStore.getState().setWsStatus("reconnecting");
+        const newAccess = await refreshAccessToken();
+        if (this.stopped) return;
+        if (!newAccess) {
+          this.stopped = true;
+          clearTokens();
+          useAppStore.getState().setWsStatus("disconnected");
+          void useAppStore.getState().hydrateAuth();
+          return;
+        }
+        this.attempt = 0;
+        this.reconnectTimer = setTimeout(() => this.connect(), 250);
+        return;
+      }
+
+      this.attempt = Math.min(4, this.attempt + 1);
+      const delayMs = Math.min(15000, 1000 * 2 ** this.attempt);
+      useAppStore.getState().setWsStatus("reconnecting");
+      this.reconnectTimer = setTimeout(() => this.connect(), delayMs);
+    };
+
+    socket.onerror = () => {
+      socket.close();
+    };
+  }
+}
+
+export const wsClient = new EdgePulseWsClient();

@@ -91,3 +91,11 @@ jobs:
             -BackupDir "C:\Backups\EdgePulse" `
             -LogsDir "C:\Logs\EdgePulse" `
             -CommitSha "$env:GITHUB_SHA"
+
+      - name: Disk Hygiene - Clean Workspace Next.js Cache
+        if: always()
+        run: |
+          $wsNextCache = Join-Path $env:GITHUB_WORKSPACE "frontend\.next\cache"
+          if (Test-Path $wsNextCache) {
+            Remove-Item -Recurse -Force $wsNextCache -ErrorAction SilentlyContinue
+          }
