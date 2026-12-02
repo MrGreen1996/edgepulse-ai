@@ -69,6 +69,7 @@ class FakeAsyncRedis:
         self.kv: dict[str, str] = {}
         self.sets: dict[str, builtins.set[str]] = defaultdict(set)
         self.published: list[tuple[str, str]] = []
+        self.enqueued_jobs: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
 
     async def ping(self) -> bool:
         return True

@@ -423,6 +423,25 @@ void ProcessServerCommands(string hbResponse)
       {
          g_hud.hardLocked = false;
       }
+      else if(cmdType == "FETCH_POST_EXIT_BARS")
+      {
+         long   ticket     = EP_JsonGetLong(chunks[i], "broker_ticket", 0);
+         string sym        = EP_JsonGetString(chunks[i], "symbol", Symbol());
+         string tfStr      = EP_JsonGetString(chunks[i], "timeframe", "M15");
+         string windowType = EP_JsonGetString(chunks[i], "window_type", "FIXED_30M");
+         int    barsCount  = EP_JsonGetInt(chunks[i], "bars_count", 25);
+         ENUM_TIMEFRAMES tf = EP_StringToTimeframe(tfStr);
+         string postBars   = EP_BuildCandlesJson(sym, tf, barsCount);
+         string cmdIdJson  = (cmdId != "") ? ("\"" + EP_JsonEscape(cmdId) + "\"") : "null";
+         string postBody   = StringFormat(
+            "{\"broker_ticket\":%I64d,\"window_type\":\"%s\",\"command_id\":%s,\"bars\":%s}",
+            ticket, EP_JsonEscape(windowType), cmdIdJson, postBars
+         );
+         string postResp = "";
+         EP_SendJsonRequest(ServerURL, "/ea/events/post-exit-bars", EA_API_Token, postBody, postResp, true);
+         if(EnableAutoScreenshots && ticket > 0)
+            EP_CaptureAndUploadScreenshots(ServerURL, EA_API_Token, ticket, sym, tf, HTF_Analysis_Timeframe, "EA_POST_EXIT");
+      }
 
       if(cmdId != "")
       {

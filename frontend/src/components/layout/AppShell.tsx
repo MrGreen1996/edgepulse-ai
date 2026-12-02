@@ -65,12 +65,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const activeNav = [
     { href: "/", label: t.nav.commandCenter, icon: LayoutDashboard },
     { href: "/journal", label: t.nav.journal, icon: NotebookPen },
+    { href: "/quant", label: t.nav.quantLab, icon: FlaskConical },
+    { href: "/playbook", label: t.nav.playbook, icon: BookOpen },
     { href: "/settings", label: t.nav.settings, icon: Settings },
   ];
 
   const upcomingNav = [
-    { label: t.nav.quantLab, icon: FlaskConical },
-    { label: t.nav.playbook, icon: BookOpen },
     { label: t.nav.aiCopilot, icon: Bot },
     { label: t.nav.propGuard, icon: ShieldAlert },
     { label: t.nav.arena, icon: Trophy },
@@ -147,7 +147,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </span>
                 <span className="inline-flex items-center gap-1 rounded-full bg-slate-900/90 border border-slate-800 px-2 py-0.5 text-[10px] text-slate-500">
                   <Lock className="w-2.5 h-2.5" />
-                  {t.nav.phaseLock}
+                  {t.nav.phase34Lock}
                 </span>
               </div>
             );

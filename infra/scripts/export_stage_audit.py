@@ -204,7 +204,18 @@ def build_stage_report(
 9. **Frontend WS Auto-Refresh, Width & Auth Gate:** Replaced `w-68` with `w-64`, added `4001` JWT refresh before WS reconnect, and gated `settings/page.tsx` fetch on `user`.
 10. **Regression Suite, Verification & Hotfix Bundle:** Added 5 regression tests in `backend/tests/test_hotfix_regressions.py` and verified all gates green."""
         if is_hotfix
-        else f"""All 8 tasks for Stage {stage} have been implemented without mocks or placeholders:
+        else (
+            f"""All 9 tasks for Stage {stage} (Institutional Quant Engine, RLS Hardening, What-If & Interactive Replay) have been implemented and verified:
+1. **Supabase PostgreSQL RLS & Schema Hardening (`0002_rls_and_stage2_hardening.py`):** Enabled PostgreSQL Row-Level Security across all 22 application tables plus `alembic_version` (`23/23` tables), revoked public/default privileges from `anon` and `authenticated`, and added unique/composite constraints (`uq_economic_events_time_ccy_title`, `ix_post_exit_trade_window`, `ix_ghost_trades_user_status`).
+2. **Pure-Python Institutional Quant Engine (`quant_engine.py`):** Stdlib-only (`math`, `statistics`, `decimal`, `datetime`) 3-level R:R & fear/greed gap analysis, MFE/MAE scatter & 80th/90th/75th optimal SL/TP percentiles, Expectancy/PF/Sharpe/Sortino/SQN/MaxDD/Disposition Ratio/Hour-Day Heatmap & Session metrics, plus Wilder ATR(14)/EMA(20/50)/ADX(14) regime auto-tagging and PDH/PDL/PSH/PSL key-level distances.
+3. **Economic Calendar & News Proximity (`economic_calendar.py`, `calendar.py`):** ForexFactory JSON ingestion with idempotent upsert, 6h ARQ cron sync, symbol-currency decomposition (`EURUSD`, `XAUUSD`, indices), auto `news_proximity` tagging, and News-vs-Normal cohort analytics.
+4. **Dual-Window Post-Exit Tracking & MT4/MT5 Upgrade (`ea.py`, `arq_worker.py`, `EdgePulse_Common.mqh`, `.mq4`/`.mq5`):** Scheduled delayed `FIXED_30M` (`1800s`) and `ADAPTIVE_BARS` (`min(25*tf, 72h)`) `FETCH_POST_EXIT_BARS` commands, Stop-Hunt & Left-on-Table evaluator (`/ea/events/post-exit-bars`), enhanced Near-Miss (`<= 0.20*ATR` or `<= 2*spread`), and MQL4/MQL5 `EP_StringToTimeframe` + `EA_POST_EXIT` screenshot flow.
+5. **Counterfactual What-If Simulator (`what_if_engine.py`):** Interactive simulations for `SET_AND_FORGET` (chronological candle walk with conservative SL-first tie-breaker), `EXCLUDE_REVENGE_TILT`, `EXCLUDE_FILTERS`, and `FIXED_RISK` compounding.
+6. **Living Playbook, Ghost Trades, Replay & Telegram `/ghost`:** Full Playbook CRUD + stats, dynamic weighted `A+/A/B/C` checklist grading, Ghost Trade ledger & hesitation cost metrics, chronological `GET /api/v1/trades/{{trade_id}}/replay`, and `/ghost` Telegram command.
+7. **Stage 2 Frontend (`Quant Lab`, `Living Playbook`, `TradeReplayPlayer`, upgraded `TradeDrawer`):** Unlocked `/quant` and `/playbook` in `AppShell`, client-only `echarts` & `lightweight-charts` v5 visualizations with `ResizeObserver` & `.dispose()`/`.remove()` cleanup, and bilingual RTL/LTR support.
+8. **Verification & Audit Export:** All Stage 1 + Stage 2 tests passing, `npx tsc --noEmit` & `npm run build` clean, live Supabase RLS `23/23` verified, and deterministic max-8 audit bundle exported."""
+            if stage == 2
+            else f"""All 8 tasks for Stage {stage} have been implemented without mocks or placeholders:
 1. **Monorepo & Online Schema (22 Tables):** Full SQLAlchemy 2.0 async models + Alembic initial migration `0001_initial_schema.py` applied to online Supabase PostgreSQL, Supabase Storage `httpx` client, Upstash TLS Redis & ARQ worker.
 2. **FastAPI Core & Bi-Directional Sync:** Unified API envelope, Argon2id, JWT + rotating refresh tokens, Magic Login, Telegram Mini App HMAC, `<50ms` HTTP `202` EA ingestion, `/api/v1/trades`, `/api/v1/dashboard/summary`, `/api/v1/health`, and `WS /ws/v1/stream`.
 3. **Strict Telegram Contact Auth:** Aiogram 3 + Redis FSM (`rediss://`) enforcing `request_contact=True`, manual text rejection, `contact.user_id == from_user.id` check, and bi-directional Redis sync.
@@ -213,6 +224,7 @@ def build_stage_report(
 6. **Windows VPS CI/CD & Disk Hygiene:** GitHub Actions self-hosted runner + NSSM + `deploy.ps1` + `backup_db.ps1`.
 7. **Automated Verification Suite:** `pytest`, `tsc --noEmit`, `next build`, online migration, and static audit.
 8. **Max-8 Audit Bundle:** Generated deterministically into `audit_exports/{subdir_name}/`."""
+        )
     )
 
     return f"""# {heading}

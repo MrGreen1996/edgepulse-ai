@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import uuid
 from datetime import datetime
 from decimal import Decimal
@@ -261,6 +263,10 @@ class PostExitAnalysis(Base):
     stop_hunt_distance_atr: Mapped[Decimal | None] = mapped_column(Numeric(10, 4), nullable=True)
     ai_micro_report: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    __table_args__ = (
+        UniqueConstraint("trade_id", "window_type", name="ix_post_exit_trade_window"),
+    )
+
 
 class PendingNearMiss(Base):
     __tablename__ = "pending_near_misses"
@@ -311,3 +317,7 @@ class GhostTrade(Base):
         DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
     )
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("ix_ghost_trades_user_status", "user_id", "status", "created_at"),
+    )

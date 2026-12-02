@@ -131,6 +131,22 @@ string EP_TimeframeToString(ENUM_TIMEFRAMES tf)
    }
 }
 
+ENUM_TIMEFRAMES EP_StringToTimeframe(string tfStr)
+{
+   string upper = tfStr;
+   StringToUpper(upper);
+   if(upper == "M1")  return PERIOD_M1;
+   if(upper == "M5")  return PERIOD_M5;
+   if(upper == "M15") return PERIOD_M15;
+   if(upper == "M30") return PERIOD_M30;
+   if(upper == "H1")  return PERIOD_H1;
+   if(upper == "H4")  return PERIOD_H4;
+   if(upper == "D1")  return PERIOD_D1;
+   if(upper == "W1")  return PERIOD_W1;
+   if(upper == "MN1") return PERIOD_MN1;
+   return PERIOD_M15;
+}
+
 //+------------------------------------------------------------------+
 //| Convert price excursion to pips cleanly                          |
 //+------------------------------------------------------------------+
@@ -239,6 +255,13 @@ int EP_JsonGetInt(string json, string key, int fallback)
    string v = EP_JsonExtractRawValue(json, key);
    if(v == "" || v == "null") return fallback;
    return (int)StringToInteger(v);
+}
+
+long EP_JsonGetLong(string json, string key, long fallback)
+{
+   string v = EP_JsonExtractRawValue(json, key);
+   if(v == "" || v == "null") return fallback;
+   return (long)StringToInteger(v);
 }
 
 bool EP_JsonGetBool(string json, string key, bool fallback)
@@ -584,12 +607,14 @@ void EP_CaptureAndUploadScreenshots(string baseUrl, string token, long ticket, s
    string entryLocal  = StringFormat("%s\\%s_entry_%s.png", EP_TEMP_SNAP_DIR, phasePrefix, stamp);
    string entryCommon = StringFormat("%s\\%s_entry_%s.png", EP_MEDIA_DIR, phasePrefix, stamp);
 
+   string entryMediaType = (phasePrefix == "EA_POST_EXIT") ? "EA_POST_EXIT" : (phasePrefix + "_ENTRY_TF");
+
    if(symbol == _Symbol)
    {
       if(ChartScreenShot(0, entryLocal, 1280, 720, ALIGN_RIGHT))
       {
          if(EP_MoveLocalShotToCommon(entryLocal, entryCommon))
-            EP_SendMultipartImage(baseUrl, token, ticket, phasePrefix + "_ENTRY_TF", EP_TimeframeToString(entryTf), now, entryCommon, true);
+            EP_SendMultipartImage(baseUrl, token, ticket, entryMediaType, EP_TimeframeToString(entryTf), now, entryCommon, true);
       }
    }
    else
@@ -603,7 +628,7 @@ void EP_CaptureAndUploadScreenshots(string baseUrl, string token, long ticket, s
          if(ChartScreenShot(entryChart, entryLocal, 1280, 720, ALIGN_RIGHT))
          {
             if(EP_MoveLocalShotToCommon(entryLocal, entryCommon))
-               EP_SendMultipartImage(baseUrl, token, ticket, phasePrefix + "_ENTRY_TF", EP_TimeframeToString(entryTf), now, entryCommon, true);
+               EP_SendMultipartImage(baseUrl, token, ticket, entryMediaType, EP_TimeframeToString(entryTf), now, entryCommon, true);
          }
          ChartClose(entryChart);
       }

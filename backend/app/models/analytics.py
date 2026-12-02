@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import uuid
 from datetime import date, datetime
 from typing import Any
@@ -82,4 +84,7 @@ class EconomicEvent(Base):
     actual: Mapped[str | None] = mapped_column(String(64), nullable=True)
     source: Mapped[str] = mapped_column(String(64), nullable=False, default="forexfactory")
 
-    __table_args__ = (Index("ix_economic_events_time_ccy_impact", "event_time", "currency", "impact"),)
+    __table_args__ = (
+        Index("ix_economic_events_time_ccy_impact", "event_time", "currency", "impact"),
+        UniqueConstraint("event_time", "currency", "title", name="uq_economic_events_time_ccy_title"),
+    )

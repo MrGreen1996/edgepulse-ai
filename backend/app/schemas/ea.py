@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -122,6 +124,7 @@ class EaTradeClosedRequest(BaseModel):
     atr_exit: Decimal | None = None
     final_sl: Decimal | None = None
     final_tp: Decimal | None = None
+    close_reason: Literal["SL", "TP", "MANUAL", "OTHER"] | None = None
     in_trade_candles: list[CandleBarIn] = Field(default_factory=list)
 
     @field_validator("final_sl", "final_tp", mode="after")
@@ -160,3 +163,15 @@ class EaHistoryImportRequest(BaseModel):
 class EaCommandAckRequest(BaseModel):
     status: Literal["ACKED", "EXPIRED"] = "ACKED"
     result: dict[str, Any] | None = None
+
+
+class EaPostExitBarsRequest(BaseModel):
+    broker_ticket: int
+    window_type: str = Field(..., min_length=1, max_length=24)
+    command_id: UUID | None = None
+    bars: list[CandleBarIn] = Field(default_factory=list)
+
+    @field_validator("window_type", mode="after")
+    @classmethod
+    def _normalize_window_type(cls, v: str) -> str:
+        return v.strip().upper()[:24]

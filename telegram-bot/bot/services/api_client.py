@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import Any
 
 import httpx
@@ -72,4 +74,19 @@ class BackendApiClient:
             if resp.status_code >= 400 or not data.get("success"):
                 err = data.get("error") or {}
                 raise RuntimeError(err.get("message", f"Journal update error {resp.status_code}"))
+            return data["data"]
+
+    async def create_ghost_trade(
+        self,
+        telegram_id: int,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/ghost-trades"
+        body = {"telegram_id": telegram_id, **payload}
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+            resp = await client.post(url, json=body, headers=self._headers())
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Ghost trade error {resp.status_code}"))
             return data["data"]

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import logging
 from datetime import datetime, timezone
@@ -103,6 +105,9 @@ class RedisManager:
 
     async def enqueue_job(self, function_name: str, *args: Any, **kwargs: Any) -> bool:
         if self._arq_pool is None:
+            if self._client is not None and hasattr(self._client, "enqueued_jobs"):
+                self._client.enqueued_jobs.append((function_name, args, kwargs))
+                return True
             return False
         try:
             await self._arq_pool.enqueue_job(function_name, *args, **kwargs)

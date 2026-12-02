@@ -1,10 +1,15 @@
-from datetime import datetime, timezone
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile, status
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_ea_account, get_db, get_redis
@@ -15,6 +20,7 @@ from app.models.analytics import Playbook
 from app.models.ea import EaCommandQueue
 from app.models.trading import (
     PendingNearMiss,
+    PostExitAnalysis,
     Trade,
     TradeIntervention,
     TradeJournalEntry,
@@ -26,11 +32,18 @@ from app.schemas.ea import (
     EaHeartbeatRequest,
     EaHistoryImportRequest,
     EaPendingEventRequest,
+    EaPostExitBarsRequest,
     EaTradeClosedRequest,
     EaTradeModifiedRequest,
     EaTradeOpenedRequest,
 )
+from app.services.economic_calendar import evaluate_trade_news_proximity
 from app.services.notification_hub import NotificationDispatcher
+from app.services.quant_engine import (
+    analyze_pre_entry_candles,
+    evaluate_pending_near_miss,
+    evaluate_post_exit_bars,
+)
 from app.services.storage import SupabaseStorageClient, storage_client
 from app.services.trade_ingest import (
     bulk_insert_candles,
@@ -39,7 +52,25 @@ from app.services.trade_ingest import (
     compute_r_at_price,
     detect_session,
     ensure_utc,
+    get_pip_size,
 )
+
+TIMEFRAME_SECONDS_MAP: dict[str, int] = {
+    "M1": 60,
+    "M5": 300,
+    "M15": 900,
+    "M30": 1800,
+    "H1": 3600,
+    "H4": 14400,
+    "D1": 86400,
+    "W1": 604800,
+}
+
+
+def _tf_to_seconds(tf: str | None) -> int:
+    if not tf:
+        return 900
+    return TIMEFRAME_SECONDS_MAP.get(tf.strip().upper(), 900)
 
 router = APIRouter(prefix="/ea", tags=["MetaTrader EA"])
 
@@ -175,11 +206,27 @@ async def ea_event_pending(
             trade.atr_entry = body.atr_entry
 
     if target_status in ("CANCELLED", "EXPIRED") and body.closest_market_price is not None:
-        dist_pts = abs(body.entry_price - body.closest_market_price)
+        pip_size = get_pip_size(trade.symbol)
+        nm = evaluate_pending_near_miss(
+            direction=trade.direction,
+            requested_entry=body.entry_price,
+            planned_sl=trade.initial_sl,
+            planned_tp=trade.initial_tp,
+            closest_market_price=body.closest_market_price,
+            spread_at_closest=body.spread_at_event,
+            atr_at_event=body.atr_entry,
+            pip_size=pip_size,
+        )
+        dist_pts = (
+            Decimal(str(nm["distance_points"])) if nm["distance_points"] is not None else None
+        )
         dist_atr = (
-            (dist_pts / body.atr_entry).quantize(Decimal("0.0001"))
-            if body.atr_entry and body.atr_entry > 0
+            Decimal(str(nm["distance_to_atr_ratio"]))
+            if nm["distance_to_atr_ratio"] is not None
             else None
+        )
+        hyp_rr = (
+            Decimal(str(nm["hypothetical_rr"])) if nm["hypothetical_rr"] is not None else None
         )
         near_miss = (
             await db.execute(
@@ -196,7 +243,9 @@ async def ea_event_pending(
                 distance_points=dist_pts,
                 distance_to_atr_ratio=dist_atr,
                 spread_at_closest=body.spread_at_event,
-                tag="MISSED_FILL",
+                would_have_hit_tp=nm["would_have_hit_tp"],
+                hypothetical_rr=hyp_rr,
+                tag=nm["tag"],
                 evaluated_at=evt_time,
             )
             db.add(near_miss)
@@ -205,6 +254,9 @@ async def ea_event_pending(
             near_miss.distance_points = dist_pts
             near_miss.distance_to_atr_ratio = dist_atr
             near_miss.spread_at_closest = body.spread_at_event
+            near_miss.would_have_hit_tp = nm["would_have_hit_tp"]
+            near_miss.hypothetical_rr = hyp_rr
+            near_miss.tag = nm["tag"]
             near_miss.evaluated_at = evt_time
 
     await db.commit()
@@ -334,6 +386,29 @@ async def ea_event_trade_opened(
         trade_id=trade.id,
         bar_phase="PRE_ENTRY",
         bars=body.pre_entry_candles,
+    )
+
+    if body.pre_entry_candles:
+        pre_quant = analyze_pre_entry_candles(
+            candles=body.pre_entry_candles,
+            entry_price=body.actual_entry_price,
+            initial_sl=trade.initial_sl,
+            open_time=open_dt,
+        )
+        if trade.atr_entry is None and pre_quant["atr_entry"] is not None:
+            trade.atr_entry = Decimal(str(pre_quant["atr_entry"]))
+        if pre_quant["atr_avg"] is not None:
+            trade.atr_avg = Decimal(str(pre_quant["atr_avg"]))
+        if pre_quant["volatility_percentile"] is not None:
+            trade.volatility_percentile = Decimal(str(pre_quant["volatility_percentile"]))
+        if trade.stop_to_atr_ratio is None and pre_quant["stop_to_atr_ratio"] is not None:
+            trade.stop_to_atr_ratio = Decimal(str(pre_quant["stop_to_atr_ratio"]))
+        trade.market_regime = pre_quant["market_regime"]
+
+    trade.news_proximity = await evaluate_trade_news_proximity(
+        db=db,
+        symbol=trade.symbol,
+        open_time=open_dt,
     )
 
     await db.commit()
@@ -510,6 +585,18 @@ async def ea_event_trade_closed(
             setattr(trade, field_name, val)
 
     trade.updated_at = datetime.now(timezone.utc)
+    if body.close_reason:
+        regime_meta = dict(trade.market_regime or {})
+        regime_meta["close_reason"] = body.close_reason
+        trade.market_regime = regime_meta
+
+    trade.news_proximity = await evaluate_trade_news_proximity(
+        db=db,
+        symbol=trade.symbol,
+        open_time=ensure_utc(trade.open_time) if trade.open_time else None,
+        close_time=close_dt,
+    )
+
     candles_inserted = await bulk_insert_candles(
         db=db,
         trade_id=trade.id,
@@ -519,6 +606,19 @@ async def ea_event_trade_closed(
     await db.commit()
 
     await redis_mgr.enqueue_job("process_trade_closed", str(trade.id))
+    adaptive_delay_sec = min(25 * _tf_to_seconds(trade.entry_tf), 72 * 3600)
+    await redis_mgr.enqueue_job(
+        "request_post_exit_bars",
+        str(trade.id),
+        "FIXED_30M",
+        _defer_by=timedelta(seconds=1800),
+    )
+    await redis_mgr.enqueue_job(
+        "request_post_exit_bars",
+        str(trade.id),
+        "ADAPTIVE_BARS",
+        _defer_by=timedelta(seconds=adaptive_delay_sec),
+    )
     dispatcher = NotificationDispatcher(redis_mgr)
     await dispatcher.dispatch_trade_event(
         db=db,
@@ -750,3 +850,134 @@ async def ea_ack_command(
         cmd.payload = merged
     await db.commit()
     return api_success(data={"command_id": str(cmd.id), "status": cmd.status})
+
+
+@router.post("/events/post-exit-bars", status_code=status.HTTP_202_ACCEPTED)
+async def ea_event_post_exit_bars(
+    body: EaPostExitBarsRequest,
+    account: TradingAccount = Depends(get_current_ea_account),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    stmt = select(Trade).where(
+        Trade.account_id == account.id,
+        Trade.broker_ticket == body.broker_ticket,
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+    if trade is None:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message=f"Trade ticket {body.broker_ticket} not found for post-exit analysis",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    bar_phase = f"POST_EXIT_{body.window_type}"[:24]
+    bars_inserted = await bulk_insert_candles(
+        db=db,
+        trade_id=trade.id,
+        bar_phase=bar_phase,
+        bars=body.bars,
+    )
+
+    close_reason_hint = (
+        str((trade.market_regime or {}).get("close_reason", ""))
+        if isinstance(trade.market_regime, dict)
+        else ""
+    )
+    evaluation = evaluate_post_exit_bars(
+        direction=trade.direction,
+        status=trade.status,
+        actual_entry_price=trade.actual_entry_price,
+        initial_sl=trade.initial_sl,
+        initial_tp=trade.initial_tp,
+        exit_price=trade.exit_price,
+        atr_entry=trade.atr_entry,
+        post_exit_bars=body.bars,
+        stop_to_atr_ratio=trade.stop_to_atr_ratio,
+        final_sl=trade.final_sl,
+        net_pnl=trade.net_pnl,
+        pip_size=get_pip_size(trade.symbol),
+        close_reason=close_reason_hint or None,
+    )
+
+    now = datetime.now(timezone.utc)
+    row_values = {
+        "id": uuid.uuid4(),
+        "trade_id": trade.id,
+        "window_type": body.window_type,
+        "evaluated_at": now,
+        "bars_evaluated": evaluation["bars_evaluated"],
+        "hit_tp_after_sl": evaluation["hit_tp_after_sl"],
+        "max_favorable_after_exit_r": (
+            Decimal(str(evaluation["max_favorable_after_exit_r"]))
+            if evaluation["max_favorable_after_exit_r"] is not None
+            else None
+        ),
+        "left_on_table_r": (
+            Decimal(str(evaluation["left_on_table_r"]))
+            if evaluation["left_on_table_r"] is not None
+            else None
+        ),
+        "stop_hunt_distance_atr": (
+            Decimal(str(evaluation["stop_hunt_distance_atr"]))
+            if evaluation["stop_hunt_distance_atr"] is not None
+            else None
+        ),
+        "ai_micro_report": evaluation["ai_micro_report"],
+    }
+    update_fields = {k: v for k, v in row_values.items() if k not in {"id", "trade_id", "window_type"}}
+
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else "postgresql"
+    if dialect_name == "postgresql":
+        upsert_stmt = (
+            pg_insert(PostExitAnalysis)
+            .values(row_values)
+            .on_conflict_do_update(
+                index_elements=["trade_id", "window_type"],
+                set_=update_fields,
+            )
+        )
+    else:
+        upsert_stmt = (
+            sqlite_insert(PostExitAnalysis)
+            .values(row_values)
+            .on_conflict_do_update(
+                index_elements=["trade_id", "window_type"],
+                set_=update_fields,
+            )
+        )
+    await db.execute(upsert_stmt)
+
+    if body.command_id is not None:
+        cmd = await db.get(EaCommandQueue, body.command_id)
+        if cmd is not None and cmd.account_id == account.id:
+            cmd.status = "ACKED"
+            cmd.acked_at = now
+
+    await db.commit()
+
+    await redis_mgr.publish_user_event(
+        str(account.user_id),
+        "trade.post_exit_analyzed",
+        {
+            "trade_id": str(trade.id),
+            "broker_ticket": trade.broker_ticket,
+            "symbol": trade.symbol,
+            "window_type": body.window_type,
+            "bars_evaluated": evaluation["bars_evaluated"],
+            "hit_tp_after_sl": evaluation["hit_tp_after_sl"],
+            "left_on_table_r": evaluation["left_on_table_r"],
+            "max_favorable_after_exit_r": evaluation["max_favorable_after_exit_r"],
+            "ai_micro_report": evaluation["ai_micro_report"],
+        },
+    )
+    return api_success(
+        data={
+            "trade_id": str(trade.id),
+            "window_type": body.window_type,
+            "candles_received": bars_inserted,
+            **evaluation,
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -19,6 +21,7 @@ class TradeJournalPatchRequest(BaseModel):
     error_category: Literal["NONE", "SYSTEMIC_STOP", "HUMAN_ERROR"] | None = None
     error_tags: list[str] | None = None
     notes_text: str | None = Field(default=None, max_length=4000)
+    checklist_snapshot: dict[str, Any] | None = None
     completed_via: Literal["WEB", "TELEGRAM", "MT_PANEL", "ANDROID"] = "WEB"
 
 
@@ -38,6 +41,7 @@ class TradeJournalOut(BaseModel):
     error_category: str
     error_tags: list[str] | None
     notes_text: str | None
+    checklist_snapshot: dict[str, Any] | None = None
     is_completed: bool
     completed_via: str | None
     updated_at: datetime
@@ -115,6 +119,10 @@ class TradeDetailOut(TradeSummaryOut):
     atr_entry: Decimal | None
     atr_exit: Decimal | None
     stop_to_atr_ratio: Decimal | None
+    market_regime: dict[str, Any] | None = None
+    news_proximity: dict[str, Any] | None = None
+    potential_gap: dict[str, Any] | None = None
+    post_exit_analyses: list[dict[str, Any]] = Field(default_factory=list)
     journal_entry: TradeJournalOut | None
     interventions: list[TradeInterventionOut]
     media: list[TradeMediaOut]

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -23,9 +25,10 @@ from app.models.ai_gamification import (
     RiskAndPropProfile,
     TraderDnaProfile,
 )
-from app.models.trading import Trade, TradingAccount
+from app.models.trading import GhostTrade, Trade, TradingAccount
 from app.models.user import AuthToken, NotificationPreference, User
 from app.schemas.auth import InternalTelegramRegisterRequest
+from app.schemas.stage2 import TelegramGhostCreateRequest
 
 router = APIRouter(prefix="/internal", tags=["Internal"])
 
@@ -312,4 +315,77 @@ async def get_telegram_user_status(
                 for a in accounts
             ],
         }
+    )
+
+
+@router.post(
+    "/telegram/ghost-trades",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(verify_bot_internal_access)],
+)
+async def create_telegram_ghost_trade(
+    body: TelegramGhostCreateRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    user = (
+        await db.execute(select(User).where(User.telegram_id == body.telegram_id))
+    ).scalar_one_or_none()
+    if user is None:
+        raise AppError(
+            code="USER_NOT_REGISTERED",
+            message="Telegram user is not registered yet",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    account = (
+        await db.execute(
+            select(TradingAccount)
+            .where(TradingAccount.user_id == user.id)
+            .order_by(TradingAccount.created_at.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if account is None:
+        raise AppError(
+            code="ACCOUNT_NOT_FOUND",
+            message="No trading account linked to user",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    ghost = GhostTrade(
+        user_id=user.id,
+        account_id=account.id,
+        symbol=body.symbol.strip().upper(),
+        direction=body.direction,
+        planned_entry=body.planned_entry,
+        planned_sl=body.planned_sl,
+        planned_tp=body.planned_tp,
+        hesitation_reason=body.hesitation_reason,
+        emotion_tag=body.emotion_tag,
+        status="TRACKING",
+    )
+    db.add(ghost)
+    await db.commit()
+    await db.refresh(ghost)
+
+    risk_dist = abs(float(ghost.planned_entry) - float(ghost.planned_sl))
+    planned_rr = (
+        round(abs(float(ghost.planned_tp) - float(ghost.planned_entry)) / risk_dist, 2)
+        if risk_dist > 0
+        else None
+    )
+    return api_success(
+        status_code=status.HTTP_201_CREATED,
+        data={
+            "id": str(ghost.id),
+            "symbol": ghost.symbol,
+            "direction": ghost.direction,
+            "planned_entry": float(ghost.planned_entry),
+            "planned_sl": float(ghost.planned_sl),
+            "planned_tp": float(ghost.planned_tp),
+            "planned_rr": planned_rr,
+            "emotion_tag": ghost.emotion_tag,
+            "hesitation_reason": ghost.hesitation_reason,
+            "status": ghost.status,
+        },
     )

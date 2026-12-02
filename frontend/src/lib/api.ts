@@ -149,9 +149,22 @@ export interface TradeJournalEntry {
   error_category: string;
   error_tags: string[] | null;
   notes_text: string | null;
+  checklist_snapshot?: Record<string, unknown> | null;
   is_completed: boolean;
   completed_via: string | null;
   updated_at: string;
+}
+
+export interface PostExitAnalysisItem {
+  id: string;
+  window_type: string;
+  bars_evaluated: number;
+  hit_tp_after_sl: boolean;
+  max_favorable_after_exit_r: number | null;
+  left_on_table_r: number | null;
+  stop_hunt_distance_atr: number | null;
+  ai_micro_report: string | null;
+  evaluated_at?: string | null;
 }
 
 export interface TradeDetail extends TradeSummary {
@@ -169,10 +182,329 @@ export interface TradeDetail extends TradeSummary {
   atr_entry: string | null;
   atr_exit: string | null;
   stop_to_atr_ratio: string | null;
+  market_regime?: Record<string, unknown> | null;
+  news_proximity?: Record<string, unknown> | null;
+  potential_gap?: Record<string, unknown> | null;
+  post_exit_analyses?: PostExitAnalysisItem[];
   journal_entry: TradeJournalEntry | null;
   interventions: TradeIntervention[];
   media: TradeMediaItem[];
   candle_counts: Record<string, number>;
+}
+
+export interface BacktestStats {
+  total_trades: number;
+  win_count: number;
+  loss_count: number;
+  breakeven_count: number;
+  win_rate_pct: number;
+  buy_count: number;
+  buy_win_rate_pct: number | null;
+  sell_count: number;
+  sell_win_rate_pct: number | null;
+  expectancy_r: number | null;
+  avg_win_r: number | null;
+  avg_loss_r: number | null;
+  avg_rr_planned: number | null;
+  avg_rr_realized: number | null;
+  total_r: number;
+  gross_wins_usd: number;
+  gross_losses_abs_usd: number;
+  net_pnl_usd: number;
+  profit_factor: number | null;
+  profit_factor_infinite: boolean;
+  sharpe_ratio: number | null;
+  sortino_ratio: number | null;
+  sqn: number | null;
+  sqn_rating: string;
+  max_win_streak: number;
+  max_loss_streak: number;
+  current_streak: number;
+  max_drawdown_usd: number;
+  max_drawdown_pct: number;
+  max_drawdown_r: number;
+  avg_holding_win_seconds: number | null;
+  avg_holding_loss_seconds: number | null;
+  disposition_ratio: number | null;
+  disposition_bias_flag: boolean;
+  avg_entry_efficiency_pct: number | null;
+  avg_exit_efficiency_pct: number | null;
+  early_exit_fear_count: number;
+  greed_flag_count: number;
+  choked_stop_count: number;
+  equity_curve: Array<{
+    index: number;
+    trade_id: string;
+    symbol: string;
+    direction: string;
+    close_time: string | null;
+    net_pnl: number;
+    rr_realized: number | null;
+    cumulative_pnl: number;
+    cumulative_equity: number;
+    cumulative_r: number;
+    drawdown_usd: number;
+    drawdown_r: number;
+  }>;
+  hour_heatmap: Array<{ hour: number; trades: number; win_rate_pct: number; total_r: number; net_pnl: number }>;
+  day_of_week_heatmap: Array<{ day_index: number; day: string; trades: number; win_rate_pct: number; total_r: number; net_pnl: number }>;
+  hour_day_matrix: Array<{ day_index: number; day: string; hour: number; trades: number; win_rate_pct: number; total_r: number; net_pnl: number }>;
+  session_breakdown: Array<{ session: string; trades: number; win_rate_pct: number; expectancy_r: number | null; total_r: number; net_pnl: number }>;
+}
+
+export interface RegimeBreakdownItem {
+  regime: string;
+  trades: number;
+  win_rate_pct: number;
+  expectancy_r: number | null;
+  total_r: number;
+  net_pnl: number;
+  avg_adx: number | null;
+  choked_stops: number;
+}
+
+export interface QuantOverviewResponse {
+  starting_balance: number;
+  symbols_available: string[];
+  backtest: BacktestStats;
+  regime_breakdown: RegimeBreakdownItem[];
+  news_vs_normal: {
+    news_days: Record<string, number | null>;
+    normal_days: Record<string, number | null>;
+    delta_win_rate_pct: number;
+    delta_expectancy_r: number | null;
+  };
+}
+
+export interface MfeMaeResponse {
+  trade_count: number;
+  winner_count: number;
+  scatter_points: Array<{
+    trade_id: string;
+    symbol: string;
+    direction: string;
+    status: string;
+    outcome: "WIN" | "LOSS" | "BE";
+    mae_r: number | null;
+    mfe_r: number | null;
+    rr_realized: number | null;
+    net_pnl: number | null;
+  }>;
+  optimal_sl_80th_r: number | null;
+  optimal_sl_90th_r: number | null;
+  optimal_tp_median_r: number | null;
+  optimal_tp_75th_r: number | null;
+  baseline_expectancy_r: number | null;
+  simulated_sl_expectancy_r: number | null;
+  sl_expectancy_uplift_pct: number | null;
+  simulated_tp_expectancy_r: number | null;
+  tp_expectancy_uplift_pct: number | null;
+  sl_recommendation_en: string;
+  sl_recommendation_fa: string;
+  tp_recommendation_en: string;
+  tp_recommendation_fa: string;
+}
+
+export interface PostExitNearMissResponse {
+  stop_hunt_summary: {
+    total_analyzed: number;
+    stop_hunts_detected: number;
+    stop_hunt_rate_pct: number;
+    avg_left_on_table_r: number;
+    total_left_on_table_r: number;
+    items: Array<PostExitAnalysisItem & { trade_id: string; broker_ticket: number; symbol: string; direction: string }>;
+  };
+  near_miss_summary: {
+    total_near_misses: number;
+    would_have_won_count: number;
+    items: Array<{
+      id: string;
+      trade_id: string;
+      broker_ticket: number;
+      symbol: string;
+      direction: string;
+      requested_entry: number;
+      closest_market_price: number | null;
+      distance_points: number | null;
+      distance_to_atr_ratio: number | null;
+      spread_at_closest: number | null;
+      would_have_hit_tp: boolean | null;
+      hypothetical_rr: number | null;
+      tag: string | null;
+      evaluated_at: string | null;
+    }>;
+  };
+}
+
+export interface WhatIfResponse {
+  starting_balance: number;
+  real_curve: BacktestStats["equity_curve"];
+  simulated_curve: BacktestStats["equity_curve"];
+  real_stats: Omit<BacktestStats, "equity_curve">;
+  simulated_stats: Omit<BacktestStats, "equity_curve">;
+  excluded_trade_count: number;
+  modified_trade_count: number;
+  delta: {
+    net_pnl_usd: number | null;
+    total_r: number | null;
+    win_rate_pct: number | null;
+    expectancy_r: number | null;
+    profit_factor: number | null;
+    max_drawdown_usd: number | null;
+    max_drawdown_r: number | null;
+  };
+}
+
+export interface PlaybookChecklistItem {
+  id: string;
+  label: string;
+  weight: number;
+}
+
+export interface PlaybookStats {
+  total_trades: number;
+  closed_trades: number;
+  win_rate_pct: number;
+  expectancy_r: number | null;
+  profit_factor: number | null;
+  total_r: number;
+  net_pnl_usd: number;
+  best_session: string | null;
+  best_regime: string | null;
+  best_symbol: string | null;
+  grade_breakdown: Array<{ grade: string; trades: number; win_rate_pct: number; expectancy_r: number | null }>;
+  regime_breakdown: RegimeBreakdownItem[];
+  best_trades: Array<{ id: string; symbol: string; direction: string; net_pnl: number | null; rr_realized: number | null; setup_grade: string | null }>;
+  worst_trades: Array<{ id: string; symbol: string; direction: string; net_pnl: number | null; rr_realized: number | null; setup_grade: string | null }>;
+}
+
+export interface PlaybookItem {
+  id: string;
+  user_id: string;
+  name: string;
+  style_category: string | null;
+  description: string | null;
+  entry_rules: Record<string, unknown> | unknown[] | null;
+  exit_rules: Record<string, unknown> | unknown[] | null;
+  invalidation_rules: Record<string, unknown> | unknown[] | null;
+  checklist_items: PlaybookChecklistItem[];
+  preferred_sessions: string[];
+  preferred_symbols: string[];
+  allowed_htf_tfs: string[];
+  is_active: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  stats: PlaybookStats | null;
+}
+
+export interface GhostTradeItem {
+  id: string;
+  user_id: string;
+  account_id: string;
+  symbol: string;
+  direction: "BUY" | "SELL";
+  setup_id: string | null;
+  planned_entry: number;
+  planned_sl: number;
+  planned_tp: number;
+  planned_rr: number | null;
+  hesitation_reason: string | null;
+  emotion_tag: string | null;
+  status: string;
+  hypothetical_r: number | null;
+  cost_of_hesitation_usd: number | null;
+  created_at: string | null;
+  resolved_at: string | null;
+}
+
+export interface GhostTradesResponse {
+  items: GhostTradeItem[];
+  summary: {
+    total_count: number;
+    tracking_count: number;
+    won_count: number;
+    lost_count: number;
+    missed_win_rate_pct: number;
+    total_cost_of_hesitation_usd: number;
+    total_hypothetical_r: number;
+  };
+}
+
+export interface EconomicEventItem {
+  id: string;
+  event_time: string;
+  currency: string;
+  impact: "HIGH" | "MEDIUM";
+  title: string;
+  forecast: string | null;
+  previous: string | null;
+  actual: string | null;
+  source: string;
+}
+
+export interface TradeReplayResponse {
+  trade: {
+    id: string;
+    broker_ticket: number;
+    symbol: string;
+    direction: "BUY" | "SELL";
+    status: string;
+    entry_tf: string;
+    open_time: string | null;
+    close_time: string | null;
+    actual_entry_price: number | null;
+    exit_price: number | null;
+    initial_sl: number | null;
+    final_sl: number | null;
+    initial_tp: number | null;
+    final_tp: number | null;
+    net_pnl: number | null;
+    rr_planned: number | null;
+    rr_realized: number | null;
+    rr_max_potential: number | null;
+    mfe_r: number | null;
+    mae_r: number | null;
+    market_regime: Record<string, unknown> | null;
+    news_proximity: Record<string, unknown> | null;
+  };
+  candles: Array<{
+    bar_time: string;
+    time_unix: number;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    tick_volume: number;
+    bar_phase: string;
+    timeframe: string;
+  }>;
+  markers: Array<{
+    type: string;
+    time_unix: number;
+    time_iso: string;
+    price: number | null;
+    label: string;
+    direction?: string;
+    old_sl?: number | null;
+    new_sl?: number | null;
+    rr_realized?: number | null;
+  }>;
+  interventions: Array<{
+    id: string;
+    event_time: string;
+    intervention_type: string;
+    old_sl: number | null;
+    new_sl: number | null;
+    r_at_event: number | null;
+  }>;
+  post_exit_analyses: PostExitAnalysisItem[];
+  media: Array<{ id: string; media_type: string; timeframe: string | null; signed_url: string | null; captured_at: string }>;
+  journal: {
+    setup_id: string | null;
+    setup_grade: string | null;
+    htf_bias: string | null;
+    notes_text: string | null;
+  };
 }
 
 export interface NotificationPrefs {
@@ -364,20 +696,127 @@ export const apiClient = {
     return apiRequest<TradeSummary[]>(`/trades${qs ? `?${qs}` : ""}`);
   },
   getTradeDetail: (tradeId: string) => apiRequest<TradeDetail>(`/trades/${tradeId}`),
+  getTradeReplay: (tradeId: string) => apiRequest<TradeReplayResponse>(`/trades/${tradeId}/replay`),
   patchTradeJournal: (
     tradeId: string,
     payload: {
+      setup_id?: string | null;
+      setup_grade?: "A+" | "A" | "B" | "C" | null;
       htf_bias?: "BULLISH" | "BEARISH" | "NEUTRAL" | null;
       confidence_pct?: number | null;
       emotion_before?: string[] | null;
+      emotion_during?: string[] | null;
+      emotion_after?: string[] | null;
+      error_category?: "NONE" | "SYSTEMIC_STOP" | "HUMAN_ERROR" | null;
+      error_tags?: string[] | null;
       sl_reason?: string | null;
       tp_reason?: string | null;
       notes_text?: string | null;
+      checklist_snapshot?: Record<string, unknown> | null;
       completed_via?: "WEB" | "TELEGRAM" | "MT_PANEL" | "ANDROID";
     },
   ) =>
     apiRequest<TradeJournalEntry>(`/trades/${tradeId}/journal`, {
       method: "PATCH",
       body: JSON.stringify({ ...payload, completed_via: payload.completed_via || "WEB" }),
+    }),
+  getQuantOverview: (params: Record<string, string | boolean | undefined>) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "" && v !== "ALL") sp.set(k, String(v));
+    });
+    const qs = sp.toString();
+    return apiRequest<QuantOverviewResponse>(`/quant/overview${qs ? `?${qs}` : ""}`);
+  },
+  getQuantMfeMae: (params: Record<string, string | boolean | undefined>) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "" && v !== "ALL") sp.set(k, String(v));
+    });
+    const qs = sp.toString();
+    return apiRequest<MfeMaeResponse>(`/quant/mfe-mae${qs ? `?${qs}` : ""}`);
+  },
+  getQuantPostExitNearMiss: (params: Record<string, string | undefined>) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "" && v !== "ALL") sp.set(k, String(v));
+    });
+    const qs = sp.toString();
+    return apiRequest<PostExitNearMissResponse>(`/quant/post-exit-and-near-miss${qs ? `?${qs}` : ""}`);
+  },
+  runWhatIf: (payload: {
+    account_id?: string | null;
+    symbol?: string | null;
+    set_and_forget?: boolean;
+    exclude_revenge_tilt?: boolean;
+    exclude_symbols?: string[];
+    exclude_sessions?: string[];
+    exclude_news_trades?: boolean;
+    fixed_risk_pct?: number | null;
+  }) =>
+    apiRequest<WhatIfResponse>("/quant/what-if", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listPlaybooks: (activeOnly = true) =>
+    apiRequest<{ items: PlaybookItem[]; total: number }>(`/playbooks?active_only=${activeOnly}`),
+  createPlaybook: (payload: {
+    name: string;
+    style_category?: string | null;
+    description?: string | null;
+    entry_rules?: Record<string, unknown> | unknown[] | null;
+    exit_rules?: Record<string, unknown> | unknown[] | null;
+    invalidation_rules?: Record<string, unknown> | unknown[] | null;
+    checklist_items?: PlaybookChecklistItem[];
+    preferred_sessions?: string[];
+    preferred_symbols?: string[];
+    allowed_htf_tfs?: string[];
+  }) =>
+    apiRequest<PlaybookItem>("/playbooks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updatePlaybook: (id: string, payload: Partial<PlaybookItem>) =>
+    apiRequest<PlaybookItem>(`/playbooks/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deletePlaybook: (id: string) =>
+    apiRequest<{ id: string; is_active: boolean; deleted: boolean }>(`/playbooks/${id}`, {
+      method: "DELETE",
+    }),
+  listGhostTrades: (status?: string) => {
+    const qs = status && status !== "ALL" ? `?status=${encodeURIComponent(status)}` : "";
+    return apiRequest<GhostTradesResponse>(`/ghost-trades${qs}`);
+  },
+  createGhostTrade: (payload: {
+    symbol: string;
+    direction: "BUY" | "SELL";
+    planned_entry: number;
+    planned_sl: number;
+    planned_tp: number;
+    hesitation_reason?: string;
+    emotion_tag?: string;
+  }) =>
+    apiRequest<GhostTradeItem>("/ghost-trades", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  resolveGhostTrade: (id: string, payload: { status: "WON" | "LOST" | "EXPIRED"; hypothetical_r?: number }) =>
+    apiRequest<GhostTradeItem>(`/ghost-trades/${id}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listCalendarEvents: (params: Record<string, string | undefined>) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "" && v !== "ALL") sp.set(k, v);
+    });
+    const qs = sp.toString();
+    return apiRequest<{ items: EconomicEventItem[]; total: number }>(`/calendar/events${qs ? `?${qs}` : ""}`);
+  },
+  syncCalendar: () =>
+    apiRequest<{ synced_count: number; skipped_low_impact: number; feed_errors: string[] }>("/calendar/sync", {
+      method: "POST",
     }),
 };

@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import base64
 from datetime import datetime, timezone
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
@@ -10,7 +13,8 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import get_current_user, get_db, get_journal_actor, get_redis
 from app.core.redis import RedisManager
 from app.core.responses import AppError, api_success
-from app.models.trading import Trade, TradeCandle, TradeJournalEntry
+from app.models.analytics import Playbook
+from app.models.trading import PostExitAnalysis, Trade, TradeCandle, TradeJournalEntry
 from app.models.user import User
 from app.schemas.trades import (
     TradeDetailOut,
@@ -20,8 +24,66 @@ from app.schemas.trades import (
     TradeMediaOut,
     TradeSummaryOut,
 )
+from app.services.quant_engine import compute_r_gap_diagnostics, to_float
 from app.services.storage import SupabaseStorageClient, storage_client
 from app.services.trade_ingest import ensure_utc
+
+
+def _compute_setup_grade(
+    checklist_snapshot: dict[str, Any] | None,
+    playbook_items: list[Any] | None,
+) -> str | None:
+    if not checklist_snapshot:
+        return None
+
+    checked_ids_raw = checklist_snapshot.get("checked_ids")
+    checked_id_set = (
+        {str(x) for x in checked_ids_raw}
+        if isinstance(checked_ids_raw, list)
+        else set()
+    )
+
+    if playbook_items:
+        total_weight = 0.0
+        checked_weight = 0.0
+        for idx, item in enumerate(playbook_items, start=1):
+            if isinstance(item, dict):
+                key = str(item.get("id") or item.get("key") or f"item_{idx}")
+                label = str(item.get("label") or key)
+                weight = float(to_float(item.get("weight")) or 1.0)
+            else:
+                key = f"item_{idx}"
+                label = str(item)
+                weight = 1.0
+            total_weight += weight
+            is_checked = bool(
+                checklist_snapshot.get(key)
+                or checklist_snapshot.get(label)
+                or (key in checked_id_set)
+                or (label in checked_id_set)
+            )
+            if is_checked:
+                checked_weight += weight
+        if total_weight <= 0:
+            return None
+        pct = (checked_weight / total_weight) * 100.0
+    else:
+        bool_vals = [
+            v
+            for k, v in checklist_snapshot.items()
+            if k != "checked_ids" and isinstance(v, (bool, int, float))
+        ]
+        if not bool_vals:
+            return None
+        pct = (sum(1 for v in bool_vals if bool(v)) / len(bool_vals)) * 100.0
+
+    if pct >= 90.0:
+        return "A+"
+    if pct >= 75.0:
+        return "A"
+    if pct >= 50.0:
+        return "B"
+    return "C"
 
 router = APIRouter(prefix="/trades", tags=["Trades & Journal"])
 
@@ -182,6 +244,28 @@ async def get_trade_detail(
     )
     candle_counts = {phase: int(cnt) for phase, cnt in (await db.execute(candle_stmt)).all()}
 
+    pe_rows = (
+        await db.execute(
+            select(PostExitAnalysis)
+            .where(PostExitAnalysis.trade_id == trade.id)
+            .order_by(PostExitAnalysis.evaluated_at.desc())
+        )
+    ).scalars().all()
+    post_exit_out = [
+        {
+            "id": str(pe.id),
+            "window_type": pe.window_type,
+            "bars_evaluated": pe.bars_evaluated,
+            "hit_tp_after_sl": pe.hit_tp_after_sl,
+            "max_favorable_after_exit_r": to_float(pe.max_favorable_after_exit_r),
+            "left_on_table_r": to_float(pe.left_on_table_r),
+            "stop_hunt_distance_atr": to_float(pe.stop_hunt_distance_atr),
+            "ai_micro_report": pe.ai_micro_report,
+            "evaluated_at": ensure_utc(pe.evaluated_at).isoformat() if pe.evaluated_at else None,
+        }
+        for pe in pe_rows
+    ]
+
     media_out = []
     for m in sorted(trade.media, key=lambda x: x.captured_at):
         signed_url = await storage.create_signed_url(m.storage_path)
@@ -231,6 +315,7 @@ async def get_trade_detail(
             error_category=je.error_category,
             error_tags=je.error_tags,
             notes_text=je.notes_text,
+            checklist_snapshot=je.checklist_snapshot,
             is_completed=je.is_completed,
             completed_via=je.completed_via,
             updated_at=je.updated_at,
@@ -285,6 +370,10 @@ async def get_trade_detail(
         atr_entry=trade.atr_entry,
         atr_exit=trade.atr_exit,
         stop_to_atr_ratio=trade.stop_to_atr_ratio,
+        market_regime=trade.market_regime,
+        news_proximity=trade.news_proximity,
+        potential_gap=compute_r_gap_diagnostics(trade),
+        post_exit_analyses=post_exit_out,
         journal_entry=journal_out,
         interventions=interventions_out,
         media=media_out,
@@ -335,9 +424,21 @@ async def patch_trade_journal(
         "error_category",
         "error_tags",
         "notes_text",
+        "checklist_snapshot",
     ):
         if field in fields_set:
             setattr(journal, field, getattr(body, field))
+
+    if "checklist_snapshot" in fields_set and body.checklist_snapshot is not None:
+        pb: Playbook | None = None
+        if journal.setup_id is not None:
+            pb = await db.get(Playbook, journal.setup_id)
+        auto_grade = _compute_setup_grade(
+            body.checklist_snapshot,
+            pb.checklist_items if pb else None,
+        )
+        if auto_grade is not None and body.setup_grade is None:
+            journal.setup_grade = auto_grade
 
     if journal.htf_bias is not None:
         if journal.htf_bias == "BULLISH":
@@ -359,6 +460,7 @@ async def patch_trade_journal(
             bool(journal.notes_text),
             bool(journal.sl_reason),
             bool(journal.tp_reason),
+            bool(journal.checklist_snapshot),
         ]
     )
     now = datetime.now(timezone.utc)
@@ -374,6 +476,9 @@ async def patch_trade_journal(
         "telegram_id": actor.telegram_id,
         "symbol": trade.symbol,
         "direction": trade.direction,
+        "setup_id": str(journal.setup_id) if journal.setup_id else None,
+        "setup_grade": journal.setup_grade,
+        "checklist_snapshot": journal.checklist_snapshot,
         "htf_bias": journal.htf_bias,
         "htf_aligned": journal.htf_aligned,
         "confidence_pct": journal.confidence_pct,
@@ -404,8 +509,219 @@ async def patch_trade_journal(
             error_category=journal.error_category,
             error_tags=journal.error_tags,
             notes_text=journal.notes_text,
+            checklist_snapshot=journal.checklist_snapshot,
             is_completed=journal.is_completed,
             completed_via=journal.completed_via,
             updated_at=journal.updated_at,
         ).model_dump(mode="json")
+    )
+
+
+@router.get("/{trade_id}/replay")
+async def get_trade_replay(
+    trade_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    storage: SupabaseStorageClient = Depends(get_storage),
+):
+    stmt = (
+        select(Trade)
+        .options(
+            selectinload(Trade.journal_entry),
+            selectinload(Trade.interventions),
+            selectinload(Trade.media),
+            selectinload(Trade.candles),
+        )
+        .where(Trade.id == trade_id, Trade.user_id == current_user.id)
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+    if trade is None:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message="Trade not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    pe_rows = (
+        await db.execute(
+            select(PostExitAnalysis)
+            .where(PostExitAnalysis.trade_id == trade.id)
+            .order_by(PostExitAnalysis.evaluated_at.desc())
+        )
+    ).scalars().all()
+
+    target_tf = trade.entry_tf or (trade.candles[0].timeframe if trade.candles else "M15")
+    matching_tf = [c for c in trade.candles if c.timeframe == target_tf]
+    chosen_candles = matching_tf if matching_tf else list(trade.candles)
+
+    phase_priority = {
+        "PRE_ENTRY": 1,
+        "IN_TRADE": 2,
+        "POST_EXIT": 3,
+        "POST_EXIT_FIXED_30M": 4,
+        "POST_EXIT_ADAPTIVE_BARS": 5,
+    }
+    dedup_by_ts: dict[int, TradeCandle] = {}
+    for bar in sorted(
+        chosen_candles,
+        key=lambda c: (ensure_utc(c.bar_time), phase_priority.get(c.bar_phase, 0)),
+    ):
+        ts_sec = int(ensure_utc(bar.bar_time).timestamp())
+        dedup_by_ts[ts_sec] = bar
+
+    candles_out = [
+        {
+            "bar_time": ensure_utc(c.bar_time).isoformat(),
+            "time_unix": ts_sec,
+            "open": float(c.open),
+            "high": float(c.high),
+            "low": float(c.low),
+            "close": float(c.close),
+            "tick_volume": int(c.tick_volume),
+            "bar_phase": c.bar_phase,
+            "timeframe": c.timeframe,
+        }
+        for ts_sec, c in sorted(dedup_by_ts.items(), key=lambda kv: kv[0])
+    ]
+
+    markers: list[dict[str, Any]] = []
+    if trade.open_time is not None:
+        markers.append(
+            {
+                "type": "ENTRY",
+                "time_unix": int(ensure_utc(trade.open_time).timestamp()),
+                "time_iso": ensure_utc(trade.open_time).isoformat(),
+                "price": to_float(trade.actual_entry_price),
+                "label": f"{trade.direction} ENTRY",
+                "direction": trade.direction,
+            }
+        )
+    for iv in sorted(trade.interventions, key=lambda x: ensure_utc(x.event_time)):
+        markers.append(
+            {
+                "type": iv.intervention_type,
+                "time_unix": int(ensure_utc(iv.event_time).timestamp()),
+                "time_iso": ensure_utc(iv.event_time).isoformat(),
+                "price": to_float(iv.price_at_event) or to_float(iv.new_sl) or to_float(iv.new_tp),
+                "label": iv.intervention_type,
+                "old_sl": to_float(iv.old_sl),
+                "new_sl": to_float(iv.new_sl),
+                "r_at_event": to_float(iv.r_at_event),
+            }
+        )
+    if trade.close_time is not None:
+        markers.append(
+            {
+                "type": "EXIT",
+                "time_unix": int(ensure_utc(trade.close_time).timestamp()),
+                "time_iso": ensure_utc(trade.close_time).isoformat(),
+                "price": to_float(trade.exit_price),
+                "label": f"EXIT ({to_float(trade.rr_realized) or 0:+.2f}R)",
+                "rr_realized": to_float(trade.rr_realized),
+                "net_pnl": to_float(trade.net_pnl),
+            }
+        )
+    if isinstance(trade.news_proximity, dict) and trade.news_proximity.get("is_news_trade"):
+        ev_iso = trade.news_proximity.get("nearest_event_time")
+        if ev_iso:
+            try:
+                ev_dt = ensure_utc(datetime.fromisoformat(str(ev_iso).replace("Z", "+00:00")))
+                markers.append(
+                    {
+                        "type": "NEWS",
+                        "time_unix": int(ev_dt.timestamp()),
+                        "time_iso": ev_dt.isoformat(),
+                        "price": to_float(trade.actual_entry_price),
+                        "label": f"{trade.news_proximity.get('nearest_event_currency', '')} NEWS: {trade.news_proximity.get('nearest_event_title', '')}",
+                    }
+                )
+            except ValueError:
+                pass
+
+    media_out = []
+    for m in sorted(trade.media, key=lambda x: ensure_utc(x.captured_at)):
+        signed_url = await storage.create_signed_url(m.storage_path)
+        media_out.append(
+            {
+                "id": str(m.id),
+                "media_type": m.media_type,
+                "timeframe": m.timeframe,
+                "signed_url": signed_url,
+                "captured_at": ensure_utc(m.captured_at).isoformat(),
+            }
+        )
+
+    je = trade.journal_entry
+    return api_success(
+        {
+            "trade": {
+                "id": str(trade.id),
+                "broker_ticket": trade.broker_ticket,
+                "symbol": trade.symbol,
+                "direction": trade.direction,
+                "status": trade.status,
+                "entry_tf": target_tf,
+                "analysis_tf": trade.analysis_tf,
+                "session": trade.session,
+                "open_time": ensure_utc(trade.open_time).isoformat() if trade.open_time else None,
+                "close_time": ensure_utc(trade.close_time).isoformat() if trade.close_time else None,
+                "actual_entry_price": to_float(trade.actual_entry_price),
+                "exit_price": to_float(trade.exit_price),
+                "initial_sl": to_float(trade.initial_sl),
+                "final_sl": to_float(trade.final_sl),
+                "initial_tp": to_float(trade.initial_tp),
+                "final_tp": to_float(trade.final_tp),
+                "net_pnl": to_float(trade.net_pnl),
+                "rr_planned": to_float(trade.rr_planned),
+                "rr_realized": to_float(trade.rr_realized),
+                "rr_max_potential": to_float(trade.rr_max_potential),
+                "mfe_r": to_float(trade.mfe_r),
+                "mae_r": to_float(trade.mae_r),
+                "atr_entry": to_float(trade.atr_entry),
+                "stop_to_atr_ratio": to_float(trade.stop_to_atr_ratio),
+                "market_regime": trade.market_regime,
+                "news_proximity": trade.news_proximity,
+                "potential_gap": compute_r_gap_diagnostics(trade),
+            },
+            "candles": candles_out,
+            "markers": sorted(markers, key=lambda m: m["time_unix"]),
+            "interventions": [
+                {
+                    "id": str(iv.id),
+                    "event_time": ensure_utc(iv.event_time).isoformat(),
+                    "intervention_type": iv.intervention_type,
+                    "old_sl": to_float(iv.old_sl),
+                    "new_sl": to_float(iv.new_sl),
+                    "old_tp": to_float(iv.old_tp),
+                    "new_tp": to_float(iv.new_tp),
+                    "closed_volume": to_float(iv.closed_volume),
+                    "price_at_event": to_float(iv.price_at_event),
+                    "r_at_event": to_float(iv.r_at_event),
+                }
+                for iv in sorted(trade.interventions, key=lambda x: ensure_utc(x.event_time))
+            ],
+            "post_exit_analyses": [
+                {
+                    "id": str(pe.id),
+                    "window_type": pe.window_type,
+                    "bars_evaluated": pe.bars_evaluated,
+                    "hit_tp_after_sl": pe.hit_tp_after_sl,
+                    "max_favorable_after_exit_r": to_float(pe.max_favorable_after_exit_r),
+                    "left_on_table_r": to_float(pe.left_on_table_r),
+                    "stop_hunt_distance_atr": to_float(pe.stop_hunt_distance_atr),
+                    "ai_micro_report": pe.ai_micro_report,
+                }
+                for pe in pe_rows
+            ],
+            "media": media_out,
+            "journal": {
+                "setup_id": str(je.setup_id) if je and je.setup_id else None,
+                "setup_grade": je.setup_grade if je else None,
+                "htf_bias": je.htf_bias if je else None,
+                "htf_aligned": je.htf_aligned if je else None,
+                "notes_text": je.notes_text if je else None,
+                "ai_vision_audit": je.ai_vision_audit if je else None,
+                "checklist_snapshot": je.checklist_snapshot if je else None,
+            },
+        }
     )
