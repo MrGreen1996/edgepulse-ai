@@ -6,14 +6,32 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Invoke-Nssm {
+    param([string[]]$Arguments)
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $global:LASTEXITCODE = 0
+    try {
+        & $NssmPath @Arguments
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    if ($code -ne 0) {
+        throw "nssm $($Arguments -join ' ') failed with exit code $code"
+    }
+    $global:LASTEXITCODE = 0
+}
+
 if (-not (Test-Path $LogsDir)) {
     New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
 }
 
 $venvPy = Join-Path $DeployDir ".venv\Scripts\python.exe"
-$npmCmd = (Get-Command npm.cmd -ErrorAction SilentlyContinue).Source
-if (-not $npmCmd) {
-    $npmCmd = "C:\Program Files\nodejs\npm.cmd"
+$nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
+$nodeExe = if ($nodeCmd) { $nodeCmd.Source } else { "C:\Program Files\nodejs\node.exe" }
+if (-not (Test-Path $nodeExe)) {
+    throw "node.exe not found at $nodeExe"
 }
 
 $services = @(
@@ -23,6 +41,7 @@ $services = @(
         App     = $venvPy
         Args    = "-m uvicorn app.main:app --host 127.0.0.1 --port 8020"
         Dir     = (Join-Path $DeployDir "backend")
+        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1")
     },
     @{
         Name    = "EdgePulse-Worker"
@@ -30,6 +49,7 @@ $services = @(
         App     = $venvPy
         Args    = "-m arq app.workers.arq_worker.WorkerSettings"
         Dir     = (Join-Path $DeployDir "backend")
+        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1")
     },
     @{
         Name    = "EdgePulse-TelegramBot"
@@ -37,13 +57,15 @@ $services = @(
         App     = $venvPy
         Args    = "-m bot.main"
         Dir     = (Join-Path $DeployDir "telegram-bot")
+        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1")
     },
     @{
         Name    = "EdgePulse-Web"
         Display = "EdgePulse AI Next.js 15 Frontend (3020)"
-        App     = $npmCmd
-        Args    = "run start -- -H 127.0.0.1 -p 3020"
+        App     = $nodeExe
+        Args    = "node_modules\next\dist\bin\next start -H 127.0.0.1 -p 3020"
         Dir     = (Join-Path $DeployDir "frontend")
+        Env     = @("NODE_ENV=production", "PORT=3020")
     }
 )
 
@@ -52,27 +74,26 @@ foreach ($svc in $services) {
     $existing = Get-Service -Name $svcName -ErrorAction SilentlyContinue
     if (-not $existing) {
         Write-Host "Installing NSSM service: $svcName"
-        & $NssmPath install $svcName $svc.App $svc.Args
-        if ($LASTEXITCODE -ne 0) { throw "Failed to install service $svcName" }
+        Invoke-Nssm -Arguments @("install", $svcName, $svc.App, $svc.Args)
     } else {
         Write-Host "Updating existing NSSM service: $svcName"
-        & $NssmPath set $svcName Application $svc.App
-        & $NssmPath set $svcName AppParameters $svc.Args
+        Invoke-Nssm -Arguments @("set", $svcName, "Application", $svc.App)
+        Invoke-Nssm -Arguments @("set", $svcName, "AppParameters", $svc.Args)
     }
 
     $outLog = Join-Path $LogsDir "$svcName.out.log"
     $errLog = Join-Path $LogsDir "$svcName.err.log"
 
-    & $NssmPath set $svcName DisplayName $svc.Display
-    & $NssmPath set $svcName AppDirectory $svc.Dir
-    & $NssmPath set $svcName Start SERVICE_AUTO_START
-    & $NssmPath set $svcName AppRestartDelay 3000
-    & $NssmPath set $svcName AppStdout $outLog
-    & $NssmPath set $svcName AppStderr $errLog
-    & $NssmPath set $svcName AppRotateFiles 1
-    & $NssmPath set $svcName AppRotateOnline 1
-    & $NssmPath set $svcName AppRotateBytes 10485760
-    & $NssmPath set $svcName AppEnvironmentExtra "PYTHONUNBUFFERED=1" "PYTHONUTF8=1"
+    Invoke-Nssm -Arguments @("set", $svcName, "DisplayName", $svc.Display)
+    Invoke-Nssm -Arguments @("set", $svcName, "AppDirectory", $svc.Dir)
+    Invoke-Nssm -Arguments @("set", $svcName, "Start", "SERVICE_AUTO_START")
+    Invoke-Nssm -Arguments @("set", $svcName, "AppRestartDelay", "3000")
+    Invoke-Nssm -Arguments @("set", $svcName, "AppStdout", $outLog)
+    Invoke-Nssm -Arguments @("set", $svcName, "AppStderr", $errLog)
+    Invoke-Nssm -Arguments @("set", $svcName, "AppRotateFiles", "1")
+    Invoke-Nssm -Arguments @("set", $svcName, "AppRotateOnline", "1")
+    Invoke-Nssm -Arguments @("set", $svcName, "AppRotateBytes", "10485760")
+    Invoke-Nssm -Arguments (@("set", $svcName, "AppEnvironmentExtra") + $svc.Env)
 }
 
-Write-Host "All 4 EdgePulse NSSM services configured with 10MB log rotation."
+Write-Host "All 4 EdgePulse NSSM services configured cleanly with 10MB log rotation."

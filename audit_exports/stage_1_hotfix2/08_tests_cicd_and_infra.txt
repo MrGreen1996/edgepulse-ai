@@ -1,0 +1,2020 @@
+===== FILE: .github/workflows/deploy-windows-vps.yml =====
+name: Deploy EdgePulse AI to Windows VPS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: edgepulse-windows-deploy
+  cancel-in-progress: false
+
+jobs:
+  test-build-and-deploy:
+    runs-on: [self-hosted, windows-vps, edgepulse]
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PATH for Git & PostgreSQL tools
+        run: |
+          "C:\Program Files\Git\cmd" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Program Files\PostgreSQL\16\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Gate 1 - Backend & Bot Automated Tests (pytest)
+        run: |
+          $ErrorActionPreference = "Continue"
+          $ciVenv = Join-Path $env:RUNNER_TEMP "edgepulse-ci-venv"
+          if (-not (Test-Path $ciVenv)) {
+            python -m venv $ciVenv
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $py = Join-Path $ciVenv "Scripts\python.exe"
+          $pip = Join-Path $ciVenv "Scripts\pip.exe"
+          & $pip install --no-cache-dir -r backend\requirements.txt -r telegram-bot\requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:APP_ENV = "test"
+          $env:DATABASE_URL = "sqlite+aiosqlite:///:memory:"
+          $env:DATABASE_URL_SYNC = "sqlite:///:memory:"
+          $env:REDIS_URL = "redis://127.0.0.1:6379/0"
+          $env:JWT_SECRET_KEY = "ci-test-jwt-secret-key-at-least-32-chars"
+          $env:EA_TOKEN_PEPPER = "ci-test-ea-token-pepper-at-least-32-chars"
+          $env:TELEGRAM_BOT_TOKEN = "123456:CI-TEST-BOT-TOKEN"
+
+          Push-Location backend
+          try {
+            & $py -m pytest -v --tb=short
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Gate 2 - Frontend Typecheck & Production Build
+        run: |
+          $ErrorActionPreference = "Continue"
+          $prodEnv = "C:\Apps\EdgePulse\.env"
+          if (Test-Path $prodEnv) {
+            Get-Content $prodEnv | ForEach-Object {
+              $line = $_.Trim()
+              if ($line -and -not $line.StartsWith("#") -and $line.Contains("=")) {
+                $parts = $line.Split("=", 2)
+                if ($parts[0].StartsWith("NEXT_PUBLIC_")) {
+                  [Environment]::SetEnvironmentVariable($parts[0].Trim(), $parts[1].Trim(), "Process")
+                }
+              }
+            }
+          }
+
+          Push-Location frontend
+          try {
+            npm ci
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npx tsc --noEmit
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm run build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Deploy to C:\Apps\EdgePulse & Restart NSSM Services
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "$env:GITHUB_WORKSPACE\infra\windows\deploy.ps1" `
+            -SourceDir "$env:GITHUB_WORKSPACE" `
+            -DeployDir "C:\Apps\EdgePulse" `
+            -BackupDir "C:\Backups\EdgePulse" `
+            -LogsDir "C:\Logs\EdgePulse" `
+            -CommitSha "$env:GITHUB_SHA"
+
+      - name: Disk Hygiene - Clean Workspace Next.js Cache
+        if: always()
+        run: |
+          $wsNextCache = Join-Path $env:GITHUB_WORKSPACE "frontend\.next\cache"
+          if (Test-Path $wsNextCache) {
+            Remove-Item -Recurse -Force $wsNextCache -ErrorAction SilentlyContinue
+          }
+
+===== FILE: backend/tests/conftest.py =====
+from __future__ import annotations
+
+import builtins
+import os
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+# Force isolated test configuration before importing app modules
+os.environ["APP_ENV"] = "test"
+os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
+os.environ["DATABASE_URL_SYNC"] = "sqlite:///:memory:"
+os.environ["REDIS_URL"] = "redis://127.0.0.1:6379/0"
+os.environ["JWT_SECRET_KEY"] = "test-jwt-secret-key-for-edgepulse-unit-tests-64chars"
+os.environ["EA_TOKEN_PEPPER"] = "test-ea-token-pepper-for-edgepulse-unit-tests-64chars"
+os.environ["TELEGRAM_BOT_TOKEN"] = "123456789:TEST_TELEGRAM_BOT_TOKEN_FOR_HMAC"
+os.environ["SUPABASE_URL"] = "https://example.supabase.co"
+os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "test-service-role-key"
+os.environ["SUPABASE_STORAGE_BUCKET"] = "edgepulse-media"
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = BACKEND_DIR.parent
+BOT_DIR = REPO_ROOT / "telegram-bot"
+for p in (str(BACKEND_DIR), str(BOT_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from app.core.config import get_settings
+from app.core.db import get_db
+from app.core.redis import RedisManager, redis_manager
+from app.core.security import derive_internal_bot_secret
+from app.main import create_app
+from app.models import Base
+from app.api.deps import get_redis
+from app.api.v1.ea import get_storage as ea_get_storage
+from app.api.v1.trades import get_storage as trades_get_storage
+
+get_settings.cache_clear()
+
+
+class FakePubSub:
+    def __init__(self) -> None:
+        self.channels: builtins.set[str] = set()
+
+    async def subscribe(self, *channels: str) -> None:
+        self.channels.update(channels)
+
+    async def unsubscribe(self, *channels: str) -> None:
+        for ch in channels:
+            self.channels.discard(ch)
+
+    async def get_message(self, ignore_subscribe_messages: bool = True, timeout: float = 1.0) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        self.channels.clear()
+
+
+class FakeAsyncRedis:
+    """In-memory deterministic Redis double for isolated test execution."""
+
+    def __init__(self) -> None:
+        self.kv: dict[str, str] = {}
+        self.sets: dict[str, builtins.set[str]] = defaultdict(set)
+        self.published: list[tuple[str, str]] = []
+
+    async def ping(self) -> bool:
+        return True
+
+    async def get(self, key: str) -> str | None:
+        return self.kv.get(key)
+
+    async def set(self, key: str, value: Any, ex: int | None = None) -> bool:
+        self.kv[key] = str(value)
+        return True
+
+    async def incr(self, key: str) -> int:
+        val = int(self.kv.get(key, "0")) + 1
+        self.kv[key] = str(val)
+        return val
+
+    async def expire(self, key: str, seconds: int) -> bool:
+        return True
+
+    async def sadd(self, key: str, *values: str) -> int:
+        before = len(self.sets[key])
+        self.sets[key].update(values)
+        return len(self.sets[key]) - before
+
+    async def smembers(self, key: str) -> builtins.set[str]:
+        return set(self.sets.get(key, set()))
+
+    async def publish(self, channel: str, message: str) -> int:
+        self.published.append((channel, message))
+        return 1
+
+    def pubsub(self) -> FakePubSub:
+        return FakePubSub()
+
+    async def aclose(self) -> None:
+        return None
+
+
+class FakeStorageClient:
+    is_configured = True
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    async def upload_bytes(
+        self,
+        object_path: str,
+        data: bytes,
+        content_type: str = "image/png",
+        upsert: bool = True,
+    ) -> dict[str, Any]:
+        self.objects[object_path] = data
+        return {"Key": f"edgepulse-media/{object_path}"}
+
+    async def create_signed_url(
+        self,
+        object_path: str,
+        expires_in: int | None = None,
+    ) -> str | None:
+        return f"https://example.supabase.co/storage/v1/object/sign/edgepulse-media/{object_path}?token=signed"
+
+    async def delete_object(self, object_path: str) -> bool:
+        self.objects.pop(object_path, None)
+        return True
+
+
+@pytest.fixture
+async def db_session():
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    async with session_factory() as session:
+        yield session
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+    await engine.dispose()
+
+
+@pytest.fixture
+def fake_redis() -> FakeAsyncRedis:
+    return FakeAsyncRedis()
+
+
+@pytest.fixture
+def fake_storage() -> FakeStorageClient:
+    return FakeStorageClient()
+
+
+@pytest.fixture
+async def test_app(db_session: AsyncSession, fake_redis: FakeAsyncRedis, fake_storage: FakeStorageClient):
+    app = create_app()
+    test_redis_mgr = RedisManager(get_settings())
+    test_redis_mgr.set_client_for_testing(fake_redis)
+    redis_manager.set_client_for_testing(fake_redis)
+
+    async def override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_redis] = lambda: test_redis_mgr
+    app.dependency_overrides[ea_get_storage] = lambda: fake_storage
+    app.dependency_overrides[trades_get_storage] = lambda: fake_storage
+
+    yield app
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture
+async def async_client(test_app):
+    transport = httpx.ASGITransport(app=test_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        yield client
+
+
+@pytest.fixture
+def internal_secret() -> str:
+    cfg = get_settings()
+    return derive_internal_bot_secret(cfg.TELEGRAM_BOT_TOKEN, cfg.EA_TOKEN_PEPPER)
+
+
+async def register_sample_user(
+    async_client: httpx.AsyncClient,
+    internal_secret: str,
+    telegram_id: int = 555000111,
+    phone_number: str = "+989121112233",
+    username_hint: str = "alitrader",
+) -> dict[str, Any]:
+    resp = await async_client.post(
+        "/api/v1/internal/telegram/register-contact",
+        headers={"X-Internal-Secret": internal_secret},
+        json={
+            "telegram_id": telegram_id,
+            "contact_user_id": telegram_id,
+            "phone_number": phone_number,
+            "full_name": "Ali Trader",
+            "telegram_username": username_hint,
+            "locale": "fa",
+        },
+    )
+    assert resp.status_code in (200, 201), resp.text
+    return resp.json()["data"]
+
+===== FILE: backend/tests/test_auth_and_security.py =====
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
+
+import httpx
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.core.security import hash_password, hash_token, verify_password
+from app.models.user import AuthToken, User
+from tests.conftest import register_sample_user
+
+
+def _build_telegram_init_data(bot_token: str, telegram_id: int, auth_date: int | None = None) -> str:
+    ts = auth_date or int(datetime.now(timezone.utc).timestamp())
+    user_json = json.dumps({"id": telegram_id, "first_name": "Ali", "username": "alitrader"})
+    params = {
+        "auth_date": str(ts),
+        "query_id": "AAEAAAE",
+        "user": user_json,
+    }
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    sig = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    params["hash"] = sig
+    return urlencode(params)
+
+
+@pytest.mark.asyncio
+async def test_argon2id_password_hashing():
+    pw_hash = hash_password("EdgePulse!2026")
+    assert pw_hash.startswith("$argon2id$")
+    assert verify_password("EdgePulse!2026", pw_hash) is True
+    assert verify_password("WrongPassword", pw_hash) is False
+
+
+@pytest.mark.asyncio
+async def test_login_and_refresh_token_rotation_and_reuse_detection(
+    async_client: httpx.AsyncClient,
+    internal_secret: str,
+):
+    reg = await register_sample_user(async_client, internal_secret)
+
+    # Login by username
+    login_resp = await async_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": reg["username"], "password": reg["temporary_password"]},
+    )
+    assert login_resp.status_code == 200
+    body = login_resp.json()
+    assert body["success"] is True
+    refresh_1 = body["data"]["refresh_token"]
+
+    # Login by phone number
+    phone_login = await async_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": reg["phone_number"], "password": reg["temporary_password"]},
+    )
+    assert phone_login.status_code == 200
+
+    # Refresh token rotation succeeds once
+    ref_resp = await async_client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_1},
+    )
+    assert ref_resp.status_code == 200
+    refresh_2 = ref_resp.json()["data"]["refresh_token"]
+    assert refresh_2 != refresh_1
+
+    # Reusing already-rotated refresh_1 triggers reuse detection and revokes refresh_2
+    reused_resp = await async_client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_1},
+    )
+    assert reused_resp.status_code == 401
+    assert reused_resp.json()["error"]["code"] == "REFRESH_TOKEN_REUSED"
+
+    revoked_resp = await async_client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_2},
+    )
+    assert revoked_resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_magic_login_single_use_and_expiry(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    internal_secret: str,
+):
+    reg = await register_sample_user(async_client, internal_secret, telegram_id=777111222, phone_number="+989129998877")
+    magic_token = reg["magic_login_url"].split("token=")[1]
+
+    # Valid single-use magic login
+    r1 = await async_client.post("/api/v1/auth/magic-login", json={"token": magic_token})
+    assert r1.status_code == 200
+    assert r1.json()["data"]["access_token"]
+
+    # Second attempt rejected
+    r2 = await async_client.post("/api/v1/auth/magic-login", json={"token": magic_token})
+    assert r2.status_code == 401
+    assert r2.json()["error"]["code"] == "MAGIC_TOKEN_USED"
+
+    # Expired magic link rejected
+    settings = get_settings()
+    user = (await db_session.execute(select(User).where(User.telegram_id == 777111222))).scalar_one()
+    expired_raw = "expired_magic_token_value_123456"
+    db_session.add(
+        AuthToken(
+            user_id=user.id,
+            token_type="magic_login",
+            token_hash=hash_token(expired_raw, settings.JWT_SECRET_KEY),
+            expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        )
+    )
+    await db_session.commit()
+
+    r3 = await async_client.post("/api/v1/auth/magic-login", json={"token": expired_raw})
+    assert r3.status_code == 401
+    assert r3.json()["error"]["code"] == "MAGIC_TOKEN_EXPIRED"
+
+
+@pytest.mark.asyncio
+async def test_telegram_miniapp_hmac_validation(
+    async_client: httpx.AsyncClient,
+    internal_secret: str,
+):
+    tg_id = 888222333
+    await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=tg_id,
+        phone_number="+989123334455",
+        username_hint="miniapp_trader",
+    )
+    bot_token = get_settings().TELEGRAM_BOT_TOKEN
+    valid_init = _build_telegram_init_data(bot_token, tg_id)
+
+    ok_resp = await async_client.post(
+        "/api/v1/auth/telegram-miniapp",
+        json={"init_data": valid_init},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["data"]["user"]["telegram_id"] == tg_id
+
+    # Tampered signature rejected
+    tampered = valid_init.replace(str(tg_id), "999999999")
+    bad_resp = await async_client.post(
+        "/api/v1/auth/telegram-miniapp",
+        json={"init_data": tampered},
+    )
+    assert bad_resp.status_code == 401
+    assert bad_resp.json()["error"]["code"] == "INVALID_TELEGRAM_INIT_DATA"
+
+
+@pytest.mark.asyncio
+async def test_ea_api_token_authentication(
+    async_client: httpx.AsyncClient,
+    internal_secret: str,
+):
+    reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=666333444,
+        phone_number="+989125556677",
+        username_hint="ea_auth_user",
+    )
+    ea_token = reg["ea_api_token"]
+    assert ea_token.startswith("ep_live_")
+    assert len(ea_token) == len("ep_live_") + 64
+
+    ok = await async_client.post(
+        "/api/v1/ea/heartbeat",
+        headers={"X-EA-Token": ea_token},
+        json={"balance": 10000.0, "equity": 10025.0},
+    )
+    assert ok.status_code == 200
+
+    bad = await async_client.post(
+        "/api/v1/ea/heartbeat",
+        headers={"X-EA-Token": "ep_live_" + ("0" * 64)},
+        json={"balance": 10000.0, "equity": 10025.0},
+    )
+    assert bad.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_accounts_token_rotation_notifications_and_change_password(
+    async_client: httpx.AsyncClient,
+    internal_secret: str,
+):
+    reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=666777888,
+        phone_number="+989127778899",
+        username_hint="acct_ops_user",
+    )
+    login = await async_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": reg["username"], "password": reg["temporary_password"]},
+    )
+    jwt_token = login.json()["data"]["access_token"]
+    refresh_token = login.json()["data"]["refresh_token"]
+    headers = {"Authorization": f"Bearer {jwt_token}"}
+
+    # Rotate EA token and verify old token stops working while new token works
+    accts = await async_client.get("/api/v1/accounts", headers=headers)
+    assert accts.status_code == 200
+    acct_id = accts.json()["data"][0]["id"]
+
+    rot = await async_client.post(f"/api/v1/accounts/{acct_id}/rotate-token", headers=headers)
+    assert rot.status_code == 200
+    new_ea_token = rot.json()["data"]["ea_api_token"]
+    assert new_ea_token != reg["ea_api_token"]
+
+    old_hb = await async_client.post(
+        "/api/v1/ea/heartbeat",
+        headers={"X-EA-Token": reg["ea_api_token"]},
+        json={"balance": 1000, "equity": 1000},
+    )
+    assert old_hb.status_code == 401
+
+    new_hb = await async_client.post(
+        "/api/v1/ea/heartbeat",
+        headers={"X-EA-Token": new_ea_token},
+        json={"balance": 1000, "equity": 1000},
+    )
+    assert new_hb.status_code == 200
+
+    # Notification preferences + FCM device registration
+    pref_patch = await async_client.patch(
+        "/api/v1/notifications/preferences",
+        headers=headers,
+        json={"scalper_throttle_enabled": True, "risk_alerts_channels": ["TELEGRAM", "FCM"]},
+    )
+    assert pref_patch.status_code == 200
+    assert pref_patch.json()["data"]["risk_alerts_channels"] == ["TELEGRAM", "FCM"]
+
+    fcm = await async_client.post(
+        "/api/v1/notifications/devices",
+        headers=headers,
+        json={"device_token": "fcm_android_device_token_1234567890", "platform": "android"},
+    )
+    assert fcm.status_code == 200
+    assert fcm.json()["data"]["registered_devices_count"] == 1
+
+    # Change password revokes refresh token and allows login with new password
+    cp = await async_client.post(
+        "/api/v1/auth/change-password",
+        headers=headers,
+        json={"current_password": reg["temporary_password"], "new_password": "NewStrong!2026"},
+    )
+    assert cp.status_code == 200
+
+    ref_after = await async_client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_token},
+    )
+    assert ref_after.status_code == 401
+
+    new_login = await async_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": reg["username"], "password": "NewStrong!2026"},
+    )
+    assert new_login.status_code == 200
+
+===== FILE: backend/tests/test_ea_ingestion_and_sync.py =====
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+
+from tests.conftest import FakeAsyncRedis, register_sample_user
+
+
+@pytest.mark.asyncio
+async def test_ea_full_lifecycle_ingestion_and_bidirectional_journal_sync(
+    async_client: httpx.AsyncClient,
+    fake_redis: FakeAsyncRedis,
+    internal_secret: str,
+):
+    reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=444555666,
+        phone_number="+989124445566",
+        username_hint="quant_e2e",
+    )
+    ea_token = reg["ea_api_token"]
+    login_resp = await async_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": reg["username"], "password": reg["temporary_password"]},
+    )
+    jwt_token = login_resp.json()["data"]["access_token"]
+    auth_headers = {"Authorization": f"Bearer {jwt_token}"}
+    ea_headers = {"X-EA-Token": ea_token}
+
+    # 1. Heartbeat updates account metadata & metrics
+    hb = await async_client.post(
+        "/api/v1/ea/heartbeat",
+        headers=ea_headers,
+        json={
+            "broker_name": "ICMarkets",
+            "account_number": "1045992",
+            "platform": "MT5",
+            "currency": "USD",
+            "balance": 10000.0,
+            "equity": 10000.0,
+        },
+    )
+    assert hb.status_code == 200
+    assert hb.json()["data"]["daily_hp_remaining_pct"] == 100.0
+
+    # 2. Pending order placed & cancelled with near-miss tracking
+    now = datetime.now(timezone.utc)
+    p1 = await async_client.post(
+        "/api/v1/ea/events/pending",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 9001,
+            "event_action": "PENDING_PLACED",
+            "symbol": "EURUSD",
+            "direction": "BUY",
+            "order_type": "BUY_LIMIT",
+            "entry_price": 1.08000,
+            "sl": 1.07800,
+            "tp": 1.08600,
+            "volume_lots": 0.50,
+            "atr_entry": 0.0020,
+            "event_time": now.isoformat(),
+        },
+    )
+    assert p1.status_code == 202
+
+    p2 = await async_client.post(
+        "/api/v1/ea/events/pending",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 9001,
+            "event_action": "PENDING_CANCELLED",
+            "symbol": "EURUSD",
+            "direction": "BUY",
+            "order_type": "BUY_LIMIT",
+            "entry_price": 1.08000,
+            "closest_market_price": 1.08015,
+            "spread_at_event": 1.2,
+            "atr_entry": 0.0020,
+            "volume_lots": 0.50,
+            "event_time": (now + timedelta(minutes=5)).isoformat(),
+        },
+    )
+    assert p2.status_code == 202
+    assert p2.json()["data"]["status"] == "CANCELLED"
+
+    # 3. Trade opened (with pre-entry candles -> HTTP 202)
+    t_open = now + timedelta(minutes=10)
+    candles = [
+        {
+            "timeframe": "M15",
+            "bar_time": (t_open - timedelta(minutes=15 * (i + 1))).isoformat(),
+            "open": 1.0840,
+            "high": 1.0855,
+            "low": 1.0835,
+            "close": 1.0850,
+            "tick_volume": 120 + i,
+        }
+        for i in range(5)
+    ]
+    open_resp = await async_client.post(
+        "/api/v1/ea/events/trade-opened",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 7001,
+            "symbol": "EURUSD",
+            "direction": "BUY",
+            "order_type": "MARKET",
+            "entry_tf": "M15",
+            "analysis_tf": "H1",
+            "open_time": t_open.isoformat(),
+            "volume_lots": 1.0,
+            "actual_entry_price": 1.08500,
+            "initial_sl": 1.08300,
+            "initial_tp": 1.09100,
+            "risk_amount_usd": 200.0,
+            "atr_entry": 0.0020,
+            "pre_entry_candles": candles,
+        },
+    )
+    assert open_resp.status_code == 202
+    trade_id = open_resp.json()["data"]["trade_id"]
+    assert open_resp.json()["data"]["candles_received"] == 5
+
+    # 4. Trade modified: SL widened & Early BE classification
+    mod_widen = await async_client.post(
+        "/api/v1/ea/events/trade-modified",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 7001,
+            "event_time": (t_open + timedelta(minutes=2)).isoformat(),
+            "old_sl": 1.08300,
+            "new_sl": 1.08200,
+            "price_at_event": 1.08350,
+        },
+    )
+    assert mod_widen.status_code == 202
+    assert mod_widen.json()["data"]["intervention_type"] == "SL_WIDENED"
+
+    mod_be = await async_client.post(
+        "/api/v1/ea/events/trade-modified",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 7001,
+            "event_time": (t_open + timedelta(minutes=8)).isoformat(),
+            "old_sl": 1.08200,
+            "new_sl": 1.08500,
+            "price_at_event": 1.08700,
+        },
+    )
+    assert mod_be.status_code == 202
+    assert mod_be.json()["data"]["intervention_type"] == "EARLY_BE"
+
+    # 5. Media upload (PNG screenshot)
+    upload_resp = await async_client.post(
+        "/api/v1/ea/media/upload",
+        headers=ea_headers,
+        data={
+            "broker_ticket": "7001",
+            "media_type": "EA_OPEN_ENTRY_TF",
+            "timeframe": "M15",
+        },
+        files={"file": ("entry.png", b"\x89PNG\r\n\x1a\nFAKEPNGDATA", "image/png")},
+    )
+    assert upload_resp.status_code == 202
+    assert "EA_OPEN_ENTRY_TF" in upload_resp.json()["data"]["storage_path"]
+
+    # 6. Trade closed (verifies 3-level R:R + tick MFE/MAE)
+    t_close = t_open + timedelta(minutes=30)
+    close_resp = await async_client.post(
+        "/api/v1/ea/events/trade-closed",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 7001,
+            "close_time": t_close.isoformat(),
+            "exit_price": 1.08900,
+            "gross_pnl": 410.0,
+            "net_pnl": 400.0,
+            "commission": -7.0,
+            "swap": -3.0,
+            "mfe_pips": 50.0,
+            "mae_pips": 10.0,
+            "mfe_price_distance": 0.00500,
+            "mae_price_distance": 0.00100,
+            "in_trade_candles": [
+                {
+                    "timeframe": "M15",
+                    "bar_time": (t_open + timedelta(minutes=15)).isoformat(),
+                    "open": 1.0850,
+                    "high": 1.0900,
+                    "low": 1.0840,
+                    "close": 1.0890,
+                    "tick_volume": 200,
+                }
+            ],
+        },
+    )
+    assert close_resp.status_code == 202
+    close_data = close_resp.json()["data"]
+    assert close_data["rr_realized"] == 2.0
+    assert close_data["rr_max_potential"] == 2.5
+
+    # 7. Patch journal from WEB -> verifies htf_aligned + Redis Pub/Sub event
+    fake_redis.published.clear()
+    patch_resp = await async_client.patch(
+        f"/api/v1/trades/{trade_id}/journal",
+        headers=auth_headers,
+        json={
+            "htf_bias": "BULLISH",
+            "confidence_pct": 85,
+            "emotion_before": ["CALM"],
+            "notes_text": "Clean London session break",
+            "completed_via": "WEB",
+        },
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["data"]["htf_aligned"] is True
+    assert patch_resp.json()["data"]["is_completed"] is True
+
+    published_channels = [ch for ch, _ in fake_redis.published]
+    assert f"user:{reg['user_id']}:events" in published_channels
+    assert "telegram:outbound" in published_channels
+    tg_msg = json.loads([msg for ch, msg in fake_redis.published if ch == "telegram:outbound"][-1])
+    assert tg_msg["type"] == "journal.updated"
+    assert tg_msg["payload"]["completed_via"] == "WEB"
+
+    # 8. Detail endpoint includes interventions, signed URL, and candle counts
+    detail_resp = await async_client.get(f"/api/v1/trades/{trade_id}", headers=auth_headers)
+    assert detail_resp.status_code == 200
+    detail = detail_resp.json()["data"]
+    assert len(detail["interventions"]) == 2
+    assert len(detail["media"]) == 1
+    assert detail["media"][0]["signed_url"].startswith("https://")
+    assert detail["candle_counts"]["PRE_ENTRY"] == 5
+    assert detail["candle_counts"]["IN_TRADE"] == 1
+
+    # 9. Idempotent history import (same payload twice -> insert then update)
+    hist_payload = {
+        "trades": [
+            {
+                "broker_ticket": 5001,
+                "symbol": "XAUUSD",
+                "direction": "SELL",
+                "open_time": (now - timedelta(days=2)).isoformat(),
+                "close_time": (now - timedelta(days=2) + timedelta(hours=1)).isoformat(),
+                "volume_lots": 0.2,
+                "actual_entry_price": 2650.0,
+                "exit_price": 2640.0,
+                "initial_sl": 2655.0,
+                "initial_tp": 2640.0,
+                "gross_pnl": 200.0,
+                "net_pnl": 198.0,
+            }
+        ]
+    }
+    h1 = await async_client.post("/api/v1/ea/history-import", headers=ea_headers, json=hist_payload)
+    assert h1.status_code == 202
+    assert h1.json()["data"]["imported_count"] == 1
+    h2 = await async_client.post("/api/v1/ea/history-import", headers=ea_headers, json=hist_payload)
+    assert h2.status_code == 202
+    assert h2.json()["data"]["imported_count"] == 0
+    assert h2.json()["data"]["updated_count"] == 1
+
+    # 10. Dashboard summary computes real DB KPIs
+    dash = await async_client.get("/api/v1/dashboard/summary", headers=auth_headers)
+    assert dash.status_code == 200
+    kpi = dash.json()["data"]
+    assert kpi["closed_trades"] == 2
+    assert kpi["win_rate_pct"] == 100.0
+    assert kpi["total_net_pnl"] == 598.0
+
+    # 11. Cursor pagination & Delta Sync (updated_since)
+    page1 = await async_client.get("/api/v1/trades?limit=1", headers=auth_headers)
+    assert page1.status_code == 200
+    assert len(page1.json()["data"]) == 1
+    assert page1.json()["meta"]["has_more"] is True
+    next_cursor = page1.json()["meta"]["next_cursor"]
+
+    page2 = await async_client.get(
+        f"/api/v1/trades?limit=1&cursor={next_cursor}",
+        headers=auth_headers,
+    )
+    assert page2.status_code == 200
+    assert len(page2.json()["data"]) == 1
+    assert page2.json()["data"][0]["id"] != page1.json()["data"][0]["id"]
+
+    delta = await async_client.get(
+        "/api/v1/trades",
+        params={"updated_since": (now - timedelta(hours=1)).isoformat()},
+        headers=auth_headers,
+    )
+    assert delta.status_code == 200
+    assert delta.json()["meta"]["delta_sync"] is True
+    assert len(delta.json()["data"]) >= 2
+
+===== FILE: backend/tests/test_hotfix_regressions.py =====
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.trading import Trade
+from bot.services.sync_listener import run_outbound_sync_listener
+from tests.conftest import FakeAsyncRedis, register_sample_user
+
+
+@pytest.mark.asyncio
+async def test_rr_realized_uses_initial_sl_before_balance_fallback(
+    async_client: httpx.AsyncClient,
+    internal_secret: str,
+):
+    reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=901001,
+        phone_number="+989120001001",
+        username_hint="rr_priority_trader",
+    )
+    ea_headers = {"X-EA-Token": reg["ea_api_token"]}
+
+    # Account balance = $10,000 -> 1% balance fallback would be $100
+    hb = await async_client.post(
+        "/api/v1/ea/heartbeat",
+        headers=ea_headers,
+        json={"balance": 10000.0, "equity": 10000.0},
+    )
+    assert hb.status_code == 200
+
+    now = datetime.now(timezone.utc)
+    # 0.01 lot trade risking $5 (entry=1.08500, SL=1.08000 -> 50 pips = 0.00500)
+    # risk_amount_usd omitted -> must compute rr_realized from exact SL distance
+    op = await async_client.post(
+        "/api/v1/ea/events/trade-opened",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 11001,
+            "symbol": "EURUSD",
+            "direction": "BUY",
+            "open_time": now.isoformat(),
+            "volume_lots": 0.01,
+            "actual_entry_price": 1.08500,
+            "initial_sl": 1.08000,
+            "initial_tp": 1.09500,
+        },
+    )
+    assert op.status_code == 202
+
+    # Exit at 1.09500 (+100 pips -> +2.0R) with $10 net_pnl
+    cl = await async_client.post(
+        "/api/v1/ea/events/trade-closed",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 11001,
+            "close_time": (now + timedelta(minutes=15)).isoformat(),
+            "exit_price": 1.09500,
+            "gross_pnl": 10.0,
+            "net_pnl": 10.0,
+        },
+    )
+    assert cl.status_code == 202
+    assert cl.json()["data"]["rr_realized"] == 2.0
+
+    # When BOTH risk_amount_usd AND initial_sl (0.00000) are absent, fallback 1% ($100) applies -> 10/100 = 0.10
+    op2 = await async_client.post(
+        "/api/v1/ea/events/trade-opened",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 11002,
+            "symbol": "EURUSD",
+            "direction": "BUY",
+            "open_time": (now + timedelta(minutes=20)).isoformat(),
+            "volume_lots": 0.01,
+            "actual_entry_price": 1.08500,
+            "initial_sl": 0.00000,
+            "initial_tp": 0.00000,
+        },
+    )
+    assert op2.status_code == 202
+
+    cl2 = await async_client.post(
+        "/api/v1/ea/events/trade-closed",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 11002,
+            "close_time": (now + timedelta(minutes=30)).isoformat(),
+            "exit_price": 1.09500,
+            "gross_pnl": 10.0,
+            "net_pnl": 10.0,
+            "final_sl": 0.0,
+            "final_tp": 0.0,
+        },
+    )
+    assert cl2.status_code == 202
+    assert cl2.json()["data"]["rr_realized"] == 0.1
+
+
+@pytest.mark.asyncio
+async def test_zero_sl_tp_normalized_to_none_and_sl_removal_detected(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    internal_secret: str,
+):
+    reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=901002,
+        phone_number="+989120001002",
+        username_hint="zero_sl_trader",
+    )
+    ea_headers = {"X-EA-Token": reg["ea_api_token"]}
+    now = datetime.now(timezone.utc)
+
+    # Pending with 0.0 SL/TP normalizes to None
+    p = await async_client.post(
+        "/api/v1/ea/events/pending",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 12001,
+            "event_action": "PENDING_PLACED",
+            "symbol": "GBPUSD",
+            "direction": "BUY",
+            "order_type": "BUY_LIMIT",
+            "entry_price": 1.26000,
+            "sl": 0.0,
+            "tp": 0.0,
+            "volume_lots": 0.1,
+            "event_time": now.isoformat(),
+        },
+    )
+    assert p.status_code == 202
+    pending_row = (
+        await db_session.execute(select(Trade).where(Trade.broker_ticket == 12001))
+    ).scalar_one()
+    assert pending_row.initial_sl is None
+    assert pending_row.initial_tp is None
+
+    # Open with valid SL, then remove SL via new_sl=0.0 -> normalized None and SL_WIDENED
+    op = await async_client.post(
+        "/api/v1/ea/events/trade-opened",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 12002,
+            "symbol": "GBPUSD",
+            "direction": "BUY",
+            "open_time": now.isoformat(),
+            "volume_lots": 0.1,
+            "actual_entry_price": 1.27000,
+            "initial_sl": 1.26500,
+            "initial_tp": 0.0,
+        },
+    )
+    assert op.status_code == 202
+    open_row = (
+        await db_session.execute(select(Trade).where(Trade.broker_ticket == 12002))
+    ).scalar_one()
+    assert open_row.initial_tp is None
+
+    mod = await async_client.post(
+        "/api/v1/ea/events/trade-modified",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 12002,
+            "event_time": (now + timedelta(minutes=2)).isoformat(),
+            "old_sl": 1.26500,
+            "new_sl": 0.0,
+            "price_at_event": 1.26700,
+        },
+    )
+    assert mod.status_code == 202
+    assert mod.json()["data"]["intervention_type"] == "SL_WIDENED"
+    await db_session.refresh(open_row)
+    assert open_row.final_sl is None
+
+
+@pytest.mark.asyncio
+async def test_prev_trade_outcome_sequence_none_win_loss_be(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    internal_secret: str,
+):
+    reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=901003,
+        phone_number="+989120001003",
+        username_hint="prev_outcome_trader",
+    )
+    ea_headers = {"X-EA-Token": reg["ea_api_token"]}
+    t0 = datetime.now(timezone.utc)
+
+    async def open_and_close(ticket: int, offset_min: int, net_pnl: float) -> str | None:
+        op = await async_client.post(
+            "/api/v1/ea/events/trade-opened",
+            headers=ea_headers,
+            json={
+                "broker_ticket": ticket,
+                "symbol": "XAUUSD",
+                "direction": "BUY",
+                "open_time": (t0 + timedelta(minutes=offset_min)).isoformat(),
+                "volume_lots": 0.1,
+                "actual_entry_price": 2650.0,
+                "initial_sl": 2645.0,
+            },
+        )
+        assert op.status_code == 202
+        row = (
+            await db_session.execute(select(Trade).where(Trade.broker_ticket == ticket))
+        ).scalar_one()
+        outcome_recorded = row.prev_trade_outcome
+
+        cl = await async_client.post(
+            "/api/v1/ea/events/trade-closed",
+            headers=ea_headers,
+            json={
+                "broker_ticket": ticket,
+                "close_time": (t0 + timedelta(minutes=offset_min + 5)).isoformat(),
+                "exit_price": 2655.0 if net_pnl > 0 else (2645.0 if net_pnl < 0 else 2650.0),
+                "gross_pnl": net_pnl,
+                "net_pnl": net_pnl,
+            },
+        )
+        assert cl.status_code == 202
+        return outcome_recorded
+
+    assert await open_and_close(13001, 0, 150.0) is None
+    assert await open_and_close(13002, 10, -75.0) == "WIN"
+    assert await open_and_close(13003, 20, 0.0) == "LOSS"
+
+    op4 = await async_client.post(
+        "/api/v1/ea/events/trade-opened",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 13004,
+            "symbol": "XAUUSD",
+            "direction": "BUY",
+            "open_time": (t0 + timedelta(minutes=30)).isoformat(),
+            "volume_lots": 0.1,
+            "actual_entry_price": 2650.0,
+            "initial_sl": 2645.0,
+        },
+    )
+    assert op4.status_code == 202
+    t4 = (await db_session.execute(select(Trade).where(Trade.broker_ticket == 13004))).scalar_one()
+    assert t4.prev_trade_outcome == "BE"
+
+
+@pytest.mark.asyncio
+async def test_smart_scalper_throttling_counts_opens_only(
+    async_client: httpx.AsyncClient,
+    fake_redis: FakeAsyncRedis,
+    internal_secret: str,
+):
+    reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=901004,
+        phone_number="+989120001004",
+        username_hint="scalper_throttle_trader",
+    )
+    ea_headers = {"X-EA-Token": reg["ea_api_token"]}
+    t0 = datetime.now(timezone.utc)
+
+    def _tg_events() -> list[dict]:
+        return [
+            json.loads(msg)
+            for ch, msg in fake_redis.published
+            if ch == "telegram:outbound"
+        ]
+
+    # 3 full open+close cycles -> counter reaches 3, none should be throttled
+    for idx in range(1, 4):
+        ticket = 14000 + idx
+        await async_client.post(
+            "/api/v1/ea/events/trade-opened",
+            headers=ea_headers,
+            json={
+                "broker_ticket": ticket,
+                "symbol": "EURUSD",
+                "direction": "BUY",
+                "open_time": (t0 + timedelta(minutes=idx)).isoformat(),
+                "volume_lots": 0.1,
+                "actual_entry_price": 1.0850,
+                "initial_sl": 1.0840,
+            },
+        )
+        assert _tg_events()[-1]["payload"]["throttled"] is False
+
+        await async_client.post(
+            "/api/v1/ea/events/trade-closed",
+            headers=ea_headers,
+            json={
+                "broker_ticket": ticket,
+                "close_time": (t0 + timedelta(minutes=idx, seconds=30)).isoformat(),
+                "exit_price": 1.0860,
+                "gross_pnl": 10.0,
+                "net_pnl": 10.0,
+            },
+        )
+        assert _tg_events()[-1]["payload"]["throttled"] is False
+
+    # Counter in Redis must be 3 (not 6!)
+    assert fake_redis.kv[f"throttle:trades:{reg['user_id']}"] == "3"
+
+    # 4th open triggers throttle
+    await async_client.post(
+        "/api/v1/ea/events/trade-opened",
+        headers=ea_headers,
+        json={
+            "broker_ticket": 14004,
+            "symbol": "EURUSD",
+            "direction": "BUY",
+            "open_time": (t0 + timedelta(minutes=5)).isoformat(),
+            "volume_lots": 0.1,
+            "actual_entry_price": 1.0850,
+            "initial_sl": 1.0840,
+        },
+    )
+    assert _tg_events()[-1]["payload"]["throttled"] is True
+
+
+@pytest.mark.asyncio
+async def test_sync_listener_reconnects_and_resubscribes_on_redis_disconnect():
+    subscribe_calls = 0
+    delivered_after_reconnect = asyncio.Event()
+
+    class FlakyPubSub:
+        def __init__(self, conn_num: int) -> None:
+            self.conn_num = conn_num
+            self.calls = 0
+
+        async def subscribe(self, *channels: str) -> None:
+            nonlocal subscribe_calls
+            subscribe_calls += 1
+
+        async def get_message(self, ignore_subscribe_messages: bool = True, timeout: float = 1.0):
+            self.calls += 1
+            if self.conn_num == 1:
+                if self.calls == 1:
+                    raise RedisConnectionError("Simulated Upstash TLS disconnect")
+                return None
+            if self.calls == 1:
+                return {
+                    "data": json.dumps(
+                        {
+                            "type": "trade.opened",
+                            "payload": {
+                                "trade_id": "11111111-1111-1111-1111-111111111111",
+                                "telegram_id": 777888,
+                                "symbol": "EURUSD",
+                                "direction": "BUY",
+                                "volume_lots": 0.1,
+                                "actual_entry_price": 1.085,
+                                "throttled": False,
+                            },
+                        }
+                    )
+                }
+            await asyncio.sleep(0.05)
+            return None
+
+        async def unsubscribe(self, *channels: str) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    class FlakyRedisClient:
+        def __init__(self, conn_num: int) -> None:
+            self.conn_num = conn_num
+            self.kv: dict[str, str] = {}
+
+        def pubsub(self) -> FlakyPubSub:
+            return FlakyPubSub(self.conn_num)
+
+        async def set(self, key: str, value: str, ex: int | None = None) -> bool:
+            self.kv[key] = value
+            return True
+
+        async def sadd(self, key: str, *vals: str) -> int:
+            return len(vals)
+
+        async def expire(self, key: str, ttl: int) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            return None
+
+    conn_counter = 0
+
+    def factory(_url: str, decode_responses: bool = True):
+        nonlocal conn_counter
+        conn_counter += 1
+        return FlakyRedisClient(conn_counter)
+
+    async def fake_send_message(**kwargs):
+        delivered_after_reconnect.set()
+        return SimpleNamespace(message_id=501)
+
+    fake_bot = SimpleNamespace(send_message=AsyncMock(side_effect=fake_send_message))
+
+    task = asyncio.create_task(
+        run_outbound_sync_listener(
+            fake_bot,
+            "rediss://fake",
+            redis_factory=factory,
+            base_backoff=0.05,
+            max_backoff=0.1,
+        )
+    )
+    try:
+        await asyncio.wait_for(delivered_after_reconnect.wait(), timeout=2.0)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert conn_counter >= 2
+    assert subscribe_calls >= 2
+    assert fake_bot.send_message.call_count == 1
+
+===== FILE: backend/tests/test_telegram_contact_auth.py =====
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.trading import TradingAccount
+from app.models.user import User
+from bot.handlers.journal_callbacks import handle_quick_journal_callback
+from bot.handlers.onboarding import (
+    cmd_start,
+    handle_contact_share,
+    handle_invalid_onboarding_input,
+)
+from bot.services.sync_listener import handle_outbound_event
+from bot.states import OnboardingStates
+from tests.conftest import FakeAsyncRedis, register_sample_user
+
+
+class SpyApiClient:
+    """Routes Telegram bot onboarding calls directly into the FastAPI test app."""
+
+    def __init__(self, async_client: httpx.AsyncClient, internal_secret: str) -> None:
+        self.async_client = async_client
+        self.internal_secret = internal_secret
+
+    async def get_user_status(self, telegram_id: int) -> dict:
+        resp = await self.async_client.get(
+            f"/api/v1/internal/telegram/user/{telegram_id}/status",
+            headers={"X-Internal-Secret": self.internal_secret},
+        )
+        return resp.json()["data"]
+
+    async def register_contact(
+        self,
+        telegram_id: int,
+        contact_user_id: int,
+        phone_number: str,
+        full_name: str | None,
+        telegram_username: str | None,
+    ) -> dict:
+        resp = await self.async_client.post(
+            "/api/v1/internal/telegram/register-contact",
+            headers={"X-Internal-Secret": self.internal_secret},
+            json={
+                "telegram_id": telegram_id,
+                "contact_user_id": contact_user_id,
+                "phone_number": phone_number,
+                "full_name": full_name,
+                "telegram_username": telegram_username,
+                "locale": "fa",
+            },
+        )
+        data = resp.json()
+        if resp.status_code >= 400 or not data.get("success"):
+            raise RuntimeError(data["error"]["message"])
+        return data["data"]
+
+    async def patch_trade_journal(
+        self,
+        telegram_id: int,
+        trade_id: str,
+        patch_payload: dict,
+    ) -> dict:
+        resp = await self.async_client.patch(
+            f"/api/v1/trades/{trade_id}/journal",
+            headers={
+                "X-Internal-Secret": self.internal_secret,
+                "X-Telegram-Id": str(telegram_id),
+            },
+            json={**patch_payload, "completed_via": "TELEGRAM"},
+        )
+        data = resp.json()
+        if resp.status_code >= 400 or not data.get("success"):
+            raise RuntimeError(data["error"]["message"])
+        return data["data"]
+
+
+def _make_fsm_context(storage: MemoryStorage, user_id: int) -> FSMContext:
+    return FSMContext(
+        storage=storage,
+        key=StorageKey(bot_id=1, chat_id=user_id, user_id=user_id),
+    )
+
+
+def _make_fake_message(
+    user_id: int,
+    text: str | None = None,
+    contact: dict | None = None,
+):
+    contact_ns = SimpleNamespace(**contact) if contact is not None else None
+    msg = SimpleNamespace(
+        from_user=SimpleNamespace(
+            id=user_id,
+            full_name="Test Trader",
+            username="tg_test_trader",
+        ),
+        chat=SimpleNamespace(id=user_id),
+        text=text,
+        contact=contact_ns,
+        answer=AsyncMock(),
+    )
+    return msg
+
+
+@pytest.mark.asyncio
+async def test_telegram_onboarding_rejects_manual_text_and_spoofed_contact_and_accepts_own_contact(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    internal_secret: str,
+):
+    storage = MemoryStorage()
+    api_client = SpyApiClient(async_client, internal_secret)
+    tg_user_id = 333444555
+    state = _make_fsm_context(storage, tg_user_id)
+
+    # 1. /start enters awaiting_contact and shows ONLY Share Contact keyboard
+    start_msg = _make_fake_message(user_id=tg_user_id, text="/start")
+    await cmd_start(start_msg, state=state, api_client=api_client)
+    assert await state.get_state() == OnboardingStates.awaiting_contact.state
+    start_markup = start_msg.answer.call_args.kwargs["reply_markup"]
+    assert isinstance(start_markup, ReplyKeyboardMarkup)
+    assert start_markup.keyboard[0][0].request_contact is True
+
+    # 2. Manual typed phone text in awaiting_contact -> REJECTED, no user created
+    typed_msg = _make_fake_message(user_id=tg_user_id, text="+989121234567")
+    await handle_invalid_onboarding_input(typed_msg)
+    assert "ورود دستی شماره غیرفعال است" in typed_msg.answer.call_args.kwargs["text"]
+    assert isinstance(typed_msg.answer.call_args.kwargs["reply_markup"], ReplyKeyboardMarkup)
+    assert (await db_session.execute(select(func.count(User.id)))).scalar() == 0
+
+    # 3. Spoofed forwarded contact (contact.user_id != from_user.id) -> REJECTED, no user created
+    spoof_msg = _make_fake_message(
+        user_id=tg_user_id,
+        contact={"phone_number": "+989129990000", "user_id": 999888777},
+    )
+    await handle_contact_share(spoof_msg, state=state, api_client=api_client)
+    assert "خطای امنیتی" in spoof_msg.answer.call_args.kwargs["text"]
+    assert await state.get_state() == OnboardingStates.awaiting_contact.state
+    assert (await db_session.execute(select(func.count(User.id)))).scalar() == 0
+
+    # 4. Genuine shared contact (contact.user_id == from_user.id) -> ACCEPTED
+    valid_msg = _make_fake_message(
+        user_id=tg_user_id,
+        contact={"phone_number": "+989121234567", "user_id": tg_user_id},
+    )
+    await handle_contact_share(valid_msg, state=state, api_client=api_client)
+    assert await state.get_state() is None
+    assert valid_msg.answer.call_count == 2
+    assert isinstance(valid_msg.answer.call_args_list[0].kwargs["reply_markup"], ReplyKeyboardRemove)
+    welcome_html = valid_msg.answer.call_args_list[1].kwargs["text"]
+    assert "ep_live_" in welcome_html
+
+    # Verify DB persistence
+    user_count = (await db_session.execute(select(func.count(User.id)))).scalar()
+    acct_count = (await db_session.execute(select(func.count(TradingAccount.id)))).scalar()
+    assert user_count == 1
+    assert acct_count == 1
+
+
+@pytest.mark.asyncio
+async def test_backend_internal_endpoint_rejects_spoofed_contact_user_id(
+    async_client: httpx.AsyncClient,
+    internal_secret: str,
+):
+    resp = await async_client.post(
+        "/api/v1/internal/telegram/register-contact",
+        headers={"X-Internal-Secret": internal_secret},
+        json={
+            "telegram_id": 111222333,
+            "contact_user_id": 444555666,
+            "phone_number": "+989121234567",
+        },
+    )
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "CONTACT_SPOOF_DETECTED"
+
+
+@pytest.mark.asyncio
+async def test_telegram_bidirectional_sync_and_callback_update(
+    async_client: httpx.AsyncClient,
+    fake_redis: FakeAsyncRedis,
+    internal_secret: str,
+):
+    from datetime import datetime, timezone
+    from uuid import UUID
+
+    tg_id = 123987456
+    reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=tg_id,
+        phone_number="+989128887766",
+        username_hint="bidir_trader",
+    )
+    open_resp = await async_client.post(
+        "/api/v1/ea/events/trade-opened",
+        headers={"X-EA-Token": reg["ea_api_token"]},
+        json={
+            "broker_ticket": 8801,
+            "symbol": "GBPUSD",
+            "direction": "BUY",
+            "open_time": datetime.now(timezone.utc).isoformat(),
+            "volume_lots": 0.3,
+            "actual_entry_price": 1.2700,
+            "initial_sl": 1.2670,
+            "initial_tp": 1.2790,
+        },
+    )
+    trade_id = open_resp.json()["data"]["trade_id"]
+
+    fake_bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=901)),
+        edit_message_text=AsyncMock(),
+    )
+
+    # 1. Bot sends interactive card on trade.opened
+    await handle_outbound_event(
+        fake_bot,
+        fake_redis,
+        {
+            "type": "trade.opened",
+            "payload": {
+                "trade_id": trade_id,
+                "telegram_id": tg_id,
+                "symbol": "GBPUSD",
+                "direction": "BUY",
+                "volume_lots": 0.3,
+                "actual_entry_price": 1.27,
+                "throttled": False,
+            },
+        },
+    )
+    assert fake_bot.send_message.call_count == 1
+
+    # 2. Inline callback updates journal via backend with completed_via="TELEGRAM"
+    api_client = SpyApiClient(async_client, internal_secret)
+    cb = SimpleNamespace(
+        data=f"jr:{UUID(trade_id).hex}:h:BULLISH",
+        from_user=SimpleNamespace(id=tg_id),
+        message=SimpleNamespace(
+            text="Card",
+            html_text="Card",
+            reply_markup=None,
+            edit_text=AsyncMock(),
+        ),
+        answer=AsyncMock(),
+    )
+    await handle_quick_journal_callback(cb, api_client=api_client)
+    cb.answer.assert_called_once()
+    assert "ثبت و با وب سینک شد" in cb.answer.call_args.args[0]
+
+    # 3. Web update triggers edit_message_text to mark prompt completed on Telegram
+    await handle_outbound_event(
+        fake_bot,
+        fake_redis,
+        {
+            "type": "journal.updated",
+            "payload": {
+                "trade_id": trade_id,
+                "completed_via": "WEB",
+            },
+        },
+    )
+    fake_bot.edit_message_text.assert_called_once()
+    assert "✅ ثبت شد از طریق پنل وب" in fake_bot.edit_message_text.call_args.kwargs["text"]
+
+===== FILE: infra/windows/deploy.ps1 =====
+﻿param(
+    [string]$SourceDir = (Resolve-Path "$PSScriptRoot\..\..").Path,
+    [string]$DeployDir = "C:\Apps\EdgePulse",
+    [string]$BackupDir = "C:\Backups\EdgePulse",
+    [string]$LogsDir = "C:\Logs\EdgePulse",
+    [string]$CommitSha = "manual"
+)
+
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ErrorActionPreference = "Stop"
+$env:PATH = "C:\Program Files\Git\cmd;C:\Program Files\PostgreSQL\16\bin;" + $env:PATH
+
+function Invoke-NativeCommand {
+    param(
+        [scriptblock]$Command,
+        [string]$ErrorMessage = "Native command failed",
+        [switch]$CaptureOutput,
+        [int[]]$AllowedExitCodes = @(0)
+    )
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $global:LASTEXITCODE = 0
+    $capturedText = ""
+    try {
+        if ($CaptureOutput) {
+            $rawOut = & $Command 2>&1
+            $exitCode = $LASTEXITCODE
+            $capturedText = ($rawOut | ForEach-Object { "$_" }) -join "`n"
+        } else {
+            & $Command
+            $exitCode = $LASTEXITCODE
+        }
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    if ($AllowedExitCodes -notcontains $exitCode) {
+        if ($capturedText) { Write-Host $capturedText }
+        throw "$ErrorMessage (exit code $exitCode)"
+    }
+    $global:LASTEXITCODE = 0
+    return $capturedText
+}
+
+function Read-DotEnvFile {
+    param([string]$Path)
+    $map = @{}
+    if (-not (Test-Path $Path)) {
+        throw "Production .env file missing at $Path"
+    }
+    Get-Content -Path $Path -Encoding UTF8 | ForEach-Object {
+        $line = $_.Trim()
+        if ($line -and -not $line.StartsWith("#") -and $line.Contains("=")) {
+            $kv = $line.Split("=", 2)
+            $key = $kv[0].Trim()
+            $val = $kv[1].Trim().Trim('"').Trim("'")
+            $map[$key] = $val
+        }
+    }
+    return $map
+}
+
+function Send-AdminTelegramAlert {
+    param(
+        [hashtable]$EnvMap,
+        [string]$MessageText
+    )
+    $botToken = $EnvMap["TELEGRAM_BOT_TOKEN"]
+    $adminId = $EnvMap["ADMIN_TELEGRAM_ID"]
+    if (-not $botToken -or -not $adminId) { return }
+    try {
+        $uri = "https://api.telegram.org/bot$botToken/sendMessage"
+        $payload = @{
+            chat_id    = $adminId
+            text       = $MessageText
+            parse_mode = "HTML"
+        } | ConvertTo-Json -Compress
+        Invoke-RestMethod -Uri $uri -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) -TimeoutSec 15 | Out-Null
+    } catch {
+        Write-Warning "Telegram deploy alert failed: $_"
+    }
+}
+
+foreach ($dir in @($DeployDir, $BackupDir, $LogsDir)) {
+    if (-not (Test-Path $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+}
+
+$envPath = Join-Path $DeployDir ".env"
+$envMap = Read-DotEnvFile -Path $envPath
+foreach ($k in $envMap.Keys) {
+    [Environment]::SetEnvironmentVariable($k, $envMap[$k], "Process")
+}
+
+$shortSha = if ($CommitSha.Length -ge 7) { $CommitSha.Substring(0, 7) } else { $CommitSha }
+Write-Host "Deploying EdgePulse AI commit $shortSha into $DeployDir (preserving .env and venv)"
+
+# 1. Pre-migration online PostgreSQL snapshot via pg_dump -> .sql.gz + 7-day pruning (BEFORE stopping services)
+$pgDump = "C:\Program Files\PostgreSQL\16\bin\pg_dump.exe"
+if (-not (Test-Path $pgDump)) {
+    $cmdPg = Get-Command pg_dump.exe -ErrorAction SilentlyContinue
+    if ($cmdPg) { $pgDump = $cmdPg.Source }
+}
+if (-not (Test-Path $pgDump)) {
+    throw "pg_dump.exe not found at C:\Program Files\PostgreSQL\16\bin\pg_dump.exe"
+}
+
+$ts = (Get-Date).ToUniversalTime().ToString("yyyyMMdd_HHmmss")
+$rawSql = Join-Path $BackupDir "pre_deploy_${shortSha}_${ts}.sql"
+$gzPath = "${rawSql}.gz"
+
+$dbSyncUrl = $envMap["DATABASE_URL_SYNC"]
+if (-not $dbSyncUrl) { throw "DATABASE_URL_SYNC missing in $envPath" }
+
+try {
+    Invoke-NativeCommand -ErrorMessage "pg_dump pre-migration backup failed" -Command {
+        & $pgDump "--dbname=$dbSyncUrl" --no-owner --no-privileges "--file=$rawSql"
+    }
+} catch {
+    Send-AdminTelegramAlert -EnvMap $envMap -MessageText "❌ <b>EdgePulse Deploy Aborted</b> ($shortSha)`npg_dump pre-migration backup failed."
+    throw
+}
+
+$inStream = [System.IO.File]::OpenRead($rawSql)
+try {
+    $outStream = [System.IO.File]::Create($gzPath)
+    try {
+        $gzStream = New-Object System.IO.Compression.GZipStream($outStream, [System.IO.Compression.CompressionLevel]::Optimal)
+        try {
+            $inStream.CopyTo($gzStream)
+        } finally {
+            $gzStream.Dispose()
+        }
+    } finally {
+        $outStream.Dispose()
+    }
+} finally {
+    $inStream.Dispose()
+}
+Remove-Item -Path $rawSql -Force
+
+# Prune backups older than 7 days
+Get-ChildItem -Path $BackupDir -Filter "*.sql.gz" | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } | Remove-Item -Force
+
+# 2. Stop all existing EdgePulse NSSM services and wait up to 10s to prevent Windows file locks (EBUSY / WinError 5)
+$stopOrder = @("EdgePulse-Web", "EdgePulse-TelegramBot", "EdgePulse-Worker", "EdgePulse-API")
+foreach ($name in $stopOrder) {
+    $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -ne "Stopped") {
+        Write-Host "Stopping NSSM service: $name"
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & nssm stop $name
+            $stopExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPref
+            $global:LASTEXITCODE = 0
+        }
+        if ($stopExit -ne 0) {
+            Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+$deadline = (Get-Date).AddSeconds(10)
+foreach ($name in $stopOrder) {
+    while ((Get-Date) -lt $deadline) {
+        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if (-not $svc -or $svc.Status -eq "Stopped") { break }
+        Start-Sleep -Milliseconds 250
+    }
+    $svcFinal = Get-Service -Name $name -ErrorAction SilentlyContinue
+    if ($svcFinal -and $svcFinal.Status -ne "Stopped") {
+        Write-Warning "Force-stopping lingering service $name"
+        Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+# 3. Sync repository files without touching .env or existing .venv/node_modules
+Invoke-NativeCommand -AllowedExitCodes @(0, 1, 2, 3, 4, 5, 6, 7) -ErrorMessage "Robocopy repository sync failed" -Command {
+    & robocopy $SourceDir $DeployDir /MIR `
+        /XD ".git" ".venv" "venv" "node_modules" ".next" "audit_exports" "__pycache__" ".pytest_cache" `
+        /XF ".env" ".env.*" "*.log" "*.sql" "*.sql.gz" `
+        /NFL /NDL /NJH /NJS /NP
+}
+
+# 4. Ensure Python venv and install packages without pip cache (disk hygiene)
+$venvDir = Join-Path $DeployDir ".venv"
+$venvPy = Join-Path $venvDir "Scripts\python.exe"
+$venvPip = Join-Path $venvDir "Scripts\pip.exe"
+$venvAlembic = Join-Path $venvDir "Scripts\alembic.exe"
+
+if (-not (Test-Path $venvPy)) {
+    Invoke-NativeCommand -ErrorMessage "python -m venv failed" -Command { & python -m venv $venvDir }
+}
+Invoke-NativeCommand -ErrorMessage "pip install failed" -Command {
+    & $venvPip install --no-cache-dir -r (Join-Path $DeployDir "backend\requirements.txt") -r (Join-Path $DeployDir "telegram-bot\requirements.txt")
+}
+
+# 5. Run Alembic migrations against online Supabase PostgreSQL (safely handling stderr INFO logs)
+$alembicRev = "unknown"
+Push-Location (Join-Path $DeployDir "backend")
+try {
+    try {
+        Invoke-NativeCommand -ErrorMessage "alembic upgrade head failed" -Command {
+            & $venvAlembic upgrade head
+        }
+    } catch {
+        Send-AdminTelegramAlert -EnvMap $envMap -MessageText "❌ <b>EdgePulse Migration Failed</b> ($shortSha)`nalembic upgrade head aborted. Backup saved: $(Split-Path $gzPath -Leaf)"
+        throw
+    }
+
+    $rawAlembicCur = Invoke-NativeCommand -CaptureOutput -ErrorMessage "alembic current failed" -Command {
+        & $venvAlembic current
+    }
+    $revLine = ($rawAlembicCur -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match "^[0-9a-zA-Z_]+(\s+\(head\))?$" } | Select-Object -Last 1)
+    if ($revLine) {
+        $alembicRev = $revLine
+    } else {
+        $alembicRev = ($rawAlembicCur -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("INFO") } | Select-Object -Last 1)
+    }
+    if (-not $alembicRev) { $alembicRev = "head" }
+} finally {
+    Pop-Location
+}
+
+# 6. Frontend production sync & build cache hygiene
+$deployFrontend = Join-Path $DeployDir "frontend"
+$sourceNext = Join-Path $SourceDir "frontend\.next"
+$deployNext = Join-Path $deployFrontend ".next"
+
+Push-Location $deployFrontend
+try {
+    if (Test-Path $sourceNext) {
+        Invoke-NativeCommand -AllowedExitCodes @(0, 1, 2, 3, 4, 5, 6, 7) -ErrorMessage "Robocopy .next failed" -Command {
+            & robocopy $sourceNext $deployNext /MIR /XD "cache" /NFL /NDL /NJH /NJS /NP
+        }
+        Invoke-NativeCommand -ErrorMessage "npm ci --omit=dev failed" -Command { & npm ci --omit=dev }
+    } else {
+        Invoke-NativeCommand -ErrorMessage "npm ci failed" -Command { & npm ci }
+        Invoke-NativeCommand -ErrorMessage "npm run build failed" -Command { & npm run build }
+    }
+    $nextCache = Join-Path $deployNext "cache"
+    if (Test-Path $nextCache) {
+        Remove-Item -Recurse -Force $nextCache
+    }
+    Invoke-NativeCommand -AllowedExitCodes @(0, 1) -ErrorMessage "npm cache clean failed" -Command { & npm cache clean --force } | Out-Null
+} finally {
+    Pop-Location
+}
+
+# 7. Always sync NSSM service definitions (direct node.exe for EdgePulse-Web) & start all 4 services
+& (Join-Path $PSScriptRoot "install_services.ps1") -DeployDir $DeployDir -LogsDir $LogsDir
+
+$startOrder = @("EdgePulse-API", "EdgePulse-Worker", "EdgePulse-TelegramBot", "EdgePulse-Web")
+foreach ($name in $startOrder) {
+    Write-Host "Starting service: $name"
+    Invoke-NativeCommand -ErrorMessage "nssm start $name failed" -Command { & nssm start $name }
+}
+
+# 8. Live HTTP health smoke tests (up to 30s retry)
+$apiHealthy = $false
+$webHealthy = $false
+for ($i = 0; $i -lt 15; $i++) {
+    if (-not $apiHealthy) {
+        try {
+            $apiResp = Invoke-RestMethod -Uri "http://127.0.0.1:8020/api/v1/health" -TimeoutSec 4
+            if ($apiResp.success -and $apiResp.data.status -eq "healthy") {
+                $apiHealthy = $true
+            }
+        } catch {
+            # retry
+        }
+    }
+    if (-not $webHealthy) {
+        try {
+            $webResp = Invoke-WebRequest -Uri "http://127.0.0.1:3020/" -UseBasicParsing -TimeoutSec 4
+            if ($webResp.StatusCode -ge 200 -and $webResp.StatusCode -lt 400) {
+                $webHealthy = $true
+            }
+        } catch {
+            # retry
+        }
+    }
+    if ($apiHealthy -and $webHealthy) { break }
+    Start-Sleep -Seconds 2
+}
+
+$freeGb = [math]::Round(((Get-PSDrive C).Free / 1GB), 2)
+$statusEmoji = if ($apiHealthy -and $webHealthy) { "✅" } else { "⚠️" }
+$msg = "$statusEmoji <b>EdgePulse AI Deploy Report</b>`n" +
+       "• Commit: <code>$shortSha</code>`n" +
+       "• Alembic: <code>$alembicRev</code>`n" +
+       "• API (8020): <b>$apiHealthy</b> | Web (3020): <b>$webHealthy</b>`n" +
+       "• Disk Free (C:\): <b>${freeGb} GB</b>"
+
+Send-AdminTelegramAlert -EnvMap $envMap -MessageText $msg
+
+if (-not ($apiHealthy -and $webHealthy)) {
+    throw "Health smoke test failed (API=$apiHealthy, Web=$webHealthy)"
+}
+Write-Host "Deploy completed successfully!"
+
+===== FILE: infra/windows/install_services.ps1 =====
+param(
+    [string]$DeployDir = "C:\Apps\EdgePulse",
+    [string]$LogsDir = "C:\Logs\EdgePulse",
+    [string]$NssmPath = "nssm"
+)
+
+$ErrorActionPreference = "Stop"
+
+function Invoke-Nssm {
+    param([string[]]$Arguments)
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $global:LASTEXITCODE = 0
+    try {
+        & $NssmPath @Arguments
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    if ($code -ne 0) {
+        throw "nssm $($Arguments -join ' ') failed with exit code $code"
+    }
+    $global:LASTEXITCODE = 0
+}
+
+if (-not (Test-Path $LogsDir)) {
+    New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+}
+
+$venvPy = Join-Path $DeployDir ".venv\Scripts\python.exe"
+$nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
+$nodeExe = if ($nodeCmd) { $nodeCmd.Source } else { "C:\Program Files\nodejs\node.exe" }
+if (-not (Test-Path $nodeExe)) {
+    throw "node.exe not found at $nodeExe"
+}
+
+$services = @(
+    @{
+        Name    = "EdgePulse-API"
+        Display = "EdgePulse AI FastAPI Core (8020)"
+        App     = $venvPy
+        Args    = "-m uvicorn app.main:app --host 127.0.0.1 --port 8020"
+        Dir     = (Join-Path $DeployDir "backend")
+        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1")
+    },
+    @{
+        Name    = "EdgePulse-Worker"
+        Display = "EdgePulse AI ARQ Async Worker"
+        App     = $venvPy
+        Args    = "-m arq app.workers.arq_worker.WorkerSettings"
+        Dir     = (Join-Path $DeployDir "backend")
+        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1")
+    },
+    @{
+        Name    = "EdgePulse-TelegramBot"
+        Display = "EdgePulse AI Aiogram 3 Telegram Bot"
+        App     = $venvPy
+        Args    = "-m bot.main"
+        Dir     = (Join-Path $DeployDir "telegram-bot")
+        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1")
+    },
+    @{
+        Name    = "EdgePulse-Web"
+        Display = "EdgePulse AI Next.js 15 Frontend (3020)"
+        App     = $nodeExe
+        Args    = "node_modules\next\dist\bin\next start -H 127.0.0.1 -p 3020"
+        Dir     = (Join-Path $DeployDir "frontend")
+        Env     = @("NODE_ENV=production", "PORT=3020")
+    }
+)
+
+foreach ($svc in $services) {
+    $svcName = $svc.Name
+    $existing = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+    if (-not $existing) {
+        Write-Host "Installing NSSM service: $svcName"
+        Invoke-Nssm -Arguments @("install", $svcName, $svc.App, $svc.Args)
+    } else {
+        Write-Host "Updating existing NSSM service: $svcName"
+        Invoke-Nssm -Arguments @("set", $svcName, "Application", $svc.App)
+        Invoke-Nssm -Arguments @("set", $svcName, "AppParameters", $svc.Args)
+    }
+
+    $outLog = Join-Path $LogsDir "$svcName.out.log"
+    $errLog = Join-Path $LogsDir "$svcName.err.log"
+
+    Invoke-Nssm -Arguments @("set", $svcName, "DisplayName", $svc.Display)
+    Invoke-Nssm -Arguments @("set", $svcName, "AppDirectory", $svc.Dir)
+    Invoke-Nssm -Arguments @("set", $svcName, "Start", "SERVICE_AUTO_START")
+    Invoke-Nssm -Arguments @("set", $svcName, "AppRestartDelay", "3000")
+    Invoke-Nssm -Arguments @("set", $svcName, "AppStdout", $outLog)
+    Invoke-Nssm -Arguments @("set", $svcName, "AppStderr", $errLog)
+    Invoke-Nssm -Arguments @("set", $svcName, "AppRotateFiles", "1")
+    Invoke-Nssm -Arguments @("set", $svcName, "AppRotateOnline", "1")
+    Invoke-Nssm -Arguments @("set", $svcName, "AppRotateBytes", "10485760")
+    Invoke-Nssm -Arguments (@("set", $svcName, "AppEnvironmentExtra") + $svc.Env)
+}
+
+Write-Host "All 4 EdgePulse NSSM services configured cleanly with 10MB log rotation."

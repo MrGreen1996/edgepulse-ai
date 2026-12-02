@@ -62,19 +62,26 @@ struct EP_HudState
    string   statusText;
 };
 
-int      g_epQueueSeq     = 0;
-datetime g_epNextRetryAt  = 0;
-int      g_epRetryAttempt = 0;
+int      g_epQueueSeq            = 0;
+datetime g_epNextRetryAt         = 0;
+int      g_epRetryAttempt        = 0;
+long     g_epCachedBrokerOffsetSec = 0;
+bool     g_epHasBrokerOffset     = false;
 
 //+------------------------------------------------------------------+
-//| Convert broker server time to true UTC using snapped 15m offset  |
+//| Convert broker server time to true UTC using weekend-safe cache  |
 //+------------------------------------------------------------------+
 datetime EP_BrokerTimeToUtc(datetime brokerTime)
 {
    if(brokerTime <= 0) return TimeGMT();
    long rawOffset = (long)TimeCurrent() - (long)TimeGMT();
-   long snappedOffset = (long)(MathRound((double)rawOffset / 900.0) * 900.0);
-   return (datetime)((long)brokerTime - snappedOffset);
+   if(rawOffset >= -43200 && rawOffset <= 50400)
+   {
+      g_epCachedBrokerOffsetSec = (long)(MathRound((double)rawOffset / 900.0) * 900.0);
+      g_epHasBrokerOffset = true;
+   }
+   long effectiveOffset = g_epHasBrokerOffset ? g_epCachedBrokerOffsetSec : 0;
+   return (datetime)((long)brokerTime - effectiveOffset);
 }
 
 //+------------------------------------------------------------------+

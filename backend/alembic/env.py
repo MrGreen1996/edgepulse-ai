@@ -46,8 +46,9 @@ def run_migrations_online() -> None:
     cfg_section["sqlalchemy.url"] = url
 
     connect_args = {}
-    if "supabase.com" in url or "sslmode=" not in url and not (
-        "127.0.0.1" in url or "localhost" in url
+    if url.startswith("postgresql") and (
+        "supabase.com" in url
+        or ("sslmode=" not in url and "127.0.0.1" not in url and "localhost" not in url)
     ):
         connect_args["sslmode"] = "require"
 

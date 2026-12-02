@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+import builtins
 import os
 import sys
 from collections import defaultdict
@@ -43,7 +46,7 @@ get_settings.cache_clear()
 
 class FakePubSub:
     def __init__(self) -> None:
-        self.channels: set[str] = set()
+        self.channels: builtins.set[str] = set()
 
     async def subscribe(self, *channels: str) -> None:
         self.channels.update(channels)
@@ -64,7 +67,7 @@ class FakeAsyncRedis:
 
     def __init__(self) -> None:
         self.kv: dict[str, str] = {}
-        self.sets: dict[str, set[str]] = defaultdict(set)
+        self.sets: dict[str, builtins.set[str]] = defaultdict(set)
         self.published: list[tuple[str, str]] = []
 
     async def ping(self) -> bool:
@@ -90,7 +93,7 @@ class FakeAsyncRedis:
         self.sets[key].update(values)
         return len(self.sets[key]) - before
 
-    async def smembers(self, key: str) -> set[str]:
+    async def smembers(self, key: str) -> builtins.set[str]:
         return set(self.sets.get(key, set()))
 
     async def publish(self, channel: str, message: str) -> int:

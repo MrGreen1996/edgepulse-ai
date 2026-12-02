@@ -28,10 +28,11 @@ jobs:
 
       - name: Gate 1 - Backend & Bot Automated Tests (pytest)
         run: |
-          $ErrorActionPreference = "Stop"
+          $ErrorActionPreference = "Continue"
           $ciVenv = Join-Path $env:RUNNER_TEMP "edgepulse-ci-venv"
           if (-not (Test-Path $ciVenv)) {
             python -m venv $ciVenv
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $py = Join-Path $ciVenv "Scripts\python.exe"
           $pip = Join-Path $ciVenv "Scripts\pip.exe"
@@ -56,7 +57,7 @@ jobs:
 
       - name: Gate 2 - Frontend Typecheck & Production Build
         run: |
-          $ErrorActionPreference = "Stop"
+          $ErrorActionPreference = "Continue"
           $prodEnv = "C:\Apps\EdgePulse\.env"
           if (Test-Path $prodEnv) {
             Get-Content $prodEnv | ForEach-Object {

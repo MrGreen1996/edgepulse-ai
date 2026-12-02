@@ -10,6 +10,37 @@
 $ErrorActionPreference = "Stop"
 $env:PATH = "C:\Program Files\Git\cmd;C:\Program Files\PostgreSQL\16\bin;" + $env:PATH
 
+function Invoke-NativeCommand {
+    param(
+        [scriptblock]$Command,
+        [string]$ErrorMessage = "Native command failed",
+        [switch]$CaptureOutput,
+        [int[]]$AllowedExitCodes = @(0)
+    )
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $global:LASTEXITCODE = 0
+    $capturedText = ""
+    try {
+        if ($CaptureOutput) {
+            $rawOut = & $Command 2>&1
+            $exitCode = $LASTEXITCODE
+            $capturedText = ($rawOut | ForEach-Object { "$_" }) -join "`n"
+        } else {
+            & $Command
+            $exitCode = $LASTEXITCODE
+        }
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    if ($AllowedExitCodes -notcontains $exitCode) {
+        if ($capturedText) { Write-Host $capturedText }
+        throw "$ErrorMessage (exit code $exitCode)"
+    }
+    $global:LASTEXITCODE = 0
+    return $capturedText
+}
+
 function Read-DotEnvFile {
     param([string]$Path)
     $map = @{}
@@ -81,10 +112,13 @@ $gzPath = "${rawSql}.gz"
 $dbSyncUrl = $envMap["DATABASE_URL_SYNC"]
 if (-not $dbSyncUrl) { throw "DATABASE_URL_SYNC missing in $envPath" }
 
-& $pgDump "--dbname=$dbSyncUrl" --no-owner --no-privileges "--file=$rawSql"
-if ($LASTEXITCODE -ne 0) {
+try {
+    Invoke-NativeCommand -ErrorMessage "pg_dump pre-migration backup failed" -Command {
+        & $pgDump "--dbname=$dbSyncUrl" --no-owner --no-privileges "--file=$rawSql"
+    }
+} catch {
     Send-AdminTelegramAlert -EnvMap $envMap -MessageText "❌ <b>EdgePulse Deploy Aborted</b> ($shortSha)`npg_dump pre-migration backup failed."
-    throw "pg_dump failed"
+    throw
 }
 
 $inStream = [System.IO.File]::OpenRead($rawSql)
@@ -114,8 +148,16 @@ foreach ($name in $stopOrder) {
     $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
     if ($svc -and $svc.Status -ne "Stopped") {
         Write-Host "Stopping NSSM service: $name"
-        & nssm stop $name
-        if ($LASTEXITCODE -ne 0) {
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & nssm stop $name
+            $stopExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPref
+            $global:LASTEXITCODE = 0
+        }
+        if ($stopExit -ne 0) {
             Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
         }
     }
@@ -137,35 +179,49 @@ foreach ($name in $stopOrder) {
 }
 
 # 3. Sync repository files without touching .env or existing .venv/node_modules
-& robocopy $SourceDir $DeployDir /MIR `
-    /XD ".git" ".venv" "venv" "node_modules" ".next" "audit_exports" "__pycache__" ".pytest_cache" `
-    /XF ".env" ".env.*" "*.log" "*.sql" "*.sql.gz" `
-    /NFL /NDL /NJH /NJS /NP
-if ($LASTEXITCODE -ge 8) {
-    throw "Robocopy repository sync failed with exit code $LASTEXITCODE"
+Invoke-NativeCommand -AllowedExitCodes @(0, 1, 2, 3, 4, 5, 6, 7) -ErrorMessage "Robocopy repository sync failed" -Command {
+    & robocopy $SourceDir $DeployDir /MIR `
+        /XD ".git" ".venv" "venv" "node_modules" ".next" "audit_exports" "__pycache__" ".pytest_cache" `
+        /XF ".env" ".env.*" "*.log" "*.sql" "*.sql.gz" `
+        /NFL /NDL /NJH /NJS /NP
 }
 
-# 4. Ensure Python 3.14 venv and install packages without pip cache (disk hygiene)
+# 4. Ensure Python venv and install packages without pip cache (disk hygiene)
 $venvDir = Join-Path $DeployDir ".venv"
 $venvPy = Join-Path $venvDir "Scripts\python.exe"
 $venvPip = Join-Path $venvDir "Scripts\pip.exe"
 $venvAlembic = Join-Path $venvDir "Scripts\alembic.exe"
 
 if (-not (Test-Path $venvPy)) {
-    python -m venv $venvDir
+    Invoke-NativeCommand -ErrorMessage "python -m venv failed" -Command { & python -m venv $venvDir }
 }
-& $venvPip install --no-cache-dir -r (Join-Path $DeployDir "backend\requirements.txt") -r (Join-Path $DeployDir "telegram-bot\requirements.txt")
-if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+Invoke-NativeCommand -ErrorMessage "pip install failed" -Command {
+    & $venvPip install --no-cache-dir -r (Join-Path $DeployDir "backend\requirements.txt") -r (Join-Path $DeployDir "telegram-bot\requirements.txt")
+}
 
-# 5. Run Alembic migrations against online Supabase PostgreSQL
+# 5. Run Alembic migrations against online Supabase PostgreSQL (safely handling stderr INFO logs)
+$alembicRev = "unknown"
 Push-Location (Join-Path $DeployDir "backend")
 try {
-    & $venvAlembic upgrade head
-    if ($LASTEXITCODE -ne 0) {
+    try {
+        Invoke-NativeCommand -ErrorMessage "alembic upgrade head failed" -Command {
+            & $venvAlembic upgrade head
+        }
+    } catch {
         Send-AdminTelegramAlert -EnvMap $envMap -MessageText "❌ <b>EdgePulse Migration Failed</b> ($shortSha)`nalembic upgrade head aborted. Backup saved: $(Split-Path $gzPath -Leaf)"
-        throw "alembic upgrade head failed"
+        throw
     }
-    $alembicRev = (& $venvAlembic current 2>&1 | Out-String).Trim()
+
+    $rawAlembicCur = Invoke-NativeCommand -CaptureOutput -ErrorMessage "alembic current failed" -Command {
+        & $venvAlembic current
+    }
+    $revLine = ($rawAlembicCur -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match "^[0-9a-zA-Z_]+(\s+\(head\))?$" } | Select-Object -Last 1)
+    if ($revLine) {
+        $alembicRev = $revLine
+    } else {
+        $alembicRev = ($rawAlembicCur -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("INFO") } | Select-Object -Last 1)
+    }
+    if (-not $alembicRev) { $alembicRev = "head" }
 } finally {
     Pop-Location
 }
@@ -178,43 +234,30 @@ $deployNext = Join-Path $deployFrontend ".next"
 Push-Location $deployFrontend
 try {
     if (Test-Path $sourceNext) {
-        & robocopy $sourceNext $deployNext /MIR /XD "cache" /NFL /NDL /NJH /NJS /NP
-        if ($LASTEXITCODE -ge 8) { throw "Robocopy .next failed ($LASTEXITCODE)" }
-        npm ci --omit=dev
-        if ($LASTEXITCODE -ne 0) { throw "npm ci --omit=dev failed" }
+        Invoke-NativeCommand -AllowedExitCodes @(0, 1, 2, 3, 4, 5, 6, 7) -ErrorMessage "Robocopy .next failed" -Command {
+            & robocopy $sourceNext $deployNext /MIR /XD "cache" /NFL /NDL /NJH /NJS /NP
+        }
+        Invoke-NativeCommand -ErrorMessage "npm ci --omit=dev failed" -Command { & npm ci --omit=dev }
     } else {
-        npm ci
-        if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
-        npm run build
-        if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+        Invoke-NativeCommand -ErrorMessage "npm ci failed" -Command { & npm ci }
+        Invoke-NativeCommand -ErrorMessage "npm run build failed" -Command { & npm run build }
     }
     $nextCache = Join-Path $deployNext "cache"
     if (Test-Path $nextCache) {
         Remove-Item -Recurse -Force $nextCache
     }
-    npm cache clean --force | Out-Null
+    Invoke-NativeCommand -AllowedExitCodes @(0, 1) -ErrorMessage "npm cache clean failed" -Command { & npm cache clean --force } | Out-Null
 } finally {
     Pop-Location
 }
 
-# 7. Install NSSM services if missing and start all 4 services cleanly
-$startOrder = @("EdgePulse-API", "EdgePulse-Worker", "EdgePulse-TelegramBot", "EdgePulse-Web")
-$missingService = $false
-foreach ($name in $startOrder) {
-    if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) {
-        $missingService = $true
-    }
-}
-if ($missingService) {
-    & (Join-Path $PSScriptRoot "install_services.ps1") -DeployDir $DeployDir -LogsDir $LogsDir
-}
+# 7. Always sync NSSM service definitions (direct node.exe for EdgePulse-Web) & start all 4 services
+& (Join-Path $PSScriptRoot "install_services.ps1") -DeployDir $DeployDir -LogsDir $LogsDir
 
+$startOrder = @("EdgePulse-API", "EdgePulse-Worker", "EdgePulse-TelegramBot", "EdgePulse-Web")
 foreach ($name in $startOrder) {
     Write-Host "Starting service: $name"
-    & nssm start $name
-    if ($LASTEXITCODE -ne 0) {
-        Start-Service -Name $name
-    }
+    Invoke-NativeCommand -ErrorMessage "nssm start $name failed" -Command { & nssm start $name }
 }
 
 # 8. Live HTTP health smoke tests (up to 30s retry)
