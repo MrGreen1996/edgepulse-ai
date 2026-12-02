@@ -1,8 +1,9 @@
 "use client";
 
+import type { ECharts } from "echarts/core";
 import { useEffect, useRef } from "react";
 
-type EChartsModule = typeof import("echarts");
+let echartsRegistered = false;
 
 export function EChartsBox({
   option,
@@ -14,16 +15,37 @@ export function EChartsBox({
   className?: string;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const chartRef = useRef<ReturnType<EChartsModule["init"]> | null>(null);
+  const chartRef = useRef<ECharts | null>(null);
 
   useEffect(() => {
     if (typeof window === "undefined" || !containerRef.current) return;
     let disposed = false;
     let observer: ResizeObserver | null = null;
 
-    import("echarts").then((echarts) => {
+    Promise.all([
+      import("echarts/core"),
+      import("echarts/charts"),
+      import("echarts/components"),
+      import("echarts/renderers"),
+    ]).then(([core, charts, components, renderers]) => {
       if (disposed || !containerRef.current) return;
-      const instance = echarts.init(containerRef.current, undefined, { renderer: "canvas" });
+      if (!echartsRegistered) {
+        core.use([
+          charts.LineChart,
+          charts.BarChart,
+          charts.HeatmapChart,
+          charts.ScatterChart,
+          components.GridComponent,
+          components.TooltipComponent,
+          components.LegendComponent,
+          components.VisualMapComponent,
+          components.MarkLineComponent,
+          renderers.CanvasRenderer,
+        ]);
+        echartsRegistered = true;
+      }
+
+      const instance = core.init(containerRef.current, undefined, { renderer: "canvas" });
       chartRef.current = instance;
       instance.setOption(option, true);
 

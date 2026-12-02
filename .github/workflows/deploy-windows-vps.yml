@@ -71,16 +71,41 @@ jobs:
             }
           }
 
+          $env:NEXT_TELEMETRY_DISABLED = "1"
+          $env:NODE_OPTIONS = "--max-old-space-size=1024"
+          $env:UV_THREADPOOL_SIZE = "2"
+
+          $stoppedWeb = $false
+          $buildSucceeded = $false
+
           Push-Location frontend
           try {
             npm ci
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             npx tsc --noEmit
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $webSvc = Get-Service -Name "EdgePulse-Web" -ErrorAction SilentlyContinue
+            if ($null -ne $webSvc -and $webSvc.Status -eq "Running") {
+              Write-Host "Stopping EdgePulse-Web briefly to free Windows commit memory for next build..."
+              & nssm stop EdgePulse-Web 2>&1 | Out-Null
+              $stoppedWeb = $true
+              for ($w = 0; $w -lt 8; $w++) {
+                $svcNow = Get-Service -Name "EdgePulse-Web" -ErrorAction SilentlyContinue
+                if ($null -eq $svcNow -or $svcNow.Status -eq "Stopped") { break }
+                Start-Sleep -Seconds 1
+              }
+            }
+
             npm run build
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $buildSucceeded = $true
           } finally {
             Pop-Location
+            if ($stoppedWeb -and -not $buildSucceeded) {
+              Write-Host "Gate 2 aborted before deploy; restarting EdgePulse-Web..."
+              & nssm start EdgePulse-Web 2>&1 | Out-Null
+            }
           }
 
       - name: Deploy to C:\Apps\EdgePulse & Restart NSSM Services

@@ -429,7 +429,7 @@ void ProcessServerCommands(string hbResponse)
          string sym        = EP_JsonGetString(chunks[i], "symbol", Symbol());
          string tfStr      = EP_JsonGetString(chunks[i], "timeframe", "M15");
          string windowType = EP_JsonGetString(chunks[i], "window_type", "FIXED_30M");
-         int    barsCount  = EP_JsonGetInt(chunks[i], "bars_count", 25);
+         int    barsCount  = MathMax(5, MathMin(60, EP_JsonGetInt(chunks[i], "bars_count", 25)));
          ENUM_TIMEFRAMES tf = EP_StringToTimeframe(tfStr);
          string postBars   = EP_BuildCandlesJson(sym, tf, barsCount);
          string cmdIdJson  = (cmdId != "") ? ("\"" + EP_JsonEscape(cmdId) + "\"") : "null";

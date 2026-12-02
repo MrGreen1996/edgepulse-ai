@@ -262,3 +262,21 @@ async def resolve_ghost_trade(
     await db.commit()
     await db.refresh(ghost)
     return api_success(_serialize_ghost(ghost))
+
+
+@router.delete("/{ghost_id}")
+async def delete_ghost_trade(
+    ghost_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    ghost = await db.get(GhostTrade, ghost_id)
+    if ghost is None or ghost.user_id != current_user.id:
+        raise AppError(
+            code="GHOST_TRADE_NOT_FOUND",
+            message="Ghost trade not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    await db.delete(ghost)
+    await db.commit()
+    return api_success({"id": str(ghost_id), "deleted": True})

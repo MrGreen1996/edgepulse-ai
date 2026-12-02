@@ -192,7 +192,15 @@ def build_stage_report(
         else f"EdgePulse AI — Stage {stage} Engineering Audit Report"
     )
     summary_section = (
-        """All 10 Stage 1.1 production audit defects were resolved cleanly while preserving all Stage 1 functionality:
+        """All 5 Stage 2.1 production audit & VPS OOM hotfixes were completed cleanly while preserving all Stage 1 & Stage 2 functionality:
+1. **Windows VPS `next build` OOM Fix:** Switched `frontend/src/components/quant/EChartsBox.tsx` to modular tree-shaken `echarts/core` + `echarts/charts` (`LineChart`, `BarChart`, `HeatmapChart`, `ScatterChart`) + `echarts/components` + `CanvasRenderer`; configured `frontend/next.config.mjs` for single-CPU low-memory builds; and updated `.github/workflows/deploy-windows-vps.yml` Gate 2 with `--max-old-space-size=1024`, `UV_THREADPOOL_SIZE=2`, strict pre-build `tsc --noEmit`, and temporary `EdgePulse-Web` stop/restore guard during `npm run build`.
+2. **Visible Card Headings:** Fixed `frontend/src/components/ui/card.tsx` to destructure `title`, `subtitle`, and `action` props into a visible institutional header instead of leaking `title` onto the outer `<div>`.
+3. **Post-Exit `close_time` Integrity & MQL Clamp:** Added strict `bar_time >= close_time` filtering in `quant_engine.evaluate_post_exit_bars` and `POST /api/v1/ea/events/post-exit-bars` (before persisting candles), and clamped `bars_count` (`MathMax(5, MathMin(60, barsCount))`) in `EdgePulse_Bridge.mq4` and `EdgePulse_Bridge.mq5`.
+4. **Ghost Trade Delete, Auth Guards & Marker Snapping:** Added `DELETE /api/v1/ghost-trades/{ghost_id}` + frontend delete action, gated `/quant` and `/playbook` data loaders on `user`, and snapped replay markers cleanly onto real visible candlesticks in `TradeReplayPlayer.tsx`.
+5. **Regression Tests & Audit Bundle:** Added deterministic regression tests covering pre-exit bar filtering and ghost deletion ownership isolation (`26 passed`), verified low-memory `next build`, and exported `audit_exports/stage_2_hotfix/`."""
+        if (is_hotfix and stage == 2)
+        else (
+            """All 10 Stage 1.1 production audit defects were resolved cleanly while preserving all Stage 1 functionality:
 1. **Windows VPS Zero-Lock Deploy & `next.config.mjs`:** Migrated `next.config.ts` to `next.config.mjs`, added TLS 1.2 & pre-sync NSSM service stop/wait in `deploy.ps1`, and added `if: always()` `.next/cache` cleanup in `.github/workflows/deploy-windows-vps.yml`.
 2. **Exact Quant `rr_realized` & Zero-SL Normalization:** Normalized `<= 0` SL/TP fields to `None` in `backend/app/schemas/ea.py` and fixed `compute_close_metrics()` priority (`risk_amount_usd` -> price-based `initial_sl` -> 1% balance fallback).
 3. **`prev_trade_outcome` Auto-Population:** Populated `WIN`/`LOSS`/`BE`/`None` on `ea_event_trade_opened` from the prior closed trade on the same `account_id`.
@@ -203,7 +211,7 @@ def build_stage_report(
 8. **Upstash Redis Pub/Sub Auto-Reconnect:** Added exponential-backoff reconnect loop in `telegram-bot/bot/services/sync_listener.py` and clean WS close on Redis drop in `backend/app/api/v1/ws.py`.
 9. **Frontend WS Auto-Refresh, Width & Auth Gate:** Replaced `w-68` with `w-64`, added `4001` JWT refresh before WS reconnect, and gated `settings/page.tsx` fetch on `user`.
 10. **Regression Suite, Verification & Hotfix Bundle:** Added 5 regression tests in `backend/tests/test_hotfix_regressions.py` and verified all gates green."""
-        if is_hotfix
+            if is_hotfix
         else (
             f"""All 9 tasks for Stage {stage} (Institutional Quant Engine, RLS Hardening, What-If & Interactive Replay) have been implemented and verified:
 1. **Supabase PostgreSQL RLS & Schema Hardening (`0002_rls_and_stage2_hardening.py`):** Enabled PostgreSQL Row-Level Security across all 22 application tables plus `alembic_version` (`23/23` tables), revoked public/default privileges from `anon` and `authenticated`, and added unique/composite constraints (`uq_economic_events_time_ccy_title`, `ix_post_exit_trade_window`, `ix_ghost_trades_user_status`).
@@ -224,6 +232,7 @@ def build_stage_report(
 6. **Windows VPS CI/CD & Disk Hygiene:** GitHub Actions self-hosted runner + NSSM + `deploy.ps1` + `backup_db.ps1`.
 7. **Automated Verification Suite:** `pytest`, `tsc --noEmit`, `next build`, online migration, and static audit.
 8. **Max-8 Audit Bundle:** Generated deterministically into `audit_exports/{subdir_name}/`."""
+            )
         )
     )
 

@@ -871,12 +871,19 @@ async def ea_event_post_exit_bars(
             status_code=status.HTTP_404_NOT_FOUND,
         )
 
+    close_dt = ensure_utc(trade.close_time) if trade.close_time is not None else None
+    bars_to_save = [
+        b
+        for b in body.bars
+        if close_dt is None or ensure_utc(b.bar_time) >= close_dt
+    ]
+
     bar_phase = f"POST_EXIT_{body.window_type}"[:24]
     bars_inserted = await bulk_insert_candles(
         db=db,
         trade_id=trade.id,
         bar_phase=bar_phase,
-        bars=body.bars,
+        bars=bars_to_save,
     )
 
     close_reason_hint = (
@@ -892,12 +899,13 @@ async def ea_event_post_exit_bars(
         initial_tp=trade.initial_tp,
         exit_price=trade.exit_price,
         atr_entry=trade.atr_entry,
-        post_exit_bars=body.bars,
+        post_exit_bars=bars_to_save,
         stop_to_atr_ratio=trade.stop_to_atr_ratio,
         final_sl=trade.final_sl,
         net_pnl=trade.net_pnl,
         pip_size=get_pip_size(trade.symbol),
         close_reason=close_reason_hint or None,
+        close_time=close_dt,
     )
 
     now = datetime.now(timezone.utc)

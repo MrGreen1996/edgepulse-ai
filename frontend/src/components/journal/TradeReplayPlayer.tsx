@@ -218,9 +218,23 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
     );
 
     if (markersPluginRef.current) {
+      const snapToCandleTime = (markerUnix: number): number | null => {
+        if (visibleCandles.length === 0 || markerUnix > maxTime) return null;
+        let snapped = visibleCandles[0].time_unix;
+        for (let idx = 0; idx < visibleCandles.length; idx += 1) {
+          if (visibleCandles[idx].time_unix <= markerUnix) {
+            snapped = visibleCandles[idx].time_unix;
+          } else {
+            break;
+          }
+        }
+        return snapped;
+      };
+
       const visibleMarkers = replay.markers
-        .filter((m) => m.time_unix <= maxTime)
         .map((m) => {
+          const snappedTime = snapToCandleTime(m.time_unix);
+          if (snappedTime === null) return null;
           const isBuy = replay.trade.direction === "BUY";
           const position: "belowBar" | "aboveBar" =
             m.type === "ENTRY"
@@ -251,13 +265,15 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
                 ? "circle"
                 : "circle";
           return {
-            time: m.time_unix as UTCTimestamp,
+            time: snappedTime as UTCTimestamp,
             position,
             color,
             shape,
             text: m.label,
           };
-        });
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null)
+        .sort((a, b) => Number(a.time) - Number(b.time));
       markersPluginRef.current.setMarkers(visibleMarkers);
     }
   }, [stepIndex, replay, candles]);

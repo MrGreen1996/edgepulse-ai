@@ -24,6 +24,7 @@ import { useAppStore } from "@/stores/appStore";
 
 export default function PlaybookPage() {
   const locale = useAppStore((s) => s.locale);
+  const user = useAppStore((s) => s.user);
   const t = dictionary[locale];
 
   const [playbooks, setPlaybooks] = useState<PlaybookItem[]>([]);
@@ -48,6 +49,7 @@ export default function PlaybookPage() {
   const [saving, setSaving] = useState(false);
 
   const loadPlaybooks = useCallback(async () => {
+    if (!user) return;
     setLoading(true);
     try {
       const res = await apiClient.listPlaybooks(true);
@@ -60,7 +62,7 @@ export default function PlaybookPage() {
     } finally {
       setLoading(false);
     }
-  }, [selectedId]);
+  }, [user, selectedId]);
 
   useEffect(() => {
     loadPlaybooks();

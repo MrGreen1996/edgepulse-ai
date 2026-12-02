@@ -822,3 +822,140 @@ def test_rls_migration_covers_all_23_tables():
     assert len(mod.ALL_PUBLIC_TABLES) == 23
     assert "alembic_version" in mod.ALL_PUBLIC_TABLES
     assert mod.down_revision == "0001_initial_schema"
+
+
+@pytest.mark.asyncio
+async def test_post_exit_ignores_pre_exit_candles_before_close_time(
+    async_client: httpx.AsyncClient,
+    internal_secret: str,
+):
+    close_dt = datetime(2026, 6, 20, 12, 0, tzinfo=timezone.utc)
+    # Pre-exit bar hit TP (1.0900), while only post-exit bar stayed below TP (1.0845)
+    pure_eval = evaluate_post_exit_bars(
+        direction="BUY",
+        status="CLOSED_BY_SL",
+        actual_entry_price=1.0850,
+        initial_sl=1.0830,
+        initial_tp=1.0900,
+        exit_price=1.0830,
+        atr_entry=0.0020,
+        close_time=close_dt,
+        post_exit_bars=[
+            {"bar_time": (close_dt - timedelta(minutes=15)).isoformat(), "high": 1.0920, "low": 1.0840},
+            {"bar_time": (close_dt + timedelta(minutes=15)).isoformat(), "high": 1.0845, "low": 1.0828},
+        ],
+    )
+    assert pure_eval["bars_evaluated"] == 1
+    assert pure_eval["hit_tp_after_sl"] is False
+
+    ctx = await _register_and_login(async_client, internal_secret, 666111099, "+989126661199", "stage21_pe")
+    open_dt = close_dt - timedelta(minutes=30)
+    op = await async_client.post(
+        "/api/v1/ea/events/trade-opened",
+        headers=ctx["ea_headers"],
+        json={
+            "broker_ticket": 99101,
+            "symbol": "EURUSD",
+            "direction": "BUY",
+            "entry_tf": "M15",
+            "open_time": open_dt.isoformat(),
+            "volume_lots": 1.0,
+            "actual_entry_price": 1.0850,
+            "initial_sl": 1.0830,
+            "initial_tp": 1.0900,
+            "risk_amount_usd": 200.0,
+            "pre_entry_candles": [],
+        },
+    )
+    assert op.status_code == 202
+
+    cl = await async_client.post(
+        "/api/v1/ea/events/trade-closed",
+        headers=ctx["ea_headers"],
+        json={
+            "broker_ticket": 99101,
+            "close_time": close_dt.isoformat(),
+            "exit_price": 1.0830,
+            "gross_pnl": -200.0,
+            "net_pnl": -200.0,
+            "close_reason": "SL",
+            "in_trade_candles": [],
+        },
+    )
+    assert cl.status_code == 202
+
+    # Send mixed pre-exit TP spike bar + quiet post-exit bar -> API must discard pre-exit bar completely
+    pe = await async_client.post(
+        "/api/v1/ea/events/post-exit-bars",
+        headers=ctx["ea_headers"],
+        json={
+            "broker_ticket": 99101,
+            "window_type": "FIXED_30M",
+            "bars": [
+                {
+                    "timeframe": "M15",
+                    "bar_time": (close_dt - timedelta(minutes=15)).isoformat(),
+                    "open": 1.0850,
+                    "high": 1.0925,
+                    "low": 1.0825,
+                    "close": 1.0835,
+                    "tick_volume": 100,
+                },
+                {
+                    "timeframe": "M15",
+                    "bar_time": (close_dt + timedelta(minutes=15)).isoformat(),
+                    "open": 1.0830,
+                    "high": 1.0842,
+                    "low": 1.0826,
+                    "close": 1.0838,
+                    "tick_volume": 120,
+                },
+            ],
+        },
+    )
+    assert pe.status_code == 202
+    pe_data = pe.json()["data"]
+    assert pe_data["candles_received"] == 1
+    assert pe_data["bars_evaluated"] == 1
+    assert pe_data["hit_tp_after_sl"] is False
+
+
+@pytest.mark.asyncio
+async def test_ghost_trade_delete_ownership_isolation(
+    async_client: httpx.AsyncClient,
+    internal_secret: str,
+):
+    owner = await _register_and_login(async_client, internal_secret, 666111081, "+989126661181", "stage21_gh1")
+    other = await _register_and_login(async_client, internal_secret, 666111082, "+989126661182", "stage21_gh2")
+
+    cr = await async_client.post(
+        "/api/v1/ghost-trades",
+        headers=owner["auth_headers"],
+        json={
+            "symbol": "EURUSD",
+            "direction": "BUY",
+            "planned_entry": 1.0810,
+            "planned_sl": 1.0790,
+            "planned_tp": 1.0850,
+            "emotion_tag": "FEAR",
+        },
+    )
+    assert cr.status_code == 201
+    ghost_id = cr.json()["data"]["id"]
+
+    denied = await async_client.delete(
+        f"/api/v1/ghost-trades/{ghost_id}",
+        headers=other["auth_headers"],
+    )
+    assert denied.status_code == 404
+
+    ok = await async_client.delete(
+        f"/api/v1/ghost-trades/{ghost_id}",
+        headers=owner["auth_headers"],
+    )
+    assert ok.status_code == 200
+    assert ok.json()["data"] == {"id": ghost_id, "deleted": True}
+
+    after = await async_client.get("/api/v1/ghost-trades", headers=owner["auth_headers"])
+    assert after.status_code == 200
+    assert after.json()["data"]["summary"]["total_count"] == 0

@@ -10,6 +10,7 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Target,
+  Trash2,
   TrendingUp,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -42,6 +43,7 @@ type QuantTab = "overview" | "mfe_mae" | "what_if" | "post_exit_ghost" | "calend
 
 export default function QuantLabPage() {
   const locale = useAppStore((s) => s.locale);
+  const user = useAppStore((s) => s.user);
   const selectedAccountId = useAppStore((s) => s.selectedAccountId);
   const lastEventAt = useAppStore((s) => s.lastEventAt);
   const t = dictionary[locale];
@@ -85,6 +87,7 @@ export default function QuantLabPage() {
   const [calSyncing, setCalSyncing] = useState(false);
 
   const loadData = useCallback(async () => {
+    if (!user) return;
     setLoading(true);
     const params: Record<string, string | boolean | undefined> = {
       account_id: selectedAccountId || undefined,
@@ -112,7 +115,7 @@ export default function QuantLabPage() {
     } finally {
       setLoading(false);
     }
-  }, [selectedAccountId, symbolFilter, sessionFilter, regimeFilter, newsFilter, calImpact, calCurrency]);
+  }, [user, selectedAccountId, symbolFilter, sessionFilter, regimeFilter, newsFilter, calImpact, calCurrency]);
 
   useEffect(() => {
     loadData();
@@ -175,6 +178,11 @@ export default function QuantLabPage() {
 
   const handleResolveGhost = async (id: string, status: "WON" | "LOST" | "EXPIRED") => {
     await apiClient.resolveGhostTrade(id, { status });
+    await loadData();
+  };
+
+  const handleDeleteGhost = async (id: string) => {
+    await apiClient.deleteGhostTrade(id);
     await loadData();
   };
 
@@ -748,6 +756,14 @@ export default function QuantLabPage() {
                                     </Button>
                                   </>
                                 )}
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  aria-label="Delete ghost trade"
+                                  onClick={() => handleDeleteGhost(g.id)}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                                </Button>
                               </div>
                             </div>
                           ))

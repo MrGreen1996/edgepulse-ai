@@ -1095,6 +1095,7 @@ def evaluate_post_exit_bars(
     net_pnl: float | Decimal | None = None,
     pip_size: float | Decimal | None = None,
     close_reason: str | None = None,
+    close_time: datetime | str | None = None,
 ) -> dict[str, Any]:
     side = direction.upper()
     trade_status = status.upper()
@@ -1134,7 +1135,15 @@ def evaluate_post_exit_bars(
         )
     )
 
-    bars = [b for b in post_exit_bars if to_float(extract_field(b, "high")) is not None and to_float(extract_field(b, "low")) is not None]
+    close_utc = ensure_utc(close_time)
+    bars: list[Any] = []
+    for b in post_exit_bars:
+        if to_float(extract_field(b, "high")) is None or to_float(extract_field(b, "low")) is None:
+            continue
+        bar_ts = ensure_utc(extract_field(b, "bar_time") or extract_field(b, "open_time"))
+        if close_utc is not None and bar_ts is not None and bar_ts < close_utc:
+            continue
+        bars.append(b)
     bars_evaluated = len(bars)
 
     if not bars:

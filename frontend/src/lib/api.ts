@@ -807,6 +807,10 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  deleteGhostTrade: (id: string) =>
+    apiRequest<{ id: string; deleted: boolean }>(`/ghost-trades/${id}`, {
+      method: "DELETE",
+    }),
   listCalendarEvents: (params: Record<string, string | undefined>) => {
     const sp = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
