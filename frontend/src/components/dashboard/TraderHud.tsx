@@ -54,7 +54,7 @@ export function TraderHud({
           </Badge>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <Badge tone="neutral" className="font-num">
             <Flame className="w-3.5 h-3.5 text-amber-400" />
             <span>

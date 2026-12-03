@@ -35,6 +35,7 @@ export function EChartsBox({
           charts.BarChart,
           charts.HeatmapChart,
           charts.ScatterChart,
+          components.TitleComponent,
           components.GridComponent,
           components.TooltipComponent,
           components.LegendComponent,

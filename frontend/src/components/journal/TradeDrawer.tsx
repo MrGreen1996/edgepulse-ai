@@ -3,15 +3,21 @@
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity,
+  Award,
   CheckCircle2,
   Clock,
+  Eye,
   Image as ImageIcon,
   Loader2,
+  MessageSquare,
+  Mic,
+  MicOff,
   Newspaper,
   PlayCircle,
+  Upload,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { TradeReplayPlayer } from "@/components/journal/TradeReplayPlayer";
 import { Badge } from "@/components/ui/badge";
@@ -82,6 +88,15 @@ export function TradeDrawer({
   const [slReason, setSlReason] = useState("");
   const [tpReason, setTpReason] = useState("");
   const [notes, setNotes] = useState("");
+
+  const [recording, setRecording] = useState(false);
+  const [voiceLoading, setVoiceLoading] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [visionLoading, setVisionLoading] = useState(false);
+  const [visionError, setVisionError] = useState<string | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!tradeId) {
@@ -185,6 +200,85 @@ export function TradeDrawer({
     }
   };
 
+  const processAudioBlob = async (blob: Blob, filename: string) => {
+    if (!tradeId) return;
+    setVoiceLoading(true);
+    setVoiceError(null);
+    try {
+      const res = await apiClient.voiceToJournal(blob, filename, tradeId);
+      const v = res.data;
+      if (v.setup_id) setSetupId(v.setup_id);
+      if (v.htf_bias) setHtfBias(v.htf_bias);
+      if (v.confidence_pct !== null && v.confidence_pct !== undefined) {
+        setConfidence(String(v.confidence_pct));
+      }
+      if (v.emotion_before?.[0]) setEmotionBefore(v.emotion_before[0]);
+      if (v.emotion_during?.[0]) setEmotionDuring(v.emotion_during[0]);
+      if (v.emotion_after?.[0]) setEmotionAfter(v.emotion_after[0]);
+      if (v.sl_reason) setSlReason(v.sl_reason);
+      if (v.tp_reason) setTpReason(v.tp_reason);
+      if (v.notes_text || v.transcript) setNotes(v.notes_text || v.transcript);
+      if (v.error_category === "NONE" || v.error_category === "SYSTEMIC_STOP" || v.error_category === "HUMAN_ERROR") {
+        setErrorCategory(v.error_category);
+      }
+      const refreshed = await apiClient.getTradeDetail(tradeId);
+      setDetail(refreshed.data);
+      setSavedBanner(true);
+      onSaved();
+    } catch (err) {
+      setVoiceError(err instanceof Error ? err.message : "Voice transcription failed");
+    } finally {
+      setVoiceLoading(false);
+    }
+  };
+
+  const handleToggleMic = async () => {
+    if (recording && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
+      setRecording(false);
+      return;
+    }
+    setVoiceError(null);
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setVoiceError("Microphone recording not supported in this browser; please upload an audio file.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const rec = new MediaRecorder(stream);
+      chunksRef.current = [];
+      rec.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      rec.onstop = () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        const blob = new Blob(chunksRef.current, { type: rec.mimeType || "audio/webm" });
+        void processAudioBlob(blob, "voice-note.webm");
+      };
+      mediaRecorderRef.current = rec;
+      rec.start();
+      setRecording(true);
+    } catch (err) {
+      setVoiceError(err instanceof Error ? err.message : "Microphone permission denied");
+    }
+  };
+
+  const handleRunVisionAudit = async () => {
+    if (!tradeId) return;
+    setVisionLoading(true);
+    setVisionError(null);
+    try {
+      await apiClient.runVisionAudit(tradeId);
+      const refreshed = await apiClient.getTradeDetail(tradeId);
+      setDetail(refreshed.data);
+      onSaved();
+    } catch (err) {
+      setVisionError(err instanceof Error ? err.message : "Vision audit failed");
+    } finally {
+      setVisionLoading(false);
+    }
+  };
+
   const regimeName =
     detail?.market_regime && typeof detail.market_regime === "object"
       ? String((detail.market_regime as Record<string, unknown>).regime || "UNKNOWN")
@@ -215,16 +309,22 @@ export function TradeDrawer({
             animate={{ x: 0 }}
             exit={{ x: locale === "fa" ? "-100%" : "100%" }}
             transition={{ type: "spring", stiffness: 260, damping: 28 }}
-            className="relative z-10 w-full max-w-3xl bg-[#0B101C] border-s border-[#1E293B] h-full overflow-y-auto p-6 space-y-5"
+            className="relative z-10 w-full sm:max-w-3xl bg-[#0B101C] border-s border-[#1E293B] h-full overflow-y-auto overflow-x-hidden p-4 sm:p-6 space-y-5"
           >
-            <div className="flex items-center justify-between border-b border-[#1E293B] pb-4">
-              <div>
+            <div className="flex items-center justify-between border-b border-[#1E293B] pb-4 gap-2">
+              <div className="min-w-0">
                 <h2 className="text-base font-bold text-slate-100">{t.journal.drawerTitle}</h2>
                 {detail && (
                   <div className="text-xs text-slate-400 font-num mt-0.5 flex flex-wrap items-center gap-2">
                     <span>
                       #{detail.broker_ticket} • {detail.symbol} • {detail.direction}
                     </span>
+                    {detail.discipline_score !== null && detail.discipline_score !== undefined && (
+                      <Badge tone={detail.discipline_score >= 80 ? "emerald" : detail.discipline_score >= 55 ? "amber" : "crimson"}>
+                        <Award className="w-3 h-3 me-1 inline" />
+                        {t.journal.disciplineScore}: {detail.discipline_score}/100
+                      </Badge>
+                    )}
                     {regimeName && <Badge tone="cyan">{regimeName}</Badge>}
                     {isNewsTrade && (
                       <Badge tone="amber">
@@ -246,29 +346,29 @@ export function TradeDrawer({
             </div>
 
             {/* Sub-Tab Switcher: Details & Journal vs Candle Replay */}
-            <div className="flex items-center gap-2 border-b border-[#1E293B] pb-3">
+            <div className="flex flex-nowrap overflow-x-auto no-scrollbar items-center gap-2 border-b border-[#1E293B] pb-3">
               <button
                 type="button"
                 onClick={() => setActiveTab("details")}
-                className={`px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 cursor-pointer transition-colors ${
+                className={`shrink-0 whitespace-nowrap px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 cursor-pointer transition-colors ${
                   activeTab === "details"
                     ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
                     : "text-slate-400 hover:text-slate-200 border border-transparent"
                 }`}
               >
-                <Activity className="w-3.5 h-3.5" />
+                <Activity className="w-3.5 h-3.5 shrink-0" />
                 <span>{t.journal.detailsTab}</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab("replay")}
-                className={`px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 cursor-pointer transition-colors ${
+                className={`shrink-0 whitespace-nowrap px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 cursor-pointer transition-colors ${
                   activeTab === "replay"
                     ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
                     : "text-slate-400 hover:text-slate-200 border border-transparent"
                 }`}
               >
-                <PlayCircle className="w-3.5 h-3.5" />
+                <PlayCircle className="w-3.5 h-3.5 shrink-0" />
                 <span>{t.journal.replayTab}</span>
               </button>
             </div>
@@ -355,9 +455,9 @@ export function TradeDrawer({
                       {detail.interventions.map((iv) => (
                         <div
                           key={iv.id}
-                          className="rounded-xl border border-[#1E293B] bg-[#111827]/70 p-3 flex items-center justify-between gap-2 text-xs"
+                          className="rounded-xl border border-[#1E293B] bg-[#111827]/70 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
                         >
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
                             <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                             <Badge tone={iv.intervention_type === "SL_WIDENED" ? "crimson" : "amber"}>
                               {iv.intervention_type}
@@ -366,7 +466,7 @@ export function TradeDrawer({
                               SL: {formatPrice(iv.old_sl)} → {formatPrice(iv.new_sl)}
                             </span>
                           </div>
-                          <span className="font-num text-slate-500">
+                          <span className="font-num text-slate-500 shrink-0">
                             {formatDateTime(iv.event_time, locale)}
                           </span>
                         </div>
@@ -375,11 +475,79 @@ export function TradeDrawer({
                   )}
                 </div>
 
-                {/* Screenshots Gallery */}
+                {/* Screenshots Gallery & Vision AI Audit */}
                 <div className="space-y-2.5">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                    {t.journal.screenshots}
-                  </h3>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                      {t.journal.screenshots}
+                    </h3>
+                    {detail.media.length > 0 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={visionLoading}
+                        onClick={() => void handleRunVisionAudit()}
+                        className="gap-1.5 text-xs"
+                      >
+                        {visionLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5 text-cyan-400" />
+                        )}
+                        <span>{visionLoading ? t.journal.auditing : t.journal.runVisionAudit}</span>
+                      </Button>
+                    )}
+                  </div>
+                  {visionError && (
+                    <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                      {visionError}
+                    </div>
+                  )}
+                  {detail.journal_entry?.ai_vision_audit && (
+                    <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-3 space-y-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-cyan-200">{t.journal.visionAudit}</span>
+                        <div className="flex items-center gap-2">
+                          <Badge
+                            tone={
+                              detail.journal_entry.ai_vision_audit.verdict === "ALIGNED"
+                                ? "emerald"
+                                : detail.journal_entry.ai_vision_audit.verdict === "PARTIAL"
+                                  ? "amber"
+                                  : "crimson"
+                            }
+                          >
+                            {detail.journal_entry.ai_vision_audit.verdict}
+                          </Badge>
+                          <Badge tone="cyan" className="font-num">
+                            {detail.journal_entry.ai_vision_audit.alignment_score}/100
+                          </Badge>
+                        </div>
+                      </div>
+                      <p className="text-slate-200">
+                        {locale === "fa"
+                          ? detail.journal_entry.ai_vision_audit.coaching_note_fa
+                          : detail.journal_entry.ai_vision_audit.coaching_note_en}
+                      </p>
+                      {detail.journal_entry.ai_vision_audit.visual_observations?.length > 0 && (
+                        <ul className="list-disc list-inside text-slate-400 space-y-0.5">
+                          {detail.journal_entry.ai_vision_audit.visual_observations.map((obs, idx) => (
+                            <li key={idx}>{obs}</li>
+                          ))}
+                        </ul>
+                      )}
+                      {detail.journal_entry.ai_vision_audit.rule_violations?.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {detail.journal_entry.ai_vision_audit.rule_violations.map((rv, idx) => (
+                            <Badge key={idx} tone="crimson">
+                              {rv}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {detail.media.length === 0 ? (
                     <div className="text-xs text-slate-500 rounded-xl border border-[#1E293B] p-3 flex items-center gap-2">
                       <ImageIcon className="w-4 h-4" />
@@ -416,11 +584,43 @@ export function TradeDrawer({
                   )}
                 </div>
 
+                {/* Mentor Feedback Section */}
+                <div className="space-y-2.5">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                    <MessageSquare className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>{t.journal.mentorComments}</span>
+                  </h3>
+                  {!detail.mentor_comments || detail.mentor_comments.length === 0 ? (
+                    <div className="text-xs text-slate-500 rounded-xl border border-[#1E293B] p-3">
+                      {t.journal.noMentorComments}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {detail.mentor_comments.map((mc) => (
+                        <div
+                          key={mc.id}
+                          className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3 space-y-1 text-xs"
+                        >
+                          <div className="flex items-center justify-between text-emerald-300 font-semibold">
+                            <span>{mc.mentor_name}</span>
+                            {mc.created_at && (
+                              <span className="font-num text-[11px] text-slate-400">
+                                {formatDateTime(mc.created_at, locale)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-slate-200">{mc.comment_text}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 {/* Quick Journal Form */}
                 <form onSubmit={handleSave} className="glass-card rounded-2xl p-4 space-y-4">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-sm font-semibold text-slate-100">{t.journal.quickJournal}</h3>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {previewGrade && (
                         <Badge tone={previewGrade.startsWith("A") ? "emerald" : previewGrade === "B" ? "amber" : "crimson"}>
                           {t.journal.setupGrade}: {previewGrade}
@@ -430,6 +630,60 @@ export function TradeDrawer({
                         <Badge tone="cyan">{detail.journal_entry.completed_via}</Badge>
                       )}
                     </div>
+                  </div>
+
+                  {/* Voice-to-Journal AI Toolbar */}
+                  <div className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-300">{t.journal.voiceJournal}</span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={recording ? "danger" : "secondary"}
+                          disabled={voiceLoading}
+                          onClick={() => void handleToggleMic()}
+                          className="gap-1.5 text-xs"
+                        >
+                          {voiceLoading ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : recording ? (
+                            <MicOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Mic className="w-3.5 h-3.5 text-emerald-400" />
+                          )}
+                          <span>{recording ? t.journal.stopRecord : t.journal.voiceJournal}</span>
+                        </Button>
+                        <input
+                          ref={audioInputRef}
+                          type="file"
+                          accept="audio/*"
+                          className="hidden"
+                          onChange={(ev) => {
+                            const f = ev.target.files?.[0];
+                            if (f) void processAudioBlob(f, f.name);
+                            ev.target.value = "";
+                          }}
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={voiceLoading}
+                          onClick={() => audioInputRef.current?.click()}
+                          className="gap-1.5 text-xs"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>{t.journal.uploadAudio}</span>
+                        </Button>
+                      </div>
+                    </div>
+                    {voiceError && <p className="text-[11px] text-red-400">{voiceError}</p>}
+                    {detail.journal_entry?.voice_transcript && (
+                      <p className="text-[11px] text-slate-400 bg-[#111827] rounded-lg px-2.5 py-1.5">
+                        {detail.journal_entry.voice_transcript}
+                      </p>
+                    )}
                   </div>
 
                   {savedBanner && (

@@ -13,11 +13,12 @@ class BackendApiClient:
     def __init__(self, settings: BotSettings | None = None) -> None:
         self.settings = settings or get_bot_settings()
 
-    def _headers(self, telegram_id: int | None = None) -> dict[str, str]:
+    def _headers(self, telegram_id: int | None = None, json_content: bool = True) -> dict[str, str]:
         headers = {
             "X-Internal-Secret": self.settings.internal_secret,
-            "Content-Type": "application/json",
         }
+        if json_content:
+            headers["Content-Type"] = "application/json"
         if telegram_id is not None:
             headers["X-Telegram-Id"] = str(telegram_id)
         return headers
@@ -90,3 +91,146 @@ class BackendApiClient:
                 err = data.get("error") or {}
                 raise RuntimeError(err.get("message", f"Ghost trade error {resp.status_code}"))
             return data["data"]
+
+    async def voice_to_journal(
+        self,
+        telegram_id: int,
+        audio_bytes: bytes,
+        mime_type: str = "audio/ogg",
+        trade_id: str | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/voice-journal"
+        form_data = {"telegram_id": str(telegram_id)}
+        if trade_id:
+            form_data["trade_id"] = trade_id
+        async with httpx.AsyncClient(timeout=25.0, trust_env=False) as client:
+            resp = await client.post(
+                url,
+                data=form_data,
+                files={"file": ("voice.ogg", audio_bytes, mime_type)},
+                headers=self._headers(json_content=False),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Voice journal error {resp.status_code}"))
+            return data["data"]
+
+    async def flight_check(
+        self,
+        telegram_id: int,
+        symbol: str,
+        direction: str,
+        idea_text: str | None = None,
+        image_bytes: bytes | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/flight-check"
+        form_data = {
+            "telegram_id": str(telegram_id),
+            "symbol": symbol,
+            "direction": direction,
+        }
+        if idea_text:
+            form_data["idea_text"] = idea_text
+        files = {"file": ("chart.png", image_bytes, "image/png")} if image_bytes else None
+        async with httpx.AsyncClient(timeout=25.0, trust_env=False) as client:
+            resp = await client.post(
+                url,
+                data=form_data,
+                files=files,
+                headers=self._headers(json_content=False),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Flight check error {resp.status_code}"))
+            return data["data"]
+
+    async def edge_chat(self, telegram_id: int, question: str) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/edge-chat"
+        async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+            resp = await client.post(
+                url,
+                json={"telegram_id": telegram_id, "question": question},
+                headers=self._headers(),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Edge chat error {resp.status_code}"))
+            return data["data"]
+
+    async def daily_checkin(
+        self,
+        telegram_id: int,
+        sleep_score: int,
+        stress_score: int,
+        focus_score: int,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/checkin"
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+            resp = await client.post(
+                url,
+                json={
+                    "telegram_id": telegram_id,
+                    "sleep_score": sleep_score,
+                    "stress_score": stress_score,
+                    "focus_score": focus_score,
+                    "notes": notes,
+                },
+                headers=self._headers(),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Check-in error {resp.status_code}"))
+            return data["data"]
+
+    async def get_hud(self, telegram_id: int) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/hud/{telegram_id}"
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+            resp = await client.get(url, headers=self._headers())
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"HUD error {resp.status_code}"))
+            return data["data"]
+
+    async def control_lock(
+        self,
+        telegram_id: int,
+        action: str = "LOCK",
+        duration_minutes: int = 30,
+        reason: str = "TELEGRAM_COMMAND",
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/lock"
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+            resp = await client.post(
+                url,
+                json={
+                    "telegram_id": telegram_id,
+                    "action": action,
+                    "duration_minutes": duration_minutes,
+                    "reason": reason,
+                },
+                headers=self._headers(),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Lock control error {resp.status_code}"))
+            return data["data"]
+
+    async def get_verified_card_png(self, telegram_id: int) -> bytes:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/verified-card/{telegram_id}?format=png"
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+            resp = await client.get(url, headers=self._headers(json_content=False))
+            if resp.status_code >= 400:
+                try:
+                    err = resp.json().get("error") or {}
+                    msg = err.get("message", f"Verified card error {resp.status_code}")
+                except Exception:
+                    msg = f"Verified card error {resp.status_code}"
+                raise RuntimeError(msg)
+            return resp.content

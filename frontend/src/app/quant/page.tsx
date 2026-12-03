@@ -219,11 +219,11 @@ export default function QuantLabPage() {
             <p className="text-xs text-slate-400 mt-1">{t.quant.subtitle}</p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
             <select
               value={symbolFilter}
               onChange={(e) => setSymbolFilter(e.target.value)}
-              className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
+              className="h-9 w-full sm:w-auto min-w-0 rounded-xl border border-[#1E293B] bg-[#0B101C] px-2.5 sm:px-3 text-xs text-slate-200"
             >
               <option value="ALL">{t.quant.filters.allSymbols}</option>
               {(overview?.symbols_available ?? []).map((sym) => (
@@ -270,7 +270,7 @@ export default function QuantLabPage() {
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex flex-wrap gap-2 border-b border-[#1E293B] pb-3">
+        <div className="flex flex-nowrap overflow-x-auto no-scrollbar gap-2 border-b border-[#1E293B] pb-3">
           {tabs.map((tb) => {
             const Icon = tb.icon;
             const active = tab === tb.id;
@@ -279,13 +279,13 @@ export default function QuantLabPage() {
                 key={tb.id}
                 type="button"
                 onClick={() => setTab(tb.id)}
-                className={`px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 border cursor-pointer transition-colors ${
+                className={`shrink-0 whitespace-nowrap px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 border cursor-pointer transition-colors ${
                   active
                     ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/40"
                     : "bg-[#0B101C] text-slate-400 border-[#1E293B] hover:text-slate-200"
                 }`}
               >
-                <Icon className="w-4 h-4" />
+                <Icon className="w-4 h-4 shrink-0" />
                 <span>{tb.label}</span>
               </button>
             );
@@ -423,7 +423,7 @@ export default function QuantLabPage() {
                   <Card title={t.quant.metrics.newsImpact}>
                     {overview?.news_vs_normal && (
                       <div className="space-y-3 text-xs">
-                        <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 flex justify-between">
+                        <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 flex flex-wrap items-center justify-between gap-1.5">
                           <span className="text-amber-300 font-semibold">News Window (±30m)</span>
                           <span className="font-num text-slate-200">
                             {overview.news_vs_normal.news_days.total_trades}T | WR{" "}
@@ -431,7 +431,7 @@ export default function QuantLabPage() {
                             {formatR(overview.news_vs_normal.news_days.total_r)}
                           </span>
                         </div>
-                        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 flex justify-between">
+                        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 flex flex-wrap items-center justify-between gap-1.5">
                           <span className="text-emerald-300 font-semibold">Normal Conditions</span>
                           <span className="font-num text-slate-200">
                             {overview.news_vs_normal.normal_days.total_trades}T | WR{" "}
@@ -648,7 +648,7 @@ export default function QuantLabPage() {
                           <option value="SELL">SELL</option>
                         </select>
                       </div>
-                      <div className="grid grid-cols-3 gap-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         <Input
                           type="number"
                           step="any"
@@ -698,7 +698,7 @@ export default function QuantLabPage() {
                   </Card>
 
                   <div className="xl:col-span-2 space-y-4">
-                    <div className="grid grid-cols-3 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <Card className="p-3.5">
                         <div className="text-[11px] text-slate-400">{t.quant.ghost.totalCost}</div>
                         <div className="text-lg font-bold font-num text-amber-300 mt-1">
@@ -784,8 +784,8 @@ export default function QuantLabPage() {
                             key={pe.id}
                             className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3 text-xs space-y-1"
                           >
-                            <div className="flex items-center justify-between">
-                              <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <Badge tone="neutral">#{pe.broker_ticket} {pe.symbol}</Badge>
                                 <Badge tone={pe.hit_tp_after_sl ? "crimson" : "cyan"}>{pe.window_type}</Badge>
                                 {pe.hit_tp_after_sl && <Badge tone="crimson">STOP HUNT</Badge>}
@@ -809,9 +809,9 @@ export default function QuantLabPage() {
                         postExitNm?.near_miss_summary.items.map((nm) => (
                           <div
                             key={nm.id}
-                            className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3 flex items-center justify-between text-xs"
+                            className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
                           >
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <Badge tone="amber">{nm.symbol} {nm.direction}</Badge>
                               {nm.tag && <Badge tone="cyan">{nm.tag}</Badge>}
                               <span className="font-num text-slate-300">
@@ -834,7 +834,7 @@ export default function QuantLabPage() {
             {tab === "calendar" && (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <select
                       value={calImpact}
                       onChange={(e) => setCalImpact(e.target.value)}
@@ -868,7 +868,32 @@ export default function QuantLabPage() {
                   {calendarEvents.length === 0 ? (
                     <div className="p-8 text-center text-xs text-slate-400">{t.quant.cal.noEvents}</div>
                   ) : (
-                    <div className="overflow-x-auto">
+                    <>
+                      <div className="md:hidden space-y-2">
+                        {calendarEvents.map((ev) => (
+                          <div
+                            key={ev.id}
+                            className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3 space-y-1.5 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span className="font-bold text-slate-100">{ev.currency}</span>
+                                <Badge tone={ev.impact === "HIGH" ? "crimson" : "amber"}>{ev.impact}</Badge>
+                              </div>
+                              <span className="font-num text-[11px] text-slate-400">
+                                {formatDateTime(ev.event_time, locale)}
+                              </span>
+                            </div>
+                            <div className="text-slate-200">{ev.title}</div>
+                            <div className="font-num text-[11px] text-slate-400 flex flex-wrap gap-3">
+                              <span>F: {ev.forecast || "—"}</span>
+                              <span>P: {ev.previous || "—"}</span>
+                              <span className="text-cyan-300">A: {ev.actual || "—"}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="hidden md:block overflow-x-auto">
                       <table className="w-full text-xs">
                         <thead>
                           <tr className="border-b border-[#1E293B] text-slate-400 text-start">
@@ -900,6 +925,7 @@ export default function QuantLabPage() {
                         </tbody>
                       </table>
                     </div>
+                    </>
                   )}
                 </Card>
               </div>

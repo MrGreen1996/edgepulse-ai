@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from uuid import UUID
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -53,5 +55,22 @@ def quick_journal_keyboard(trade_id: str | UUID) -> InlineKeyboardMarkup:
                     callback_data=f"jr:{trade_hex}:e:DISCIPLINED",
                 ),
             ],
+        ]
+    )
+
+
+def risk_cooldown_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="❄️ فعال‌سازی Cool-Down (۳۰ دقیقه)",
+                    callback_data="cooldown:30",
+                ),
+                InlineKeyboardButton(
+                    text="🔒 قفل سخت (۶۰ دقیقه)",
+                    callback_data="cooldown:60",
+                ),
+            ]
         ]
     )

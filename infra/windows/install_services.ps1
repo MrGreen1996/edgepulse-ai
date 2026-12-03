@@ -39,9 +39,9 @@ $services = @(
         Name    = "EdgePulse-API"
         Display = "EdgePulse AI FastAPI Core (8020)"
         App     = $venvPy
-        Args    = "-m uvicorn app.main:app --host 127.0.0.1 --port 8020"
+        Args    = "-m uvicorn app.main:app --host 127.0.0.1 --port 8020 --workers 1 --limit-concurrency 64 --timeout-keep-alive 15"
         Dir     = (Join-Path $DeployDir "backend")
-        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1")
+        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1", "PYTHONOPTIMIZE=1")
     },
     @{
         Name    = "EdgePulse-Worker"
@@ -49,7 +49,7 @@ $services = @(
         App     = $venvPy
         Args    = "-m arq app.workers.arq_worker.WorkerSettings"
         Dir     = (Join-Path $DeployDir "backend")
-        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1")
+        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1", "PYTHONOPTIMIZE=1")
     },
     @{
         Name    = "EdgePulse-TelegramBot"
@@ -57,7 +57,7 @@ $services = @(
         App     = $venvPy
         Args    = "-m bot.main"
         Dir     = (Join-Path $DeployDir "telegram-bot")
-        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1")
+        Env     = @("PYTHONUNBUFFERED=1", "PYTHONUTF8=1", "PYTHONOPTIMIZE=1")
     },
     @{
         Name    = "EdgePulse-Web"
@@ -65,7 +65,7 @@ $services = @(
         App     = $nodeExe
         Args    = "node_modules\next\dist\bin\next start -H 127.0.0.1 -p 3020"
         Dir     = (Join-Path $DeployDir "frontend")
-        Env     = @("NODE_ENV=production", "PORT=3020")
+        Env     = @("NODE_ENV=production", "PORT=3020", "NODE_OPTIONS=--max-old-space-size=384")
     }
 )
 

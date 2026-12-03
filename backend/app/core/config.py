@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
@@ -53,6 +55,10 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     GEMINI_FLASH_MODEL: str = "gemini-2.5-flash"
     GEMINI_PRO_MODEL: str = "gemini-2.5-pro"
+
+    FCM_SERVER_KEY: str = ""
+    FCM_PROJECT_ID: str = ""
+    RATE_LIMIT_ENABLED: bool = True
 
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 30

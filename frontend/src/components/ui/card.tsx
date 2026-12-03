@@ -25,8 +25,8 @@ export function Card({
       {...props}
     >
       {(title || subtitle || action) && (
-        <div className="mb-3 pb-2.5 border-b border-[#1E293B] flex items-center justify-between gap-2">
-          <div>
+        <div className="mb-3 pb-2.5 border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
             {title && (
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
                 {title}

@@ -15,7 +15,7 @@ from app.core.redis import RedisManager
 from app.core.responses import AppError, api_success
 from app.models.analytics import Playbook
 from app.models.trading import PostExitAnalysis, Trade, TradeCandle, TradeJournalEntry
-from app.models.user import User
+from app.models.user import MentorShareAndComment, User
 from app.schemas.trades import (
     TradeDetailOut,
     TradeInterventionOut,
@@ -24,6 +24,7 @@ from app.schemas.trades import (
     TradeMediaOut,
     TradeSummaryOut,
 )
+from app.services.gamification import evaluate_and_apply_trade_gamification
 from app.services.quant_engine import compute_r_gap_diagnostics, to_float
 from app.services.storage import SupabaseStorageClient, storage_client
 from app.services.trade_ingest import ensure_utc
@@ -315,6 +316,9 @@ async def get_trade_detail(
             error_category=je.error_category,
             error_tags=je.error_tags,
             notes_text=je.notes_text,
+            voice_transcript=je.voice_transcript,
+            voice_storage_path=je.voice_storage_path,
+            ai_vision_audit=je.ai_vision_audit,
             checklist_snapshot=je.checklist_snapshot,
             is_completed=je.is_completed,
             completed_via=je.completed_via,
@@ -323,6 +327,26 @@ async def get_trade_detail(
         if je
         else None
     )
+
+    mentor_rows = (
+        await db.execute(
+            select(MentorShareAndComment)
+            .where(
+                MentorShareAndComment.trade_id == trade.id,
+                MentorShareAndComment.comment_text.is_not(None),
+            )
+            .order_by(MentorShareAndComment.created_at.desc())
+        )
+    ).scalars().all()
+    mentor_comments_out = [
+        {
+            "id": str(m.id),
+            "mentor_name": m.mentor_name,
+            "comment_text": m.comment_text,
+            "created_at": ensure_utc(m.created_at).isoformat() if m.created_at else None,
+        }
+        for m in mentor_rows
+    ]
 
     detail = TradeDetailOut(
         id=trade.id,
@@ -374,6 +398,7 @@ async def get_trade_detail(
         news_proximity=trade.news_proximity,
         potential_gap=compute_r_gap_diagnostics(trade),
         post_exit_analyses=post_exit_out,
+        mentor_comments=mentor_comments_out,
         journal_entry=journal_out,
         interventions=interventions_out,
         media=media_out,
@@ -467,6 +492,8 @@ async def patch_trade_journal(
     journal.updated_at = now
     trade.updated_at = now
 
+    await db.flush()
+    await evaluate_and_apply_trade_gamification(db, trade.id)
     await db.commit()
     await db.refresh(journal)
 
@@ -509,6 +536,9 @@ async def patch_trade_journal(
             error_category=journal.error_category,
             error_tags=journal.error_tags,
             notes_text=journal.notes_text,
+            voice_transcript=journal.voice_transcript,
+            voice_storage_path=journal.voice_storage_path,
+            ai_vision_audit=journal.ai_vision_audit,
             checklist_snapshot=journal.checklist_snapshot,
             is_completed=journal.is_completed,
             completed_via=journal.completed_via,

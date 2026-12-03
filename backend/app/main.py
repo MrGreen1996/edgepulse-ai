@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -7,6 +9,7 @@ from app.api.v1.router import api_v1_router
 from app.api.v1.ws import ws_router
 from app.core.config import get_settings
 from app.core.db import engine
+from app.core.rate_limit import enforce_rate_limit
 from app.core.redis import redis_manager
 from app.core.responses import register_exception_handlers
 
@@ -40,6 +43,9 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
+        limited = await enforce_rate_limit(request)
+        if limited is not None:
+            return limited
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")

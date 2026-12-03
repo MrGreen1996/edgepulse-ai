@@ -133,6 +133,24 @@ export interface TradeMediaItem {
   captured_at: string;
 }
 
+export interface VisionAuditResult {
+  alignment_score: number;
+  verdict: "ALIGNED" | "PARTIAL" | "CONTRADICTS";
+  visual_observations: string[];
+  rule_violations: string[];
+  coaching_note_fa: string;
+  coaching_note_en: string;
+  discipline_score?: number | null;
+}
+
+export interface MentorCommentItem {
+  id: string;
+  trade_id?: string | null;
+  mentor_name: string;
+  comment_text: string;
+  created_at: string | null;
+}
+
 export interface TradeJournalEntry {
   id: string;
   trade_id: string;
@@ -149,6 +167,9 @@ export interface TradeJournalEntry {
   error_category: string;
   error_tags: string[] | null;
   notes_text: string | null;
+  voice_transcript?: string | null;
+  voice_storage_path?: string | null;
+  ai_vision_audit?: VisionAuditResult | null;
   checklist_snapshot?: Record<string, unknown> | null;
   is_completed: boolean;
   completed_via: string | null;
@@ -190,6 +211,7 @@ export interface TradeDetail extends TradeSummary {
   interventions: TradeIntervention[];
   media: TradeMediaItem[];
   candle_counts: Record<string, number>;
+  mentor_comments?: MentorCommentItem[];
 }
 
 export interface BacktestStats {
@@ -519,6 +541,316 @@ export interface NotificationPrefs {
   registered_devices_count: number;
 }
 
+export interface VoiceToJournalResponse {
+  trade_id: string;
+  symbol: string;
+  direction: string;
+  setup_id: string | null;
+  setup_name: string | null;
+  voice_storage_path: string;
+  discipline_score: number | null;
+  transcript: string;
+  htf_bias: "BULLISH" | "BEARISH" | "NEUTRAL" | null;
+  htf_aligned: boolean | null;
+  confidence_pct: number | null;
+  emotion_before: string[];
+  emotion_during: string[];
+  emotion_after: string[];
+  sl_reason: string | null;
+  tp_reason: string | null;
+  error_category: string;
+  error_tags: string[];
+  notes_text: string | null;
+}
+
+export interface FlightCheckResponse {
+  verdict: "GREEN" | "YELLOW" | "RED";
+  readiness_score: number;
+  risk_check_ok: boolean;
+  news_check_ok: boolean;
+  playbook_check_ok: boolean;
+  warnings: string[];
+  forced_guardrails: string[];
+  summary_fa: string;
+  summary_en: string;
+  news_proximity?: Record<string, unknown>;
+  risk_snapshot?: {
+    daily_hp_remaining_pct: number;
+    tilt_meter_score: number;
+    is_hard_locked: boolean;
+  };
+}
+
+export interface DebriefResult {
+  period_type: string;
+  biggest_strength_fa: string;
+  biggest_strength_en: string;
+  biggest_leak_title: string;
+  biggest_leak_usd: number;
+  biggest_leak_r: number;
+  prescription_rules: string[];
+  suggested_quest: {
+    code: string;
+    title_fa: string;
+    title_en: string;
+    criteria_type: string;
+    target_count: number;
+    xp_reward: number;
+  };
+  created_quest_id?: string | null;
+  telemetry?: Record<string, unknown>;
+}
+
+export interface DebriefHistoryItem {
+  id: string;
+  interaction_type: string;
+  channel: string;
+  structured_response: DebriefResult;
+  model_used: string | null;
+  tokens_used: number | null;
+  created_at: string | null;
+}
+
+export interface EdgeChatResponse {
+  question: string;
+  answer_markdown: string;
+  tool_data_used: Array<{ tool: string; args: Record<string, unknown>; result: unknown }>;
+  chart_spec: {
+    type: "bar" | "line";
+    title: string;
+    labels: string[];
+    values: number[];
+  } | null;
+}
+
+export interface RealityGapReport {
+  generated_at: string;
+  total_trades_analyzed: number;
+  reality_gap_count: number;
+  gaps: Array<{
+    metric: string;
+    severity: "HIGH" | "MEDIUM" | "LOW";
+    declared_value: string;
+    observed_value: string;
+    message_fa: string;
+    message_en: string;
+  }>;
+  summary_fa: string;
+  summary_en: string;
+}
+
+export interface TraderDnaSnapshot {
+  calibration_stage: number;
+  total_tracked_trades: number;
+  calibration_progress_pct: number;
+  friction_mode: string;
+  archetype_label: string | null;
+  declared_profile: Record<string, unknown> | null;
+  observed_profile: Record<string, unknown> | null;
+  reality_gap_report: RealityGapReport | null;
+  tone_preference: string;
+}
+
+export interface OnboardingQuizResponse {
+  dna_id: string;
+  calibration_stage: number;
+  calibration_progress_pct: number;
+  archetype_label: string;
+  declared_profile: Record<string, unknown>;
+  starter_playbooks: Array<{
+    name: string;
+    style_category: string;
+    description: string;
+    preferred_sessions: string[];
+  }>;
+}
+
+export interface DailyReadinessSnapshot {
+  trade_date: string;
+  checked_in: boolean;
+  sleep_score: number | null;
+  stress_score: number | null;
+  focus_score: number | null;
+  readiness_index: number | null;
+  daily_focus_rule: string;
+  notes: string | null;
+  checked_in_via: string | null;
+  active_quests: Array<{
+    id: string;
+    code: string;
+    title: string;
+    progress_current: number;
+    progress_target: number;
+    xp_reward: number;
+  }>;
+  upcoming_news: Array<{
+    id: string;
+    event_time: string | null;
+    currency: string;
+    impact: string;
+    title: string;
+  }>;
+}
+
+export interface GamificationOverview {
+  profile: {
+    total_xp: number;
+    next_rank_xp: number;
+    level_rank: string;
+    league_tier: string;
+    current_discipline_streak: number;
+    longest_discipline_streak: number;
+    current_journal_streak: number;
+    tilt_meter_score: number;
+    daily_hp_remaining_pct: number;
+  };
+  quests: Array<{
+    id: string;
+    code: string;
+    title: string;
+    description: string | null;
+    progress_current: number;
+    progress_target: number;
+    status: string;
+    xp_reward: number;
+    expires_at: string | null;
+    earned_at: string | null;
+  }>;
+  badges: Array<{
+    id: string;
+    code: string;
+    title: string;
+    description: string | null;
+    xp_reward: number;
+    earned_at: string | null;
+  }>;
+  recent_scores: Array<{
+    trade_id: string;
+    symbol: string;
+    direction: string;
+    discipline_score: number;
+    xp_awarded: number;
+    close_time: string | null;
+  }>;
+}
+
+export interface LeaderboardRow {
+  rank: number;
+  handle: string;
+  is_self: boolean;
+  level_rank: string;
+  league_tier: string;
+  avg_discipline_score: number;
+  total_xp: number;
+  total_r: number;
+  discipline_streak: number;
+}
+
+export interface RiskPropProfile {
+  id: string;
+  account_id: string;
+  daily_loss_limit_pct: number;
+  daily_profit_target_pct: number | null;
+  weekly_loss_limit_pct: number | null;
+  monthly_loss_limit_pct: number | null;
+  max_total_dd_pct: number;
+  max_risk_per_trade_pct: number;
+  prop_firm_name: string | null;
+  dd_calculation_basis: "balance" | "equity" | "higher_of_both" | "trailing_eod";
+  reset_timezone: string;
+  phase_target_pct: number | null;
+  consistency_rule_pct: number | null;
+  news_restriction_mins: number;
+  enforcement_mode: "SOFT_ALERT" | "HARD_LOCK";
+  cooldown_minutes_default: number;
+  allowed_trading_hours: Record<string, unknown> | null;
+}
+
+export interface RiskAccountStatus {
+  account_id: string;
+  dd_calculation_basis: string;
+  daily_dd_pct: number;
+  daily_loss_limit_pct: number;
+  daily_hp_remaining_pct: number;
+  total_dd_pct: number;
+  max_total_dd_pct: number;
+  phase_progress_pct: number | null;
+  consistency_max_day_share_pct: number | null;
+  consistency_ok: boolean;
+  in_news_blackout: boolean;
+  next_high_news_mins: number | null;
+  next_high_news_title: string | null;
+  tilt_meter_score: number;
+  tilt_signals: Array<{
+    code: string;
+    severity: string;
+    points: number;
+    detail: string;
+  }>;
+  consecutive_losses: number;
+  enforcement_mode: string;
+  is_hard_locked: boolean;
+  hard_lock_until: string | null;
+  hard_lock_reason: string | null;
+  auto_triggered_lock: boolean;
+}
+
+export interface MentorShareSummary {
+  id: string;
+  scope: string;
+  hide_balance: boolean;
+  expires_at: string | null;
+  created_at: string | null;
+}
+
+export interface MentorShareCreated {
+  id: string;
+  share_token: string;
+  public_url: string;
+  scope: string;
+  hide_balance: boolean;
+  expires_at: string | null;
+}
+
+export interface MentorPublicView {
+  share: {
+    scope: string;
+    hide_balance: boolean;
+    expires_at: string | null;
+  };
+  metrics: {
+    username: string;
+    level_rank: string;
+    league_tier: string;
+    total_xp: number;
+    current_discipline_streak: number;
+    closed_trades: number;
+    win_rate_pct: number;
+    expectancy_r: number | null;
+    profit_factor: number | null;
+    total_r: number;
+    avg_discipline_score: number | null;
+  };
+  playbooks: Array<{ id: string; name: string; style_category: string | null }>;
+  trades: Array<{
+    id: string;
+    symbol: string;
+    direction: string;
+    status: string;
+    session: string | null;
+    open_time: string | null;
+    close_time: string | null;
+    rr_planned: number | null;
+    rr_realized: number | null;
+    rr_max_potential: number | null;
+    discipline_score: number | null;
+    setup_grade: string | null;
+    notes_text: string | null;
+    net_pnl?: number | null;
+  }>;
+  comments: MentorCommentItem[];
+}
+
 const TOKEN_KEY = "ep_access_token";
 const REFRESH_KEY = "ep_refresh_token";
 
@@ -603,7 +935,7 @@ export async function apiRequest<T>(
   auth = true,
 ): Promise<ApiEnvelope<T>> {
   const headers = new Headers(options.headers || {});
-  if (!headers.has("Content-Type") && options.body) {
+  if (!headers.has("Content-Type") && options.body && !(options.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
   if (auth) {
@@ -627,6 +959,27 @@ export async function apiRequest<T>(
     throw new Error(parsed.error?.message || `HTTP ${resp.status}`);
   }
   return parsed;
+}
+
+export async function apiBlobRequest(path: string, auth = true): Promise<Blob> {
+  const headers = new Headers();
+  if (auth) {
+    const token = getAccessToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+  }
+  const url = `${getApiBaseUrl()}${path}`;
+  let resp = await fetch(url, { headers });
+  if (resp.status === 401 && auth) {
+    const newAccess = await refreshAccessToken();
+    if (newAccess) {
+      headers.set("Authorization", `Bearer ${newAccess}`);
+      resp = await fetch(url, { headers });
+    }
+  }
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  return await resp.blob();
 }
 
 export const apiClient = {
@@ -823,4 +1176,150 @@ export const apiClient = {
     apiRequest<{ synced_count: number; skipped_low_impact: number; feed_errors: string[] }>("/calendar/sync", {
       method: "POST",
     }),
+  voiceToJournal: (file: Blob, filename: string, tradeId?: string | null) => {
+    const fd = new FormData();
+    fd.append("file", file, filename);
+    if (tradeId) fd.append("trade_id", tradeId);
+    fd.append("channel", "WEB");
+    return apiRequest<VoiceToJournalResponse>("/ai/voice-to-journal", {
+      method: "POST",
+      body: fd,
+    });
+  },
+  runVisionAudit: (tradeId: string) =>
+    apiRequest<VisionAuditResult>(`/ai/vision-audit/${tradeId}`, {
+      method: "POST",
+    }),
+  runFlightCheck: (payload: {
+    symbol: string;
+    direction: "BUY" | "SELL";
+    setup_id?: string | null;
+    entry_price?: number | null;
+    sl_price?: number | null;
+    tp_price?: number | null;
+    risk_pct?: number | null;
+    idea_text?: string | null;
+    file?: File | null;
+  }) => {
+    if (payload.file) {
+      const fd = new FormData();
+      fd.append("symbol", payload.symbol);
+      fd.append("direction", payload.direction);
+      if (payload.setup_id) fd.append("setup_id", payload.setup_id);
+      if (payload.entry_price) fd.append("entry_price", String(payload.entry_price));
+      if (payload.sl_price) fd.append("sl_price", String(payload.sl_price));
+      if (payload.tp_price) fd.append("tp_price", String(payload.tp_price));
+      if (payload.risk_pct) fd.append("risk_pct", String(payload.risk_pct));
+      if (payload.idea_text) fd.append("idea_text", payload.idea_text);
+      fd.append("file", payload.file);
+      return apiRequest<FlightCheckResponse>("/ai/flight-check", {
+        method: "POST",
+        body: fd,
+      });
+    }
+    const { file: _omit, ...jsonBody } = payload;
+    return apiRequest<FlightCheckResponse>("/ai/flight-check", {
+      method: "POST",
+      body: JSON.stringify(jsonBody),
+    });
+  },
+  generateDebrief: (periodDays = 7) =>
+    apiRequest<DebriefResult>("/ai/debrief", {
+      method: "POST",
+      body: JSON.stringify({ period_days: periodDays }),
+    }),
+  listDebriefs: () => apiRequest<{ items: DebriefHistoryItem[] }>("/ai/debriefs"),
+  askEdgeChat: (question: string) =>
+    apiRequest<EdgeChatResponse>("/ai/chat", {
+      method: "POST",
+      body: JSON.stringify({ question }),
+    }),
+  getTraderDna: () => apiRequest<TraderDnaSnapshot>("/ai/dna"),
+  submitOnboardingQuiz: (payload: {
+    trading_style: "SCALPING" | "DAY_TRADING" | "SWING";
+    timeframes: string[];
+    markets: string[];
+    declared_max_risk_pct: number;
+    preferred_sessions: string[];
+    account_type: "personal" | "prop_challenge" | "prop_funded" | "demo";
+    tone_preference: "strict" | "balanced" | "supportive";
+    q1: number;
+    q2: number;
+    q3: number;
+    q4: number;
+    q5: number;
+    q6: number;
+    q7: number;
+    q8: number;
+  }) =>
+    apiRequest<OnboardingQuizResponse>("/ai/dna/quiz", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  computeRealityGap: () =>
+    apiRequest<RealityGapReport>("/ai/dna/reality-gap", {
+      method: "POST",
+    }),
+  submitDailyReadiness: (payload: {
+    sleep_score: number;
+    stress_score: number;
+    focus_score: number;
+    notes?: string | null;
+    checked_in_via?: "WEB" | "TELEGRAM" | "MINIAPP" | "ANDROID";
+  }) =>
+    apiRequest<DailyReadinessSnapshot>("/ai/daily-readiness", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, checked_in_via: payload.checked_in_via || "WEB" }),
+    }),
+  getTodayReadiness: () => apiRequest<DailyReadinessSnapshot>("/ai/daily-readiness/today"),
+  getGamificationOverview: () => apiRequest<GamificationOverview>("/gamification/overview"),
+  getLeaderboard: (limit = 25) => apiRequest<{ items: LeaderboardRow[] }>(`/gamification/leaderboard?limit=${limit}`),
+  getRiskProfile: (accountId: string) => apiRequest<RiskPropProfile>(`/risk/profiles/${accountId}`),
+  putRiskProfile: (accountId: string, payload: Omit<RiskPropProfile, "id" | "account_id">) =>
+    apiRequest<RiskPropProfile>(`/risk/profiles/${accountId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  getRiskStatus: (accountId: string) => apiRequest<RiskAccountStatus>(`/risk/accounts/${accountId}/status`),
+  activateCooldown: (accountId: string, durationMinutes: number, reason = "MANUAL_COOLDOWN") =>
+    apiRequest<{
+      account_id: string;
+      is_hard_locked: boolean;
+      hard_lock_until: string | null;
+      hard_lock_reason: string | null;
+      command_id: string;
+      command_type: string;
+    }>(`/risk/accounts/${accountId}/cooldown`, {
+      method: "POST",
+      body: JSON.stringify({ duration_minutes: durationMinutes, reason }),
+    }),
+  unlockAccount: (accountId: string) =>
+    apiRequest<{ account_id: string; is_hard_locked: boolean; command_id: string; command_type: string }>(
+      `/risk/accounts/${accountId}/unlock`,
+      { method: "POST" },
+    ),
+  listMentorShares: () => apiRequest<{ items: MentorShareSummary[] }>("/mentor/shares"),
+  createMentorShare: (payload: {
+    scope: "FULL_JOURNAL" | "PLAYBOOK_ONLY" | "VERIFIED_CARD";
+    hide_balance: boolean;
+    expires_days: number | null;
+  }) =>
+    apiRequest<MentorShareCreated>("/mentor/shares", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  revokeMentorShare: (shareId: string) =>
+    apiRequest<{ id: string; revoked: boolean }>(`/mentor/shares/${shareId}`, {
+      method: "DELETE",
+    }),
+  fetchVerifiedCardBlob: (format: "svg" | "png") =>
+    apiBlobRequest(`/mentor/verified-card?format=${format}`, true),
+  getPublicMentorView: (token: string) =>
+    apiRequest<MentorPublicView>(`/mentor/public/${encodeURIComponent(token)}`, {}, false),
+  postPublicMentorComment: (token: string, payload: { mentor_name: string; trade_id: string; comment_text: string }) =>
+    apiRequest<MentorCommentItem>(
+      `/mentor/public/${encodeURIComponent(token)}/comments`,
+      { method: "POST", body: JSON.stringify(payload) },
+      false,
+    ),
 };

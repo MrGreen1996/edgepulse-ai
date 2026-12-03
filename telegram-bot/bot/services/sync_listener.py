@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
@@ -10,7 +12,7 @@ from aiogram import Bot
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
 
-from bot.keyboards.journal import quick_journal_keyboard
+from bot.keyboards.journal import quick_journal_keyboard, risk_cooldown_keyboard
 
 logger = logging.getLogger(__name__)
 TG_MSG_TTL_SECONDS = 7 * 24 * 3600
@@ -66,6 +68,49 @@ async def handle_outbound_event(
     trade_id = payload.get("trade_id")
     telegram_id = payload.get("telegram_id")
 
+    if event_type in ("tilt.alert", "risk.alert"):
+        if not telegram_id:
+            return
+        chat_id = int(telegram_id)
+        title = "🔥 <b>هشدار تیلت لحظه‌ای (Tilt Detector)</b>" if event_type == "tilt.alert" else "🚨 <b>هشدار ریسک و محافظ پراپ</b>"
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"{title}\n"
+                f"• امتیاز تیلت: <b>{payload.get('tilt_score', 0)}/100</b>\n"
+                f"• ظرفیت ریسک باقیمانده (HP): <b>{payload.get('daily_hp_remaining_pct', 100)}%</b>\n"
+                f"• دراودان روزانه: <code>{payload.get('daily_dd_pct', 0)}%</code>\n\n"
+                f"برای حفظ سرمایه، قفل موقت متاتریدر را فعال کنید:"
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=risk_cooldown_keyboard(),
+        )
+        return
+
+    if event_type == "risk.hard_locked" and telegram_id:
+        await bot.send_message(
+            chat_id=int(telegram_id),
+            text=(
+                f"🔒 <b>قفل سخت متاتریدر فعال شد</b>\n"
+                f"• دلیل: <code>{payload.get('reason', 'HARD_LOCK')}</code>\n"
+                f"• مدت زمان: <b>{payload.get('duration_minutes', 30)} دقیقه</b>"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if event_type == "mentor.commented" and telegram_id:
+        await bot.send_message(
+            chat_id=int(telegram_id),
+            text=(
+                f"🎓 <b>کامنت جدید استاد/مربی روی {payload.get('symbol', '')}</b>\n"
+                f"• نویسنده: <b>{payload.get('mentor_name', 'Mentor')}</b>\n"
+                f"• متن: {payload.get('comment_text', '')}"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     if event_type in ("trade.opened", "trade.modified", "trade.closed"):
         if not telegram_id or not trade_id:
             return
@@ -85,6 +130,17 @@ async def handle_outbound_event(
                 )
             return
 
+        if payload.get("suppress_repetitive_qna") and event_type == "trade.opened":
+            await bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"⚡ معامله <b>{payload.get('symbol')}</b> ({payload.get('direction')}) باز شد "
+                    f"(حالت اصطکاک کم فاز ۳ — همگام‌سازی خودکار بدون مزاحمت)."
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
         text = _format_trade_card(event_type, payload)
         sent = await bot.send_message(
             chat_id=chat_id,
@@ -101,6 +157,11 @@ async def handle_outbound_event(
         )
         msg_key = f"tg_msg:{trade_id}:{event_type}"
         await redis_client.set(msg_key, msg_record, ex=TG_MSG_TTL_SECONDS)
+        await redis_client.set(
+            f"tg_msg_trade:{chat_id}:{sent.message_id}",
+            str(trade_id),
+            ex=TG_MSG_TTL_SECONDS,
+        )
         await redis_client.sadd(f"tg_msg_keys:{trade_id}", msg_key)
         await redis_client.expire(f"tg_msg_keys:{trade_id}", TG_MSG_TTL_SECONDS)
         return

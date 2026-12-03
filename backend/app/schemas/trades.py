@@ -41,6 +41,9 @@ class TradeJournalOut(BaseModel):
     error_category: str
     error_tags: list[str] | None
     notes_text: str | None
+    voice_transcript: str | None = None
+    voice_storage_path: str | None = None
+    ai_vision_audit: dict[str, Any] | None = None
     checklist_snapshot: dict[str, Any] | None = None
     is_completed: bool
     completed_via: str | None
@@ -123,6 +126,7 @@ class TradeDetailOut(TradeSummaryOut):
     news_proximity: dict[str, Any] | None = None
     potential_gap: dict[str, Any] | None = None
     post_exit_analyses: list[dict[str, Any]] = Field(default_factory=list)
+    mentor_comments: list[dict[str, Any]] = Field(default_factory=list)
     journal_entry: TradeJournalOut | None
     interventions: list[TradeInterventionOut]
     media: list[TradeMediaOut]

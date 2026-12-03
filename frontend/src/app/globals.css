@@ -25,7 +25,17 @@ body {
   background-color: #090D16;
   color: #F8FAFC;
   min-height: 100%;
+  max-width: 100vw;
   overflow-x: hidden;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 .font-num {

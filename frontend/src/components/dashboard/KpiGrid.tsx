@@ -105,7 +105,7 @@ export function KpiGrid({
   ];
 
   return (
-    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
       {items.map((item, idx) => {
         const Icon = item.icon;
         return (
@@ -115,12 +115,12 @@ export function KpiGrid({
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.25, delay: idx * 0.03 }}
           >
-            <Card className="h-full flex flex-col justify-between gap-2 p-4">
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span>{item.label}</span>
-                <Icon className="w-4 h-4 text-slate-500" />
+            <Card className="h-full flex flex-col justify-between gap-2 p-3 sm:p-4">
+              <div className="flex items-center justify-between text-[11px] sm:text-xs text-slate-400 gap-1">
+                <span className="truncate">{item.label}</span>
+                <Icon className="w-4 h-4 text-slate-500 shrink-0" />
               </div>
-              <div className={`text-xl font-bold font-num ${item.tone}`}>{item.value}</div>
+              <div className={`text-lg sm:text-xl font-bold font-num ${item.tone}`}>{item.value}</div>
             </Card>
           </motion.div>
         );

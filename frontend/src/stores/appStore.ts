@@ -37,6 +37,8 @@ interface AppState {
   handleRealtimeEvent: (eventType: string, payload: Record<string, unknown>) => void;
 }
 
+let realtimeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
 export const useAppStore = create<AppState>((set, get) => ({
   locale: "fa",
   user: null,
@@ -140,6 +142,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   handleRealtimeEvent: (_eventType, _payload) => {
     set({ lastEventAt: Date.now() });
-    void get().refreshDashboard();
+    if (realtimeDebounceTimer) {
+      clearTimeout(realtimeDebounceTimer);
+    }
+    realtimeDebounceTimer = setTimeout(() => {
+      realtimeDebounceTimer = null;
+      void get().refreshDashboard();
+    }, 600);
   },
 }));

@@ -289,12 +289,21 @@ for ($i = 0; $i -lt 15; $i++) {
 }
 
 $freeGb = [math]::Round(((Get-PSDrive C).Free / 1GB), 2)
+$ramFreeMb = 0
+$ramTotalMb = 0
+try {
+    $osMem = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+    $ramFreeMb = [math]::Round(($osMem.FreePhysicalMemory / 1024), 0)
+    $ramTotalMb = [math]::Round(($osMem.TotalVisibleMemorySize / 1024), 0)
+} catch {
+    # fallback silently if WMI/CIM restricted
+}
 $statusEmoji = if ($apiHealthy -and $webHealthy) { "✅" } else { "⚠️" }
 $msg = "$statusEmoji <b>EdgePulse AI Deploy Report</b>`n" +
        "• Commit: <code>$shortSha</code>`n" +
        "• Alembic: <code>$alembicRev</code>`n" +
        "• API (8020): <b>$apiHealthy</b> | Web (3020): <b>$webHealthy</b>`n" +
-       "• Disk Free (C:\): <b>${freeGb} GB</b>"
+       "• RAM Free: <b>${ramFreeMb} MB / ${ramTotalMb} MB</b> | Disk Free (C:\): <b>${freeGb} GB</b>"
 
 Send-AdminTelegramAlert -EnvMap $envMap -MessageText $msg
 

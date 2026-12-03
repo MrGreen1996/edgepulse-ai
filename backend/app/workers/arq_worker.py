@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import gc
 import logging
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -18,9 +18,12 @@ from app.models import (
     Trade,
     TradeCandle,
     TradeMedia,
-    TraderDnaProfile,
+    User,
 )
+from app.services.cold_start import refresh_dna_calibration_stage
 from app.services.economic_calendar import evaluate_trade_news_proximity, sync_economic_calendar
+from app.services.gamification import evaluate_and_apply_trade_gamification
+from app.services.gemini_ai import GeminiService
 from app.services.quant_engine import analyze_pre_entry_candles, ensure_utc
 from app.services.storage import storage_client
 
@@ -30,7 +33,7 @@ logger = logging.getLogger(__name__)
 async def startup(ctx: dict[str, Any]) -> None:
     await redis_manager.connect()
     ctx["redis_manager"] = redis_manager
-    logger.info("ARQ Worker started")
+    logger.info("ARQ Worker started (Low-RAM VPS Profile)")
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
@@ -66,12 +69,20 @@ async def process_trade_opened(ctx: dict[str, Any], trade_id_str: str) -> dict[s
                     open_time=ensure_utc(trade.open_time),
                 )
                 if trade.atr_entry is None and pre_quant["atr_entry"] is not None:
+                    from decimal import Decimal
+
                     trade.atr_entry = Decimal(str(pre_quant["atr_entry"]))
                 if pre_quant["atr_avg"] is not None:
+                    from decimal import Decimal
+
                     trade.atr_avg = Decimal(str(pre_quant["atr_avg"]))
                 if pre_quant["volatility_percentile"] is not None:
+                    from decimal import Decimal
+
                     trade.volatility_percentile = Decimal(str(pre_quant["volatility_percentile"]))
                 if trade.stop_to_atr_ratio is None and pre_quant["stop_to_atr_ratio"] is not None:
+                    from decimal import Decimal
+
                     trade.stop_to_atr_ratio = Decimal(str(pre_quant["stop_to_atr_ratio"]))
                 trade.market_regime = pre_quant["market_regime"]
                 updated = True
@@ -111,38 +122,17 @@ async def process_trade_opened(ctx: dict[str, Any], trade_id_str: str) -> dict[s
 
 
 async def process_trade_closed(ctx: dict[str, Any], trade_id_str: str) -> dict[str, Any]:
-    """Update DNA tracked trade count and emit post-close summary sync."""
+    """Recalculate DNA stage and Process Discipline Score on closed trade."""
     trade_id = UUID(trade_id_str)
     async with AsyncSessionLocal() as db:
         trade = await db.get(Trade, trade_id)
         if not trade:
             return {"status": "not_found", "trade_id": trade_id_str}
 
-        closed_count_stmt = select(func.count(Trade.id)).where(
-            Trade.user_id == trade.user_id,
-            Trade.status == "CLOSED",
-        )
-        closed_count = int((await db.execute(closed_count_stmt)).scalar() or 0)
-
-        dna_stmt = select(TraderDnaProfile).where(TraderDnaProfile.user_id == trade.user_id)
-        dna = (await db.execute(dna_stmt)).scalar_one_or_none()
-        if dna is not None:
-            dna.total_tracked_trades = closed_count
-            if closed_count >= 100:
-                dna.calibration_stage = 3
-                dna.calibration_progress_pct = Decimal("100.00")
-            elif closed_count >= 30:
-                dna.calibration_stage = 2
-                dna.calibration_progress_pct = Decimal(
-                    str(round(min(100.0, 30.0 + ((closed_count - 30) / 70.0) * 70.0), 2))
-                )
-            elif closed_count >= 1:
-                dna.calibration_stage = 1
-                dna.calibration_progress_pct = Decimal(
-                    str(round((closed_count / 30.0) * 30.0, 2))
-                )
-            dna.last_recalibrated_at = datetime.now(timezone.utc)
-            await db.commit()
+        await evaluate_and_apply_trade_gamification(db, trade.id)
+        dna_snap = await refresh_dna_calibration_stage(db, trade.user_id)
+        closed_count = int(dna_snap.get("total_tracked_trades") or 0)
+        await db.commit()
 
     await redis_manager.publish_user_event(
         str(trade.user_id),
@@ -151,8 +141,10 @@ async def process_trade_closed(ctx: dict[str, Any], trade_id_str: str) -> dict[s
             "trade_id": str(trade.id),
             "closed_count": closed_count,
             "rr_realized": float(trade.rr_realized) if trade.rr_realized is not None else None,
+            "discipline_score": trade.discipline_score,
         },
     )
+    gc.collect()
     return {"status": "ok", "trade_id": trade_id_str, "closed_count": closed_count}
 
 
@@ -209,7 +201,48 @@ async def sync_economic_calendar_job(ctx: dict[str, Any]) -> dict[str, Any]:
     async with AsyncSessionLocal() as db:
         result = await sync_economic_calendar(db)
         await db.commit()
+    gc.collect()
     return result
+
+
+async def run_daily_debrief_cron(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Generate automated end-of-day AI debriefs when GEMINI_API_KEY is configured."""
+    cfg = get_settings()
+    if not cfg.GEMINI_API_KEY:
+        return {"skipped": "gemini_unconfigured"}
+
+    gemini = GeminiService(settings=cfg)
+    generated = 0
+    async with AsyncSessionLocal() as db:
+        users = (await db.execute(select(User).where(User.is_active.is_(True)))).scalars().all()
+        for user in users:
+            try:
+                await gemini.generate_debrief(db, user, period_days=1, channel="WORKER")
+                generated += 1
+            except Exception as exc:
+                logger.warning("Daily debrief failed for user %s: %s", user.id, exc)
+    gc.collect()
+    return {"period": "DAILY", "generated": generated}
+
+
+async def run_weekly_debrief_cron(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Generate automated weekly AI debriefs & boss-fight quests."""
+    cfg = get_settings()
+    if not cfg.GEMINI_API_KEY:
+        return {"skipped": "gemini_unconfigured"}
+
+    gemini = GeminiService(settings=cfg)
+    generated = 0
+    async with AsyncSessionLocal() as db:
+        users = (await db.execute(select(User).where(User.is_active.is_(True)))).scalars().all()
+        for user in users:
+            try:
+                await gemini.generate_debrief(db, user, period_days=7, channel="WORKER")
+                generated += 1
+            except Exception as exc:
+                logger.warning("Weekly debrief failed for user %s: %s", user.id, exc)
+    gc.collect()
+    return {"period": "WEEKLY", "generated": generated}
 
 
 async def index_trade_media(ctx: dict[str, Any], media_id_str: str) -> dict[str, Any]:
@@ -228,6 +261,7 @@ async def index_trade_media(ctx: dict[str, Any], media_id_str: str) -> dict[str,
         }
         await db.commit()
 
+    gc.collect()
     return {"status": "ok", "media_id": media_id_str, "signed": bool(signed_url)}
 
 
@@ -237,11 +271,19 @@ class WorkerSettings:
         process_trade_closed,
         request_post_exit_bars,
         sync_economic_calendar_job,
+        run_daily_debrief_cron,
+        run_weekly_debrief_cron,
         index_trade_media,
     ]
-    cron_jobs = [cron(sync_economic_calendar_job, hour={0, 6, 12, 18}, minute=5)]
+    cron_jobs = [
+        cron(sync_economic_calendar_job, hour={0, 6, 12, 18}, minute=5),
+        cron(run_daily_debrief_cron, hour={21}, minute=15),
+        cron(run_weekly_debrief_cron, weekday={6}, hour={19}, minute=0),
+    ]
     on_startup = startup
     on_shutdown = shutdown
     redis_settings = build_arq_redis_settings(get_settings().REDIS_URL)
-    max_jobs = 20
+    max_jobs = 5
+    keep_result = 60
+    poll_delay = 1.0
     job_timeout = 120

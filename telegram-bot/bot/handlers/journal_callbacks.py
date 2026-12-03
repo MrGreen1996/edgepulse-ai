@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 from uuid import UUID
 
@@ -71,3 +73,38 @@ async def handle_quick_journal_callback(
                 )
             except Exception:
                 pass
+
+
+@router.callback_query(F.data.startswith("cooldown:"))
+async def handle_risk_cooldown_callback(
+    callback: CallbackQuery,
+    api_client: BackendApiClient | None = None,
+) -> None:
+    if callback.data is None or callback.from_user is None:
+        return
+    parts = callback.data.split(":", 1)
+    mins = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 30
+    client = api_client or BackendApiClient()
+    try:
+        await client.control_lock(
+            telegram_id=callback.from_user.id,
+            action="LOCK",
+            duration_minutes=mins,
+            reason=f"TELEGRAM_COOLDOWN_{mins}M",
+        )
+    except Exception as exc:
+        logger.error("Failed activating cooldown lock: %s", exc)
+        await callback.answer("❌ خطا در فعال‌سازی قفل", show_alert=True)
+        return
+
+    await callback.answer(f"❄️ قفل سخت {mins} دقیقه‌ای در متاتریدر فعال شد", show_alert=True)
+    if callback.message is not None and hasattr(callback.message, "edit_text"):
+        cur = callback.message.html_text or callback.message.text or ""
+        try:
+            await callback.message.edit_text(
+                text=cur + f"\n\n🔒 <b>Cool-Down {mins} دقیقه‌ای فعال شد.</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+        except Exception:
+            pass

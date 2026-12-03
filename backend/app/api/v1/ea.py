@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_ea_account, get_db, get_redis
 from app.core.redis import RedisManager
 from app.core.responses import AppError, api_success
-from app.models.ai_gamification import GamificationProfile
+from app.models.ai_gamification import GamificationProfile, TraderDnaProfile
 from app.models.analytics import Playbook
 from app.models.ea import EaCommandQueue
 from app.models.trading import (
@@ -37,13 +37,16 @@ from app.schemas.ea import (
     EaTradeModifiedRequest,
     EaTradeOpenedRequest,
 )
+from app.services.cold_start import refresh_dna_calibration_stage, should_suppress_repetitive_prompts
 from app.services.economic_calendar import evaluate_trade_news_proximity
+from app.services.gamification import evaluate_and_apply_trade_gamification
 from app.services.notification_hub import NotificationDispatcher
 from app.services.quant_engine import (
     analyze_pre_entry_candles,
     evaluate_pending_near_miss,
     evaluate_post_exit_bars,
 )
+from app.services.risk_prop_guardian import evaluate_account_risk_and_tilt
 from app.services.storage import SupabaseStorageClient, storage_client
 from app.services.trade_ingest import (
     bulk_insert_candles,
@@ -84,6 +87,7 @@ async def ea_heartbeat(
     body: EaHeartbeatRequest,
     account: TradingAccount = Depends(get_current_ea_account),
     db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     now = datetime.now(timezone.utc)
     account.current_balance = body.balance
@@ -101,6 +105,15 @@ async def ea_heartbeat(
         account.platform = body.platform
     if body.currency:
         account.currency = body.currency.upper()
+
+    await db.flush()
+    await evaluate_account_risk_and_tilt(
+        db=db,
+        account_id=account.id,
+        floating_pnl=float(body.floating_pnl) if body.floating_pnl is not None else None,
+        redis_mgr=redis_mgr,
+        emit_alerts=True,
+    )
 
     cmd_stmt = (
         select(EaCommandQueue)
@@ -411,6 +424,22 @@ async def ea_event_trade_opened(
         open_time=open_dt,
     )
 
+    risk_state = await evaluate_account_risk_and_tilt(
+        db=db,
+        account_id=account.id,
+        redis_mgr=redis_mgr,
+        emit_alerts=True,
+    )
+    dna_row = (
+        await db.execute(select(TraderDnaProfile).where(TraderDnaProfile.user_id == account.user_id))
+    ).scalar_one_or_none()
+    suppress_qna = should_suppress_repetitive_prompts(
+        dna=dna_row,
+        discipline_score=None,
+        tilt_score=int(risk_state.get("tilt_meter_score") or 0),
+        has_bad_intervention=False,
+    )
+
     await db.commit()
 
     await redis_mgr.enqueue_job("process_trade_opened", str(trade.id))
@@ -431,6 +460,7 @@ async def ea_event_trade_opened(
             "initial_tp": float(trade.initial_tp) if trade.initial_tp else None,
             "rr_planned": float(trade.rr_planned) if trade.rr_planned else None,
             "session": trade.session,
+            "suppress_repetitive_qna": suppress_qna,
         },
     )
 
@@ -502,6 +532,13 @@ async def ea_event_trade_modified(
     trade.final_sl = new_sl
     trade.final_tp = new_tp
     trade.updated_at = datetime.now(timezone.utc)
+    await db.flush()
+    await evaluate_account_risk_and_tilt(
+        db=db,
+        account_id=account.id,
+        redis_mgr=redis_mgr,
+        emit_alerts=True,
+    )
     await db.commit()
 
     dispatcher = NotificationDispatcher(redis_mgr)
@@ -602,6 +639,15 @@ async def ea_event_trade_closed(
         trade_id=trade.id,
         bar_phase="IN_TRADE",
         bars=body.in_trade_candles,
+    )
+    await db.flush()
+    await evaluate_and_apply_trade_gamification(db, trade.id)
+    await refresh_dna_calibration_stage(db, account.user_id)
+    await evaluate_account_risk_and_tilt(
+        db=db,
+        account_id=account.id,
+        redis_mgr=redis_mgr,
+        emit_alerts=True,
     )
     await db.commit()
 

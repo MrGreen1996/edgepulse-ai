@@ -84,7 +84,7 @@ class EaTradeOpenedRequest(BaseModel):
     atr_entry: Decimal | None = None
     risk_amount_usd: Decimal | None = None
     risk_percent: Decimal | None = None
-    pre_entry_candles: list[CandleBarIn] = Field(default_factory=list)
+    pre_entry_candles: list[CandleBarIn] = Field(default_factory=list, max_length=200)
 
     @field_validator("initial_sl", "initial_tp", mode="after")
     @classmethod
@@ -125,7 +125,7 @@ class EaTradeClosedRequest(BaseModel):
     final_sl: Decimal | None = None
     final_tp: Decimal | None = None
     close_reason: Literal["SL", "TP", "MANUAL", "OTHER"] | None = None
-    in_trade_candles: list[CandleBarIn] = Field(default_factory=list)
+    in_trade_candles: list[CandleBarIn] = Field(default_factory=list, max_length=200)
 
     @field_validator("final_sl", "final_tp", mode="after")
     @classmethod
@@ -169,7 +169,7 @@ class EaPostExitBarsRequest(BaseModel):
     broker_ticket: int
     window_type: str = Field(..., min_length=1, max_length=24)
     command_id: UUID | None = None
-    bars: list[CandleBarIn] = Field(default_factory=list)
+    bars: list[CandleBarIn] = Field(default_factory=list, max_length=200)
 
     @field_validator("window_type", mode="after")
     @classmethod

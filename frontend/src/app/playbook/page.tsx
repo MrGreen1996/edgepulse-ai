@@ -214,6 +214,7 @@ export default function PlaybookPage() {
                     <div key={item.id} className="flex items-center gap-2">
                       <Input
                         value={item.label}
+                        className="min-w-0 flex-1"
                         placeholder="Checklist condition..."
                         onChange={(e) =>
                           setChecklist((prev) =>
@@ -226,7 +227,7 @@ export default function PlaybookPage() {
                         step="0.5"
                         min={0.5}
                         max={10}
-                        className="w-24"
+                        className="w-20 shrink-0"
                         value={item.weight}
                         onChange={(e) =>
                           setChecklist((prev) =>
@@ -372,7 +373,7 @@ export default function PlaybookPage() {
                         selected.stats?.grade_breakdown.map((g) => (
                           <div
                             key={g.grade}
-                            className="flex items-center justify-between rounded-xl border border-[#1E293B] bg-[#090D16]/70 px-3 py-2 text-xs"
+                            className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-[#1E293B] bg-[#090D16]/70 px-3 py-2 text-xs"
                           >
                             <div className="flex items-center gap-2">
                               <Award className="w-3.5 h-3.5 text-amber-400" />

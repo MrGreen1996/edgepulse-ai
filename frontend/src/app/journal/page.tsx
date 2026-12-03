@@ -101,8 +101,42 @@ export default function JournalPage() {
         {rows.length === 0 ? (
           <div className="py-12 text-center text-sm text-slate-400">{t.journal.empty}</div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-start text-xs">
+          <>
+            <div className="md:hidden divide-y divide-[#1E293B]">
+              {rows.map((tr) => (
+                <button
+                  key={tr.id}
+                  type="button"
+                  onClick={() => setSelectedTradeId(tr.id)}
+                  className="w-full text-start p-4 hover:bg-slate-800/40 transition-colors space-y-2 cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-semibold text-sm text-slate-100">{tr.symbol}</span>
+                      <Badge tone={tr.direction === "BUY" ? "emerald" : "crimson"}>{tr.direction}</Badge>
+                      <Badge tone={tr.status === "OPEN" ? "cyan" : "neutral"}>{tr.status}</Badge>
+                    </div>
+                    <span
+                      className={`font-num text-sm font-bold shrink-0 ${
+                        Number(tr.net_pnl || 0) >= 0 ? "text-emerald-400" : "text-red-400"
+                      }`}
+                    >
+                      {formatMoney(tr.net_pnl, "")}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-num text-slate-400">
+                    <span>
+                      R: {formatR(tr.rr_realized)} • #{tr.broker_ticket}
+                    </span>
+                    <Badge tone={tr.journal_completed ? "emerald" : "amber"}>
+                      {tr.journal_completed ? t.journal.synced : t.journal.pendingJournal}
+                    </Badge>
+                  </div>
+                </button>
+              ))}
+            </div>
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-start text-xs">
               <thead className="bg-[#090D16]/70 text-slate-400 border-b border-[#1E293B]">
                 <tr>
                   <th className="py-3 px-4 text-start">{t.journal.symbol}</th>
@@ -162,7 +196,8 @@ export default function JournalPage() {
                 ))}
               </tbody>
             </table>
-          </div>
+            </div>
+          </>
         )}
       </Card>
 

@@ -334,7 +334,7 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
       </div>
 
       <div className="rounded-2xl border border-[#1E293B] overflow-hidden bg-[#090D16]">
-        <div ref={containerRef} className="w-full h-[360px]" dir="ltr" />
+        <div ref={containerRef} className="w-full h-[260px] sm:h-[360px]" dir="ltr" />
       </div>
 
       {/* Controls Bar */}
@@ -427,7 +427,7 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
         </div>
 
         {currentCandle && (
-          <div className="grid grid-cols-4 gap-2 pt-1 text-[11px] font-num text-slate-300 border-t border-[#1E293B]">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-[11px] font-num text-slate-300 border-t border-[#1E293B]">
             <div>O: {formatPrice(currentCandle.open)}</div>
             <div>H: {formatPrice(currentCandle.high)}</div>
             <div>L: {formatPrice(currentCandle.low)}</div>

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 from typing import Any
 
@@ -101,6 +103,23 @@ class SupabaseStorageClient:
                 return f"{self._base_url()}/storage/v1{signed_part}"
         except Exception as exc:
             logger.warning("Signed URL generation error for %s: %s", clean_path, exc)
+            return None
+
+    async def download_bytes(self, object_path: str) -> bytes | None:
+        if not self.is_configured:
+            return None
+        clean_path = object_path.lstrip("/")
+        bucket = self.settings.SUPABASE_STORAGE_BUCKET
+        url = f"{self._base_url()}/storage/v1/object/{bucket}/{clean_path}"
+        try:
+            async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+                resp = await client.get(url, headers=self._headers())
+                if resp.status_code != 200:
+                    logger.warning("Storage download failed (%s) for %s", resp.status_code, clean_path)
+                    return None
+                return resp.content
+        except Exception as exc:
+            logger.warning("Storage download error for %s: %s", clean_path, exc)
             return None
 
     async def delete_object(self, object_path: str) -> bool:

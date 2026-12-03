@@ -9,7 +9,6 @@ import {
   FlaskConical,
   Globe,
   LayoutDashboard,
-  Lock,
   LogOut,
   Menu,
   NotebookPen,
@@ -67,13 +66,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     { href: "/journal", label: t.nav.journal, icon: NotebookPen },
     { href: "/quant", label: t.nav.quantLab, icon: FlaskConical },
     { href: "/playbook", label: t.nav.playbook, icon: BookOpen },
+    { href: "/copilot", label: t.nav.aiCopilot, icon: Bot },
+    { href: "/prop-guard", label: t.nav.propGuard, icon: ShieldAlert },
+    { href: "/arena", label: t.nav.arena, icon: Trophy },
     { href: "/settings", label: t.nav.settings, icon: Settings },
   ];
 
-  const upcomingNav = [
-    { label: t.nav.aiCopilot, icon: Bot },
-    { label: t.nav.propGuard, icon: ShieldAlert },
-    { label: t.nav.arena, icon: Trophy },
+  const bottomTabs = [
+    { href: "/", label: t.nav.commandCenter, icon: LayoutDashboard },
+    { href: "/journal", label: t.nav.journal, icon: NotebookPen },
+    { href: "/quant", label: t.nav.quantLab, icon: FlaskConical },
+    { href: "/copilot", label: t.nav.aiCopilot, icon: Bot },
   ];
 
   const wsTone =
@@ -122,37 +125,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     : "text-slate-300 hover:bg-slate-800/60 border border-transparent",
                 )}
               >
-                <span className="flex items-center gap-3">
+                <span className="flex items-center gap-3 min-w-0">
                   <Icon className="w-4 h-4 shrink-0" />
-                  <span>{item.label}</span>
+                  <span className="truncate">{item.label}</span>
                 </span>
-                {active && <ChevronRight className="w-4 h-4 rtl:rotate-180 opacity-70" />}
+                {active && <ChevronRight className="w-4 h-4 rtl:rotate-180 opacity-70 shrink-0" />}
               </Link>
             );
           })}
         </nav>
-
-        <div className="pt-4 border-t border-[#1E293B] space-y-1.5">
-          {upcomingNav.map((item) => {
-            const Icon = item.icon;
-            return (
-              <div
-                key={item.label}
-                aria-disabled="true"
-                className="flex items-center justify-between px-3 py-2 rounded-xl text-xs text-slate-500 select-none"
-              >
-                <span className="flex items-center gap-2.5">
-                  <Icon className="w-4 h-4 shrink-0 opacity-60" />
-                  <span>{item.label}</span>
-                </span>
-                <span className="inline-flex items-center gap-1 rounded-full bg-slate-900/90 border border-slate-800 px-2 py-0.5 text-[10px] text-slate-500">
-                  <Lock className="w-2.5 h-2.5" />
-                  {t.nav.phase34Lock}
-                </span>
-              </div>
-            );
-          })}
-        </div>
       </div>
 
       <div className="pt-4 border-t border-[#1E293B] space-y-3">
@@ -198,13 +179,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-30 h-16 border-b border-[#1E293B] bg-[#090D16]/85 backdrop-blur-md px-4 lg:px-6 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+        <header className="sticky top-0 z-30 h-16 border-b border-[#1E293B] bg-[#090D16]/85 backdrop-blur-md px-3 sm:px-4 lg:px-6 flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               aria-label="Open menu"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-2 rounded-xl border border-[#1E293B] text-slate-300 hover:bg-slate-800 cursor-pointer"
+              className="lg:hidden p-2 rounded-xl border border-[#1E293B] text-slate-300 hover:bg-slate-800 cursor-pointer shrink-0"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -213,7 +194,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               aria-label="Select trading account"
               value={selectedAccountId || ""}
               onChange={(e) => setSelectedAccountId(e.target.value || null)}
-              className="h-9 rounded-xl border border-[#1E293B] bg-[#111827] px-3 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-cyan-500/30"
+              className="h-9 max-w-[140px] sm:max-w-[240px] truncate rounded-xl border border-[#1E293B] bg-[#111827] px-2.5 sm:px-3 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-cyan-500/30"
             >
               <option value="">{t.hud.allAccounts}</option>
               {accounts.map((acc) => (
@@ -224,7 +205,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </select>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 shrink-0">
             <Badge tone={wsTone}>
               <span
                 className={cn(
@@ -236,7 +217,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       : "bg-slate-500",
                 )}
               />
-              <span>{t.ws[wsStatus]}</span>
+              <span className="hidden sm:inline">{t.ws[wsStatus]}</span>
             </Badge>
 
             <Button
@@ -244,7 +225,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               size="sm"
               aria-label="Toggle language"
               onClick={() => setLocale(locale === "fa" ? "en" : "fa")}
-              className="font-num"
+              className="font-num px-2.5 sm:px-3"
             >
               <Globe className="w-3.5 h-3.5 text-cyan-400" />
               <span>{locale === "fa" ? "EN" : "FA"}</span>
@@ -252,10 +233,42 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        <main className="flex-1 p-4 lg:p-6 max-w-7xl w-full mx-auto space-y-6">
+        <main className="flex-1 min-w-0 max-w-full overflow-x-hidden p-3 sm:p-4 lg:p-6 pb-24 lg:pb-6 max-w-7xl w-full mx-auto space-y-6">
           {children}
         </main>
       </div>
+
+      {/* Mobile Fixed Bottom Navigation Bar */}
+      <nav
+        aria-label="Mobile Bottom Navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 glass-card border-t border-[#1E293B] bg-[#0B101C]/95 backdrop-blur-md px-1 py-1.5 grid grid-cols-5 gap-1"
+      >
+        {bottomTabs.map((item) => {
+          const Icon = item.icon;
+          const active = pathname === item.href;
+          return (
+            <Link
+              key={item.href}
+              href={item.href}
+              className={cn(
+                "flex flex-col items-center justify-center gap-1 py-1 rounded-xl text-[10px] transition-colors min-w-0",
+                active ? "text-emerald-300 bg-emerald-500/10 font-medium" : "text-slate-400",
+              )}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span className="truncate max-w-full px-1">{item.label}</span>
+            </Link>
+          );
+        })}
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen(true)}
+          className="flex flex-col items-center justify-center gap-1 py-1 rounded-xl text-[10px] text-slate-400 cursor-pointer"
+        >
+          <Menu className="w-4 h-4 shrink-0" />
+          <span className="truncate max-w-full px-1">{t.nav.more}</span>
+        </button>
+      </nav>
     </div>
   );
 }

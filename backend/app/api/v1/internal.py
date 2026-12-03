@@ -5,12 +5,17 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, status
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db, verify_bot_internal_access
+from app.api.deps import get_db, get_redis, verify_bot_internal_access
+from app.api.v1.ai import get_gemini_service
 from app.core.config import Settings, get_settings
+from app.core.redis import RedisManager
 from app.core.responses import AppError, api_success
 from app.core.security import (
     generate_ea_token,
@@ -29,6 +34,23 @@ from app.models.trading import GhostTrade, Trade, TradingAccount
 from app.models.user import AuthToken, NotificationPreference, User
 from app.schemas.auth import InternalTelegramRegisterRequest
 from app.schemas.stage2 import TelegramGhostCreateRequest
+from app.schemas.stage3 import (
+    TelegramCheckInRequest,
+    TelegramEdgeChatRequest,
+    TelegramLockRequest,
+)
+from app.services.cold_start import upsert_daily_readiness
+from app.services.gemini_ai import GeminiService
+from app.services.risk_prop_guardian import (
+    activate_hard_lock,
+    disable_hard_lock,
+    evaluate_account_risk_and_tilt,
+)
+from app.services.verified_cards import (
+    build_balance_free_metrics,
+    render_verified_card_png,
+    render_verified_card_svg,
+)
 
 router = APIRouter(prefix="/internal", tags=["Internal"])
 
@@ -389,3 +411,216 @@ async def create_telegram_ghost_trade(
             "status": ghost.status,
         },
     )
+
+
+async def _get_registered_tg_user(db: AsyncSession, telegram_id: int) -> User:
+    user = (
+        await db.execute(select(User).where(User.telegram_id == telegram_id))
+    ).scalar_one_or_none()
+    if user is None:
+        raise AppError(
+            code="USER_NOT_REGISTERED",
+            message="Telegram user is not registered yet",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    return user
+
+
+@router.post(
+    "/telegram/voice-journal",
+    dependencies=[Depends(verify_bot_internal_access)],
+)
+async def telegram_voice_journal(
+    file: Annotated[UploadFile, File(...)],
+    telegram_id: Annotated[int, Form(...)],
+    trade_id: Annotated[UUID | None, Form()] = None,
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+    gemini: GeminiService = Depends(get_gemini_service),
+):
+    user = await _get_registered_tg_user(db, telegram_id)
+    audio_bytes = await file.read()
+    res = await gemini.parse_voice_to_journal(
+        db=db,
+        user=user,
+        audio_bytes=audio_bytes,
+        mime_type=file.content_type or "audio/ogg",
+        trade_id=trade_id,
+        channel="TELEGRAM",
+        redis_mgr=redis_mgr,
+    )
+    return api_success(res)
+
+
+@router.post(
+    "/telegram/flight-check",
+    dependencies=[Depends(verify_bot_internal_access)],
+)
+async def telegram_flight_check(
+    telegram_id: Annotated[int, Form(...)],
+    symbol: Annotated[str, Form(...)],
+    direction: Annotated[str, Form(...)],
+    idea_text: Annotated[str | None, Form()] = None,
+    file: Annotated[UploadFile | None, File()] = None,
+    db: AsyncSession = Depends(get_db),
+    gemini: GeminiService = Depends(get_gemini_service),
+):
+    user = await _get_registered_tg_user(db, telegram_id)
+    img_bytes = await file.read() if file is not None else None
+    side = "SELL" if direction.strip().upper() == "SELL" else "BUY"
+    res = await gemini.run_pre_trade_flight_check(
+        db=db,
+        user=user,
+        symbol=symbol,
+        direction=side,
+        idea_text=idea_text,
+        chart_image_bytes=img_bytes,
+        image_mime_type=file.content_type if file and file.content_type else "image/png",
+        channel="TELEGRAM",
+    )
+    return api_success(res)
+
+
+@router.post(
+    "/telegram/edge-chat",
+    dependencies=[Depends(verify_bot_internal_access)],
+)
+async def telegram_edge_chat(
+    body: TelegramEdgeChatRequest,
+    db: AsyncSession = Depends(get_db),
+    gemini: GeminiService = Depends(get_gemini_service),
+):
+    user = await _get_registered_tg_user(db, body.telegram_id)
+    res = await gemini.chat_with_your_edge(
+        db=db,
+        user=user,
+        question=body.question,
+        channel="TELEGRAM",
+    )
+    return api_success(res)
+
+
+@router.post(
+    "/telegram/checkin",
+    dependencies=[Depends(verify_bot_internal_access)],
+)
+async def telegram_daily_checkin(
+    body: TelegramCheckInRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    user = await _get_registered_tg_user(db, body.telegram_id)
+    data = await upsert_daily_readiness(
+        db=db,
+        user_id=user.id,
+        sleep_score=body.sleep_score,
+        stress_score=body.stress_score,
+        focus_score=body.focus_score,
+        notes=body.notes,
+        checked_in_via="TELEGRAM",
+    )
+    await db.commit()
+    return api_success(data)
+
+
+@router.get(
+    "/telegram/hud/{telegram_id}",
+    dependencies=[Depends(verify_bot_internal_access)],
+)
+async def telegram_hud_snapshot(
+    telegram_id: int,
+    db: AsyncSession = Depends(get_db),
+):
+    user = await _get_registered_tg_user(db, telegram_id)
+    gp = (
+        await db.execute(select(GamificationProfile).where(GamificationProfile.user_id == user.id))
+    ).scalar_one_or_none()
+    acc = (
+        await db.execute(
+            select(TradingAccount)
+            .where(TradingAccount.user_id == user.id)
+            .order_by(TradingAccount.created_at.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    risk_snap = (
+        await evaluate_account_risk_and_tilt(db, acc.id, emit_alerts=False)
+        if acc is not None
+        else {}
+    )
+    await db.commit()
+    return api_success(
+        {
+            "username": user.username,
+            "level_rank": gp.level_rank if gp else "Rookie",
+            "league_tier": gp.league_tier if gp else "Bronze",
+            "total_xp": gp.total_xp if gp else 0,
+            "discipline_streak": gp.current_discipline_streak if gp else 0,
+            "daily_hp_remaining_pct": risk_snap.get("daily_hp_remaining_pct", 100.0),
+            "tilt_meter_score": risk_snap.get("tilt_meter_score", 0),
+            "is_hard_locked": acc.is_hard_locked if acc else False,
+            "account_id": str(acc.id) if acc else None,
+        }
+    )
+
+
+@router.post(
+    "/telegram/lock",
+    dependencies=[Depends(verify_bot_internal_access)],
+)
+async def telegram_lock_control(
+    body: TelegramLockRequest,
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    user = await _get_registered_tg_user(db, body.telegram_id)
+    accounts = (
+        await db.execute(select(TradingAccount).where(TradingAccount.user_id == user.id))
+    ).scalars().all()
+    if not accounts:
+        raise AppError(
+            code="ACCOUNT_NOT_FOUND",
+            message="No trading accounts found for user",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    affected = []
+    for acc in accounts:
+        if body.action == "LOCK":
+            await activate_hard_lock(
+                db=db,
+                account=acc,
+                duration_minutes=body.duration_minutes,
+                reason=body.reason,
+                redis_mgr=redis_mgr,
+            )
+        else:
+            await disable_hard_lock(db=db, account=acc, redis_mgr=redis_mgr)
+        affected.append(str(acc.id))
+
+    await db.commit()
+    return api_success(
+        {
+            "action": body.action,
+            "duration_minutes": body.duration_minutes if body.action == "LOCK" else 0,
+            "accounts_updated": affected,
+        }
+    )
+
+
+@router.get(
+    "/telegram/verified-card/{telegram_id}",
+    dependencies=[Depends(verify_bot_internal_access)],
+)
+async def telegram_verified_card(
+    telegram_id: int,
+    format: str = Query(default="png", pattern="^(svg|png|json)$"),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await _get_registered_tg_user(db, telegram_id)
+    metrics = await build_balance_free_metrics(db, user)
+    safe_metrics = {k: v for k, v in metrics.items() if k != "recent_trades"}
+    if format == "json":
+        return api_success(safe_metrics)
+    if format == "svg":
+        return Response(content=render_verified_card_svg(safe_metrics), media_type="image/svg+xml")
+    return Response(content=render_verified_card_png(safe_metrics), media_type="image/png")

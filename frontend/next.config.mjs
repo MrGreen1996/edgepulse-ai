@@ -2,6 +2,7 @@
 const nextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  compress: true,
   productionBrowserSourceMaps: false,
   typescript: {
     ignoreBuildErrors: true,

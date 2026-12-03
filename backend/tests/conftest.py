@@ -135,6 +135,9 @@ class FakeStorageClient:
         self.objects.pop(object_path, None)
         return True
 
+    async def download_bytes(self, object_path: str) -> bytes | None:
+        return self.objects.get(object_path)
+
 
 @pytest.fixture
 async def db_session():

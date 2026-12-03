@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -19,14 +21,15 @@ def build_async_engine(settings: Settings | None = None) -> AsyncEngine:
         "echo": False,
     }
     if url.startswith("postgresql+asyncpg://"):
-        # Supavisor / Supabase Session Pooler compatibility
+        # Low-RAM VPS + Supavisor / Supabase Session Pooler compatibility
         kwargs["connect_args"] = {
             "statement_cache_size": 0,
             "ssl": "require",
         }
-        kwargs["pool_size"] = 10
-        kwargs["max_overflow"] = 20
-        kwargs["pool_recycle"] = 1800
+        kwargs["pool_size"] = 3
+        kwargs["max_overflow"] = 5
+        kwargs["pool_recycle"] = 900
+        kwargs["pool_timeout"] = 30
     return create_async_engine(url, **kwargs)
 
 
