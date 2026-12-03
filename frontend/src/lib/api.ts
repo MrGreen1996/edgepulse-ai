@@ -5,6 +5,8 @@ export interface ApiEnvelope<T> {
   error: { code: string; message: string } | null;
 }
 
+export type SourceScope = "WEIGHTED" | "LIVE_ONLY" | "HISTORY_ONLY" | "ALL_UNWEIGHTED";
+
 export interface UserSummary {
   id: string;
   telegram_id: number | null;
@@ -14,6 +16,9 @@ export interface UserSummary {
   locale: string;
   timezone: string;
   role: string;
+  onboarding_completed: boolean;
+  tour_completed: boolean;
+  history_import_consent: string;
   created_at: string;
 }
 
@@ -46,6 +51,9 @@ export interface TradingAccount {
 }
 
 export interface DashboardSummary {
+  source_scope?: SourceScope | string;
+  live_trades_count?: number;
+  history_trades_count?: number;
   total_trades: number;
   open_trades: number;
   pending_trades: number;
@@ -98,6 +106,9 @@ export interface TradeSummary {
   final_tp: string | null;
   net_pnl: string | null;
   rr_planned: string | null;
+  data_source?: string;
+  mfe_precision?: string;
+  analytics_weight?: string | number;
   rr_realized: string | null;
   rr_max_potential: string | null;
   mfe_pips: string | null;
@@ -673,6 +684,8 @@ export interface DailyReadinessSnapshot {
   focus_score: number | null;
   readiness_index: number | null;
   daily_focus_rule: string;
+  daily_focus_rule_fa?: string;
+  daily_focus_rule_en?: string;
   notes: string | null;
   checked_in_via: string | null;
   active_quests: Array<{
@@ -849,6 +862,128 @@ export interface MentorPublicView {
     net_pnl?: number | null;
   }>;
   comments: MentorCommentItem[];
+}
+
+export interface SubscriptionPlanItem {
+  id: string;
+  code: string;
+  name_fa: string;
+  name_en: string;
+  description_fa: string | null;
+  description_en: string | null;
+  price_usd: number;
+  price_irr: number | null;
+  billing_cycle: string;
+  max_trading_accounts: number;
+  monthly_ai_requests: number;
+  features_json: Record<string, boolean>;
+  sort_order: number;
+  is_active: boolean;
+}
+
+export interface UserSubscriptionInfo {
+  id: string;
+  status: string;
+  starts_at: string | null;
+  expires_at: string | null;
+  quota_reset_at: string | null;
+  ai_requests_used_this_month: number;
+  monthly_ai_requests: number;
+  ai_requests_remaining: number | null;
+  max_trading_accounts: number;
+  accounts_used?: number;
+  plan_code: string;
+  plan: SubscriptionPlanItem;
+}
+
+export interface NotificationInboxItem {
+  id: string;
+  category: string;
+  title: string;
+  body_text: string;
+  media_type: string;
+  media_filename: string | null;
+  media_url: string | null;
+  is_read: boolean;
+  read_at: string | null;
+  created_at: string | null;
+}
+
+export interface NotificationInboxResponse {
+  items: NotificationInboxItem[];
+  unread_count: number;
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface AdminOverviewResponse {
+  total_users: number;
+  active_users: number;
+  blocked_users: number;
+  total_accounts: number;
+  connected_accounts_now: number;
+  total_trades: number;
+  live_trades_count: number;
+  history_trades_count: number;
+  ai_calls_30d: number;
+  tokens_used_30d: number;
+  daily_ai_usage: Array<{ date: string; ai_calls: number; tokens: number }>;
+  plan_breakdown: Array<{ plan_code: string; users_count: number }>;
+  total_broadcasts: number;
+}
+
+export interface AdminUserItem {
+  id: string;
+  username: string;
+  full_name: string | null;
+  phone_number: string;
+  telegram_id: number | null;
+  locale: string;
+  role: string;
+  is_active: boolean;
+  blocked_reason: string | null;
+  onboarding_completed: boolean;
+  history_import_consent: string;
+  last_active_at: string | null;
+  created_at: string | null;
+  accounts_count: number;
+  trades_count: number;
+  ai_calls_total: number;
+  plan_code: string;
+  plan_name_en: string;
+  plan_name_fa: string;
+  subscription_status: string;
+  ai_requests_used_this_month: number;
+  monthly_ai_requests: number;
+  max_trading_accounts: number;
+  expires_at: string | null;
+}
+
+export interface AdminBroadcastItem {
+  id: string;
+  audience_type: string;
+  target_user_id: string | null;
+  target_plan_code: string | null;
+  media_type: string;
+  title: string;
+  body_text: string;
+  media_filename: string | null;
+  channels: string[];
+  total_recipients: number;
+  telegram_sent_count: number;
+  telegram_failed_count: number;
+  created_at: string | null;
+}
+
+export interface AdminAuditLogItem {
+  id: string;
+  admin_user_id: string | null;
+  action: string;
+  target_type: string;
+  target_id: string;
+  details_json: Record<string, unknown> | null;
+  created_at: string | null;
 }
 
 const TOKEN_KEY = "ep_access_token";
@@ -1036,10 +1171,42 @@ export const apiClient = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
-  getDashboardSummary: (accountId?: string | null) => {
-    const qs = accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
-    return apiRequest<DashboardSummary>(`/dashboard/summary${qs}`);
+  getDashboardSummary: (accountId?: string | null, sourceScope: SourceScope = "WEIGHTED") => {
+    const sp = new URLSearchParams();
+    if (accountId) sp.set("account_id", accountId);
+    if (sourceScope) sp.set("source_scope", sourceScope);
+    const qs = sp.toString();
+    return apiRequest<DashboardSummary>(`/dashboard/summary${qs ? `?${qs}` : ""}`);
   },
+  markTourCompleted: () =>
+    apiRequest<{ tour_completed: boolean; user: UserSummary }>("/auth/tour-completed", { method: "POST" }),
+  triggerAccountHistorySync: (accountId: string) =>
+    apiRequest<{ command_id: string; account_id: string; command_type: string; status: string; already_queued: boolean }>(
+      `/accounts/${accountId}/trigger-history-sync`,
+      { method: "POST" },
+    ),
+  submitOnboardingHistoryConsent: (consent: "ACCEPTED" | "DECLINED", accountId?: string | null) =>
+    apiRequest<{ consent: string; onboarding_completed: boolean; queued_commands: Array<Record<string, unknown>> }>(
+      "/ai/onboarding/history-consent",
+      {
+        method: "POST",
+        body: JSON.stringify({ consent, account_id: accountId || null }),
+      },
+    ),
+  getMySubscription: () => apiRequest<UserSubscriptionInfo>("/subscriptions/me"),
+  listPublicPlans: () => apiRequest<{ items: SubscriptionPlanItem[] }>("/subscriptions/plans"),
+  getNotificationInbox: (page = 1, pageSize = 20, unreadOnly = false) =>
+    apiRequest<NotificationInboxResponse>(
+      `/notifications/inbox?page=${page}&page_size=${pageSize}&unread_only=${unreadOnly}`,
+    ),
+  markNotificationRead: (notificationId: string) =>
+    apiRequest<{ id: string; is_read: boolean }>(`/notifications/inbox/${notificationId}/read`, {
+      method: "POST",
+    }),
+  markAllNotificationsRead: () =>
+    apiRequest<{ marked_all_read: boolean }>("/notifications/inbox/read-all", {
+      method: "POST",
+    }),
   listTrades: (params: Record<string, string | number | undefined>) => {
     const sp = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
@@ -1106,6 +1273,7 @@ export const apiClient = {
     exclude_sessions?: string[];
     exclude_news_trades?: boolean;
     fixed_risk_pct?: number | null;
+    source_scope?: SourceScope;
   }) =>
     apiRequest<WhatIfResponse>("/quant/what-if", {
       method: "POST",
@@ -1251,6 +1419,7 @@ export const apiClient = {
     q6: number;
     q7: number;
     q8: number;
+    complete_onboarding?: boolean;
   }) =>
     apiRequest<OnboardingQuizResponse>("/ai/dna/quiz", {
       method: "POST",
@@ -1322,4 +1491,79 @@ export const apiClient = {
       { method: "POST", body: JSON.stringify(payload) },
       false,
     ),
+  getAdminOverview: () => apiRequest<AdminOverviewResponse>("/admin/overview"),
+  listAdminUsers: (params: { q?: string; role?: string; is_active?: string; plan_code?: string; page?: number; page_size?: number }) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== "" && v !== "ALL") sp.set(k, String(v));
+    });
+    return apiRequest<{ items: AdminUserItem[]; total: number; page: number; page_size: number }>(
+      `/admin/users?${sp.toString()}`,
+    );
+  },
+  blockAdminUser: (userId: string, reason?: string) =>
+    apiRequest<{ user_id: string; is_active: boolean; blocked_reason: string }>(`/admin/users/${userId}/block`, {
+      method: "POST",
+      body: JSON.stringify({ reason: reason || null }),
+    }),
+  unblockAdminUser: (userId: string) =>
+    apiRequest<{ user_id: string; is_active: boolean }>(`/admin/users/${userId}/unblock`, {
+      method: "POST",
+    }),
+  updateAdminUserRole: (userId: string, role: "trader" | "admin") =>
+    apiRequest<{ user_id: string; role: string }>(`/admin/users/${userId}/role`, {
+      method: "PATCH",
+      body: JSON.stringify({ role }),
+    }),
+  assignAdminUserSubscription: (
+    userId: string,
+    payload: { plan_code: string; expires_days?: number | null; admin_notes?: string | null; reset_quota?: boolean },
+  ) =>
+    apiRequest<{ subscription_id: string; plan_code: string }>(`/admin/users/${userId}/subscription`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteAdminUser: (userId: string) =>
+    apiRequest<{ deleted: boolean; user_id: string }>(`/admin/users/${userId}`, {
+      method: "DELETE",
+    }),
+  listAdminPlans: () => apiRequest<{ items: SubscriptionPlanItem[] }>("/admin/plans"),
+  createAdminPlan: (payload: Partial<SubscriptionPlanItem> & { code: string; name_fa: string; name_en: string }) =>
+    apiRequest<SubscriptionPlanItem>("/admin/plans", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateAdminPlan: (planId: string, payload: Partial<SubscriptionPlanItem>) =>
+    apiRequest<SubscriptionPlanItem>(`/admin/plans/${planId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  sendAdminBroadcastJson: (payload: {
+    audience_type: "ALL" | "PLAN" | "USER";
+    target_user_id?: string | null;
+    target_plan_code?: string | null;
+    media_type: "TEXT";
+    title: string;
+    body_text: string;
+    channels: string[];
+  }) =>
+    apiRequest<AdminBroadcastItem>("/admin/broadcasts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  sendAdminBroadcastMultipart: (formData: FormData) =>
+    apiRequest<AdminBroadcastItem>("/admin/broadcasts", {
+      method: "POST",
+      body: formData,
+    }),
+  listAdminBroadcasts: (page = 1) =>
+    apiRequest<{ items: AdminBroadcastItem[]; total: number; page: number; page_size: number }>(
+      `/admin/broadcasts?page=${page}&page_size=20`,
+    ),
+  listAdminAuditLogs: (page = 1) =>
+    apiRequest<{ items: AdminAuditLogItem[]; total: number; page: number; page_size: number }>(
+      `/admin/audit-logs?page=${page}&page_size=30`,
+    ),
+  downloadAdminExportCsv: (kind: "users" | "trades") =>
+    apiBlobRequest(`/admin/exports/${kind}.csv`, true),
 };

@@ -35,7 +35,7 @@ import {
   QuantOverviewResponse,
   WhatIfResponse,
 } from "@/lib/api";
-import { dictionary } from "@/lib/i18n";
+import { dictionary, formatEnumLabel } from "@/lib/i18n";
 import { formatDateTime, formatMoney, formatR } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
 
@@ -45,6 +45,8 @@ export default function QuantLabPage() {
   const locale = useAppStore((s) => s.locale);
   const user = useAppStore((s) => s.user);
   const selectedAccountId = useAppStore((s) => s.selectedAccountId);
+  const sourceScope = useAppStore((s) => s.sourceScope);
+  const setSourceScope = useAppStore((s) => s.setSourceScope);
   const lastEventAt = useAppStore((s) => s.lastEventAt);
   const t = dictionary[locale];
 
@@ -94,6 +96,7 @@ export default function QuantLabPage() {
       symbol: symbolFilter,
       session: sessionFilter,
       regime: regimeFilter,
+      source_scope: sourceScope,
       is_news_trade: newsFilter === "NEWS" ? true : newsFilter === "NORMAL" ? false : undefined,
     };
     try {
@@ -103,6 +106,7 @@ export default function QuantLabPage() {
         apiClient.getQuantPostExitNearMiss({
           account_id: selectedAccountId || undefined,
           symbol: symbolFilter,
+          source_scope: sourceScope,
         }),
         apiClient.listGhostTrades("ALL"),
         apiClient.listCalendarEvents({ impact: calImpact, currency: calCurrency }),
@@ -115,13 +119,14 @@ export default function QuantLabPage() {
     } finally {
       setLoading(false);
     }
-  }, [user, selectedAccountId, symbolFilter, sessionFilter, regimeFilter, newsFilter, calImpact, calCurrency]);
+  }, [user, selectedAccountId, symbolFilter, sessionFilter, regimeFilter, newsFilter, sourceScope, calImpact, calCurrency]);
 
   useEffect(() => {
     loadData();
   }, [loadData, lastEventAt]);
 
-  const handleRunWhatIf = async () => {
+  const handleRunWhatIf = useCallback(async () => {
+    if (!user) return;
     setWiRunning(true);
     try {
       const res = await apiClient.runWhatIf({
@@ -139,18 +144,30 @@ export default function QuantLabPage() {
           .map((s) => s.trim().toUpperCase())
           .filter(Boolean),
         fixed_risk_pct: wiFixedRisk ? Number(wiFixedRisk) : null,
+        source_scope: sourceScope,
       });
       setWhatIfResult(res.data);
     } finally {
       setWiRunning(false);
     }
-  };
+  }, [
+    user,
+    selectedAccountId,
+    symbolFilter,
+    wiSetAndForget,
+    wiExcludeRevenge,
+    wiExcludeNews,
+    wiExcludeSessions,
+    wiExcludeSymbols,
+    wiFixedRisk,
+    sourceScope,
+  ]);
 
   useEffect(() => {
-    if (tab === "what_if" && !whatIfResult) {
-      handleRunWhatIf();
+    if (user && tab === "what_if") {
+      void handleRunWhatIf();
     }
-  }, [tab]);
+  }, [user, tab, selectedAccountId, sourceScope, handleRunWhatIf]);
 
   const handleCreateGhost = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -234,15 +251,26 @@ export default function QuantLabPage() {
             </select>
 
             <select
+              value={sourceScope}
+              onChange={(e) => setSourceScope(e.target.value as "WEIGHTED" | "LIVE_ONLY" | "HISTORY_ONLY" | "ALL_UNWEIGHTED")}
+              className="h-9 rounded-xl border border-emerald-500/35 bg-[#0B101C] px-3 text-xs text-emerald-300"
+            >
+              <option value="WEIGHTED">{t.sourceScope.WEIGHTED}</option>
+              <option value="LIVE_ONLY">{t.sourceScope.LIVE_ONLY}</option>
+              <option value="HISTORY_ONLY">{t.sourceScope.HISTORY_ONLY}</option>
+              <option value="ALL_UNWEIGHTED">{t.sourceScope.ALL_UNWEIGHTED}</option>
+            </select>
+
+            <select
               value={sessionFilter}
               onChange={(e) => setSessionFilter(e.target.value)}
               className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
             >
               <option value="ALL">{t.quant.filters.allSessions}</option>
-              <option value="ASIA">ASIA</option>
-              <option value="LONDON">LONDON</option>
-              <option value="OVERLAP">OVERLAP</option>
-              <option value="NY">NY</option>
+              <option value="ASIA">{formatEnumLabel(locale, "session", "ASIA")}</option>
+              <option value="LONDON">{formatEnumLabel(locale, "session", "LONDON")}</option>
+              <option value="OVERLAP">{formatEnumLabel(locale, "session", "OVERLAP")}</option>
+              <option value="NY">{formatEnumLabel(locale, "session", "NY")}</option>
             </select>
 
             <select
@@ -251,10 +279,10 @@ export default function QuantLabPage() {
               className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
             >
               <option value="ALL">{t.quant.filters.allRegimes}</option>
-              <option value="TRENDING_UP">TRENDING_UP</option>
-              <option value="TRENDING_DOWN">TRENDING_DOWN</option>
-              <option value="RANGING">RANGING</option>
-              <option value="TRANSITION">TRANSITION</option>
+              <option value="TRENDING_UP">{formatEnumLabel(locale, "regime", "TRENDING_UP")}</option>
+              <option value="TRENDING_DOWN">{formatEnumLabel(locale, "regime", "TRENDING_DOWN")}</option>
+              <option value="RANGING">{formatEnumLabel(locale, "regime", "RANGING")}</option>
+              <option value="TRANSITION">{formatEnumLabel(locale, "regime", "TRANSITION")}</option>
             </select>
 
             <select

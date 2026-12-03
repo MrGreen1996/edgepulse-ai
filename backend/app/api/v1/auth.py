@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -32,6 +34,20 @@ from app.services.trade_ingest import ensure_utc
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
 
+def _sync_admin_role_and_activity(user: User, settings: Settings) -> bool:
+    changed = False
+    user.last_active_at = datetime.now(timezone.utc)
+    changed = True
+    admin_tg_raw = str(settings.ADMIN_TELEGRAM_ID or "").strip()
+    if admin_tg_raw and user.telegram_id is not None:
+        try:
+            if int(admin_tg_raw) == int(user.telegram_id) and user.role != "admin":
+                user.role = "admin"
+        except ValueError:
+            pass
+    return changed
+
+
 def _user_summary(user: User) -> dict[str, Any]:
     return UserSummary(
         id=user.id,
@@ -42,6 +58,9 @@ def _user_summary(user: User) -> dict[str, Any]:
         locale=user.locale,
         timezone=user.timezone,
         role=user.role,
+        onboarding_completed=bool(user.onboarding_completed),
+        tour_completed=bool(user.tour_completed),
+        history_import_consent=str(user.history_import_consent or "PENDING"),
         created_at=user.created_at,
     ).model_dump(mode="json")
 
@@ -52,6 +71,7 @@ async def _issue_token_pair(
     settings: Settings,
     device_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    _sync_admin_role_and_activity(user, settings)
     access_token, access_exp = create_access_token(user.id, user.role, settings)
     raw_refresh = secrets.token_urlsafe(48)
     refresh_hash = hash_token(raw_refresh, settings.JWT_SECRET_KEY)
@@ -102,8 +122,8 @@ async def login(
         )
     if not user.is_active:
         raise AppError(
-            code="USER_INACTIVE",
-            message="Account is disabled",
+            code="ACCOUNT_BLOCKED",
+            message=user.blocked_reason or "Account is blocked by administrator",
             status_code=status.HTTP_403_FORBIDDEN,
         )
 
@@ -157,11 +177,17 @@ async def refresh_tokens(
         )
 
     user = await db.get(User, token_row.user_id)
-    if user is None or not user.is_active:
+    if user is None:
         raise AppError(
             code="USER_INACTIVE",
             message="User account unavailable",
             status_code=status.HTTP_401_UNAUTHORIZED,
+        )
+    if not user.is_active:
+        raise AppError(
+            code="ACCOUNT_BLOCKED",
+            message=user.blocked_reason or "Account is blocked by administrator",
+            status_code=status.HTTP_403_FORBIDDEN,
         )
 
     token_row.used_at = now
@@ -264,11 +290,17 @@ async def magic_login(
         )
 
     user = await db.get(User, token_row.user_id)
-    if user is None or not user.is_active:
+    if user is None:
         raise AppError(
             code="USER_INACTIVE",
             message="User account unavailable",
             status_code=status.HTTP_401_UNAUTHORIZED,
+        )
+    if not user.is_active:
+        raise AppError(
+            code="ACCOUNT_BLOCKED",
+            message=user.blocked_reason or "Account is blocked by administrator",
+            status_code=status.HTTP_403_FORBIDDEN,
         )
 
     token_row.used_at = now
@@ -302,8 +334,8 @@ async def telegram_miniapp_auth(
         )
     if not user.is_active:
         raise AppError(
-            code="USER_INACTIVE",
-            message="User account is disabled",
+            code="ACCOUNT_BLOCKED",
+            message=user.blocked_reason or "Account is blocked by administrator",
             status_code=status.HTTP_403_FORBIDDEN,
         )
 
@@ -317,5 +349,22 @@ async def telegram_miniapp_auth(
 
 
 @router.get("/me")
-async def get_me(current_user: User = Depends(get_current_user)):
+async def get_me(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    _sync_admin_role_and_activity(current_user, settings)
+    await db.commit()
     return api_success(data=_user_summary(current_user))
+
+
+@router.post("/tour-completed")
+async def mark_tour_completed(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    current_user.tour_completed = True
+    current_user.last_active_at = datetime.now(timezone.utc)
+    await db.commit()
+    return api_success(data={"tour_completed": True, "user": _user_summary(current_user)})

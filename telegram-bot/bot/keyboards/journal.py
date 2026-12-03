@@ -43,7 +43,7 @@ def quick_journal_keyboard(trade_id: str | UUID) -> InlineKeyboardMarkup:
                     callback_data=f"jr:{trade_hex}:e:CALM",
                 ),
                 InlineKeyboardButton(
-                    text="⚡ FOMO",
+                    text="⚡ عجله برای ورود",
                     callback_data=f"jr:{trade_hex}:e:FOMO",
                 ),
                 InlineKeyboardButton(
@@ -64,11 +64,11 @@ def risk_cooldown_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="❄️ فعال‌سازی Cool-Down (۳۰ دقیقه)",
+                    text="❄️ توقف موقت (۳۰ دقیقه)",
                     callback_data="cooldown:30",
                 ),
                 InlineKeyboardButton(
-                    text="🔒 قفل سخت (۶۰ دقیقه)",
+                    text="🔒 قفل حساب (۶۰ دقیقه)",
                     callback_data="cooldown:60",
                 ),
             ]

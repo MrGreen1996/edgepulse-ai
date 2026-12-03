@@ -2,9 +2,11 @@
 
 import {
   Activity,
+  Bell,
   BookOpen,
   Bot,
   ChevronRight,
+  Compass,
   Cpu,
   FlaskConical,
   Globe,
@@ -14,6 +16,7 @@ import {
   NotebookPen,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Trophy,
   X,
 } from "lucide-react";
@@ -21,8 +24,12 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { NotificationInboxDrawer } from "@/components/notifications/NotificationInboxDrawer";
+import { MandatoryOnboardingModal } from "@/components/onboarding/MandatoryOnboardingModal";
+import { SpotlightTour } from "@/components/tour/SpotlightTour";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { AmbientBackdrop } from "@/components/ui/MotionPrimitives";
 import { dictionary } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
@@ -31,6 +38,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [inboxOpen, setInboxOpen] = useState(false);
 
   const locale = useAppStore((s) => s.locale);
   const setLocale = useAppStore((s) => s.setLocale);
@@ -40,6 +48,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const accounts = useAppStore((s) => s.accounts);
   const selectedAccountId = useAppStore((s) => s.selectedAccountId);
   const setSelectedAccountId = useAppStore((s) => s.setSelectedAccountId);
+  const subscription = useAppStore((s) => s.subscription);
+  const unreadNotifications = useAppStore((s) => s.unreadNotifications);
+  const setTourForceOpen = useAppStore((s) => s.setTourForceOpen);
   const logout = useAppStore((s) => s.logout);
 
   const t = dictionary[locale];
@@ -62,14 +73,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   const activeNav = [
-    { href: "/", label: t.nav.commandCenter, icon: LayoutDashboard },
-    { href: "/journal", label: t.nav.journal, icon: NotebookPen },
-    { href: "/quant", label: t.nav.quantLab, icon: FlaskConical },
-    { href: "/playbook", label: t.nav.playbook, icon: BookOpen },
-    { href: "/copilot", label: t.nav.aiCopilot, icon: Bot },
-    { href: "/prop-guard", label: t.nav.propGuard, icon: ShieldAlert },
-    { href: "/arena", label: t.nav.arena, icon: Trophy },
-    { href: "/settings", label: t.nav.settings, icon: Settings },
+    { href: "/", label: t.nav.commandCenter, icon: LayoutDashboard, tourId: "nav-dashboard" },
+    { href: "/journal", label: t.nav.journal, icon: NotebookPen, tourId: "nav-journal" },
+    { href: "/quant", label: t.nav.quantLab, icon: FlaskConical, tourId: "nav-quant" },
+    { href: "/playbook", label: t.nav.playbook, icon: BookOpen, tourId: "nav-playbook" },
+    { href: "/copilot", label: t.nav.aiCopilot, icon: Bot, tourId: "nav-copilot" },
+    { href: "/prop-guard", label: t.nav.propGuard, icon: ShieldAlert, tourId: "nav-prop-guard" },
+    { href: "/arena", label: t.nav.arena, icon: Trophy, tourId: "nav-arena" },
+    { href: "/settings", label: t.nav.settings, icon: Settings, tourId: "nav-settings" },
+    ...(user.role === "admin"
+      ? [{ href: "/admin", label: t.nav.admin, icon: ShieldCheck, tourId: "nav-admin" }]
+      : []),
   ];
 
   const bottomTabs = [
@@ -117,6 +131,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Link
                 key={item.href}
                 href={item.href}
+                data-tour={item.tourId}
                 onClick={() => setMobileNavOpen(false)}
                 className={cn(
                   "flex items-center justify-between px-3 py-2.5 rounded-xl text-sm transition-colors",
@@ -137,8 +152,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </div>
 
       <div className="pt-4 border-t border-[#1E293B] space-y-3">
-        <div className="px-2">
-          <div className="text-xs font-medium text-slate-200 truncate">{user.username}</div>
+        <div className="px-2 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-medium text-slate-200 truncate">{user.username}</div>
+            {subscription && (
+              <Badge tone="cyan" className="text-[10px]">
+                {locale === "fa" ? subscription.plan.name_fa : subscription.plan.name_en}
+              </Badge>
+            )}
+          </div>
           <div className="text-[11px] font-num text-slate-500 truncate">{user.phone_number}</div>
         </div>
         <Button
@@ -158,9 +180,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <div className="min-h-screen bg-[#090D16] text-slate-100 flex">
+    <div className="relative min-h-screen bg-[#070B14] text-slate-100 flex">
+      <AmbientBackdrop />
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 border-e border-[#1E293B] bg-[#0B101C]">
+      <aside className="relative z-10 hidden lg:block w-64 shrink-0 border-e border-[#1E293B] bg-[#0B101C]/90">
         <div className="sticky top-0 h-screen">{sidebarContent}</div>
       </aside>
 
@@ -192,6 +215,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             <select
               aria-label="Select trading account"
+              data-tour="account-switcher"
               value={selectedAccountId || ""}
               onChange={(e) => setSelectedAccountId(e.target.value || null)}
               className="h-9 max-w-[140px] sm:max-w-[240px] truncate rounded-xl border border-[#1E293B] bg-[#111827] px-2.5 sm:px-3 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-cyan-500/30"
@@ -205,7 +229,34 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </select>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={t.nav.replayTour}
+              title={t.nav.replayTour}
+              onClick={() => setTourForceOpen(true)}
+              className="px-2 sm:px-2.5 text-slate-300"
+            >
+              <Compass className="w-4 h-4 text-emerald-400" />
+              <span className="hidden md:inline text-xs">{t.nav.replayTour}</span>
+            </Button>
+
+            <button
+              type="button"
+              data-tour="inbox-bell"
+              aria-label={t.inbox.title}
+              onClick={() => setInboxOpen(true)}
+              className="relative p-2 rounded-xl border border-[#1E293B] bg-[#111827]/80 text-slate-300 hover:text-cyan-300 hover:border-cyan-500/40 cursor-pointer transition-colors"
+            >
+              <Bell className="w-4 h-4" />
+              {unreadNotifications > 0 && (
+                <span className="absolute -top-1 -end-1 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-500 text-[#041016] text-[10px] font-bold font-num flex items-center justify-center">
+                  {unreadNotifications > 9 ? "9+" : unreadNotifications}
+                </span>
+              )}
+            </button>
+
             <Badge tone={wsTone}>
               <span
                 className={cn(
@@ -233,10 +284,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        <main className="flex-1 min-w-0 max-w-full overflow-x-hidden p-3 sm:p-4 lg:p-6 pb-24 lg:pb-6 max-w-7xl w-full mx-auto space-y-6">
+        <main className="relative z-10 flex-1 min-w-0 max-w-full overflow-x-hidden p-3 sm:p-4 lg:p-6 pb-24 lg:pb-6 max-w-7xl w-full mx-auto space-y-6">
           {children}
         </main>
       </div>
+
+      <MandatoryOnboardingModal />
+      <SpotlightTour />
+      <NotificationInboxDrawer open={inboxOpen} onClose={() => setInboxOpen(false)} />
 
       {/* Mobile Fixed Bottom Navigation Bar */}
       <nav

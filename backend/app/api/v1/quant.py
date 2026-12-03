@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
@@ -101,6 +101,7 @@ async def get_quant_overview(
     session: str | None = Query(default=None),
     regime: str | None = Query(default=None),
     is_news_trade: bool | None = Query(default=None),
+    source_scope: Literal["WEIGHTED", "LIVE_ONLY", "HISTORY_ONLY", "ALL_UNWEIGHTED"] = Query(default="WEIGHTED"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -116,13 +117,18 @@ async def get_quant_overview(
         regime=regime,
         is_news_trade=is_news_trade,
     )
-    backtest = compute_backtest_stats(trades, starting_balance=starting_balance)
-    regime_breakdown = compute_regime_breakdown(trades)
-    news_vs_normal = compute_news_vs_normal_stats(trades)
+    backtest = compute_backtest_stats(
+        trades,
+        starting_balance=starting_balance,
+        source_scope=source_scope,
+    )
+    regime_breakdown = compute_regime_breakdown(trades, source_scope=source_scope)
+    news_vs_normal = compute_news_vs_normal_stats(trades, source_scope=source_scope)
     symbols_available = sorted({t.symbol for t in trades if t.symbol})
 
     return api_success(
         {
+            "source_scope": source_scope,
             "starting_balance": clean_float(starting_balance, 2),
             "symbols_available": symbols_available,
             "backtest": backtest,
@@ -142,6 +148,7 @@ async def get_mfe_mae_lab(
     session: str | None = Query(default=None),
     regime: str | None = Query(default=None),
     is_news_trade: bool | None = Query(default=None),
+    source_scope: Literal["WEIGHTED", "LIVE_ONLY", "HISTORY_ONLY", "ALL_UNWEIGHTED"] = Query(default="WEIGHTED"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -157,13 +164,14 @@ async def get_mfe_mae_lab(
         regime=regime,
         is_news_trade=is_news_trade,
     )
-    return api_success(compute_mfe_mae_analytics(trades))
+    return api_success(compute_mfe_mae_analytics(trades, source_scope=source_scope))
 
 
 @router.get("/post-exit-and-near-miss")
 async def get_post_exit_and_near_miss(
     account_id: UUID | None = Query(default=None),
     symbol: str | None = Query(default=None),
+    source_scope: Literal["WEIGHTED", "LIVE_ONLY", "HISTORY_ONLY", "ALL_UNWEIGHTED"] = Query(default="WEIGHTED"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -177,6 +185,10 @@ async def get_post_exit_and_near_miss(
         pe_stmt = pe_stmt.where(Trade.account_id == account_id)
     if symbol and symbol.strip() and symbol.upper() != "ALL":
         pe_stmt = pe_stmt.where(Trade.symbol == symbol.strip().upper())
+    if source_scope == "LIVE_ONLY":
+        pe_stmt = pe_stmt.where(Trade.is_imported_history.is_(False))
+    elif source_scope == "HISTORY_ONLY":
+        pe_stmt = pe_stmt.where(Trade.is_imported_history.is_(True))
     pe_rows = (await db.execute(pe_stmt)).all()
 
     nm_stmt = (

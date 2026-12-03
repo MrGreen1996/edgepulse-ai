@@ -22,6 +22,12 @@ class OnboardingQuizRequest(BaseModel):
     q6: int = Field(default=4, ge=1, le=5)
     q7: int = Field(default=4, ge=1, le=5)
     q8: int = Field(default=4, ge=1, le=5)
+    complete_onboarding: bool = False
+
+
+class HistoryConsentRequest(BaseModel):
+    consent: Literal["ACCEPTED", "DECLINED"]
+    account_id: UUID | None = None
 
 
 class DailyReadinessRequest(BaseModel):

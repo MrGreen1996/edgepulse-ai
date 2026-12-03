@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,6 +13,7 @@ from app.core.responses import api_success
 from app.models.ai_gamification import GamificationProfile, TraderDnaProfile
 from app.models.trading import Trade, TradingAccount
 from app.models.user import User
+from app.services.quant_engine import compute_effective_trade_weight
 from app.services.trade_ingest import ensure_utc
 
 router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
@@ -18,6 +22,7 @@ router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 @router.get("/summary")
 async def get_dashboard_summary(
     account_id: UUID | None = None,
+    source_scope: Literal["WEIGHTED", "LIVE_ONLY", "HISTORY_ONLY", "ALL_UNWEIGHTED"] = Query(default="WEIGHTED"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -44,30 +49,48 @@ async def get_dashboard_summary(
     trade_stmt = select(Trade).where(Trade.user_id == current_user.id)
     if account_id is not None:
         trade_stmt = trade_stmt.where(Trade.account_id == account_id)
-    trades = (await db.execute(trade_stmt)).scalars().all()
+    all_trades = (await db.execute(trade_stmt)).scalars().all()
 
-    open_trades = [t for t in trades if t.status == "OPEN"]
-    pending_trades = [t for t in trades if t.status == "PENDING"]
-    closed_trades = [t for t in trades if t.status == "CLOSED"]
+    live_trades_count = sum(
+        1
+        for t in all_trades
+        if not t.is_imported_history and str(t.data_source or "LIVE_EA").upper() == "LIVE_EA"
+    )
+    history_trades_count = len(all_trades) - live_trades_count
 
-    wins = [t for t in closed_trades if (t.net_pnl or 0) > 0]
-    losses = [t for t in closed_trades if (t.net_pnl or 0) < 0]
-    breakevens = [t for t in closed_trades if (t.net_pnl or 0) == 0]
+    scoped_trades = [t for t in all_trades if compute_effective_trade_weight(t, source_scope) > 0.0 or t.status in {"OPEN", "PENDING"}]
+    open_trades = [t for t in all_trades if t.status == "OPEN"]
+    pending_trades = [t for t in all_trades if t.status == "PENDING"]
+    closed_pairs = [
+        (t, compute_effective_trade_weight(t, source_scope))
+        for t in scoped_trades
+        if t.status == "CLOSED" and compute_effective_trade_weight(t, source_scope) > 0.0
+    ]
 
-    total_closed = len(closed_trades)
-    win_rate_pct = round((len(wins) / total_closed) * 100.0, 2) if total_closed > 0 else 0.0
-    total_net_pnl = round(sum((float(t.net_pnl or 0) for t in closed_trades), 0.0), 2)
+    wins = [(t, w) for t, w in closed_pairs if (t.net_pnl or 0) > 0]
+    losses = [(t, w) for t, w in closed_pairs if (t.net_pnl or 0) < 0]
+    breakevens = [(t, w) for t, w in closed_pairs if (t.net_pnl or 0) == 0]
 
-    gross_wins = sum((float(t.net_pnl or 0) for t in wins), 0.0)
-    gross_losses = abs(sum((float(t.net_pnl or 0) for t in losses), 0.0))
+    total_closed = len(closed_pairs)
+    w_total = sum(w for _, w in closed_pairs)
+    w_wins = sum(w for _, w in wins)
+    win_rate_pct = round((w_wins / w_total) * 100.0, 2) if w_total > 0 else 0.0
+    total_net_pnl = round(sum((float(t.net_pnl or 0) for t, _ in closed_pairs), 0.0), 2)
+
+    gross_wins = sum((float(t.net_pnl or 0) * w for t, w in wins), 0.0)
+    gross_losses = abs(sum((float(t.net_pnl or 0) * w for t, w in losses), 0.0))
     profit_factor = round(gross_wins / gross_losses, 2) if gross_losses > 0 else None
 
-    r_values = [float(t.rr_realized) for t in closed_trades if t.rr_realized is not None]
-    avg_rr_realized = round(sum(r_values) / len(r_values), 2) if r_values else None
+    r_pairs = [(float(t.rr_realized), w) for t, w in closed_pairs if t.rr_realized is not None]
+    r_den = sum(w for _, w in r_pairs)
+    avg_rr_realized = round(sum(rv * w for rv, w in r_pairs) / r_den, 2) if r_den > 0 else None
     expectancy_r = avg_rr_realized
 
-    disc_values = [t.discipline_score for t in closed_trades if t.discipline_score is not None]
-    avg_discipline_score = round(sum(disc_values) / len(disc_values), 1) if disc_values else None
+    disc_pairs = [(float(t.discipline_score), w) for t, w in closed_pairs if t.discipline_score is not None]
+    disc_den = sum(w for _, w in disc_pairs)
+    avg_discipline_score = (
+        round(sum(dv * w for dv, w in disc_pairs) / disc_den, 1) if disc_den > 0 else None
+    )
 
     gamif = (
         await db.execute(
@@ -82,7 +105,10 @@ async def get_dashboard_summary(
 
     return api_success(
         data={
-            "total_trades": len(trades),
+            "source_scope": source_scope,
+            "live_trades_count": live_trades_count,
+            "history_trades_count": history_trades_count,
+            "total_trades": len(all_trades) if source_scope in {"WEIGHTED", "ALL_UNWEIGHTED"} else (total_closed + len(open_trades) + len(pending_trades)),
             "open_trades": len(open_trades),
             "pending_trades": len(pending_trades),
             "closed_trades": total_closed,

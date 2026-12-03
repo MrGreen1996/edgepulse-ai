@@ -1,6 +1,6 @@
 "use client";
 
-import { Bell, Check, Copy, KeyRound, Plus, RefreshCw, Shield } from "lucide-react";
+import { Bell, Check, Copy, Database, KeyRound, Plus, RefreshCw, Shield, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { AppShell } from "@/components/layout/AppShell";
@@ -17,12 +17,16 @@ const CHANNELS = ["TELEGRAM", "WEB", "MT_PANEL", "FCM"] as const;
 export default function SettingsPage() {
   const locale = useAppStore((s) => s.locale);
   const user = useAppStore((s) => s.user);
+  const subscription = useAppStore((s) => s.subscription);
   const refreshDashboard = useAppStore((s) => s.refreshDashboard);
   const t = dictionary[locale];
+  const isFa = locale === "fa";
 
   const [accounts, setAccounts] = useState<TradingAccount[]>([]);
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [historySyncMsg, setHistorySyncMsg] = useState<string | null>(null);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
 
   const [brokerName, setBrokerName] = useState("");
   const [accountNumber, setAccountNumber] = useState("");
@@ -60,6 +64,19 @@ export default function SettingsPage() {
     const res = await apiClient.rotateAccountToken(accountId);
     setRevealedToken(res.data.ea_api_token);
     await loadAll();
+  };
+
+  const handleSyncHistory = async (accountId: string) => {
+    setSyncingId(accountId);
+    setHistorySyncMsg(null);
+    try {
+      await apiClient.triggerAccountHistorySync(accountId);
+      setHistorySyncMsg(t.settings.syncHistorySent);
+    } catch (err) {
+      setHistorySyncMsg(err instanceof Error ? err.message : t.settings.syncHistorySent);
+    } finally {
+      setSyncingId(null);
+    }
   };
 
   const handleAddAccount = async (e: React.FormEvent) => {
@@ -121,6 +138,46 @@ export default function SettingsPage() {
     <AppShell>
       <h1 className="text-xl font-bold text-slate-100">{t.settings.title}</h1>
 
+      {subscription && (
+        <Card className="border-cyan-500/30 bg-gradient-to-br from-slate-900/90 to-[#0B1220] p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-cyan-400" />
+              <span className="text-sm font-semibold text-slate-100">{t.settings.subscriptionTitle}</span>
+            </div>
+            <Badge tone="emerald">
+              {isFa ? subscription.plan.name_fa : subscription.plan.name_en} ({subscription.plan_code})
+            </Badge>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+            <div className="rounded-xl bg-slate-950/60 border border-[#1E293B] p-3">
+              <div className="text-slate-400">{isFa ? "سهمیه ماهانه دستیار هوشمند" : "Monthly AI Requests"}</div>
+              <div className="text-base font-bold font-num text-cyan-300 mt-1">
+                {subscription.ai_requests_used_this_month} / {subscription.monthly_ai_requests}
+              </div>
+            </div>
+            <div className="rounded-xl bg-slate-950/60 border border-[#1E293B] p-3">
+              <div className="text-slate-400">{isFa ? "سقف حساب‌های متصل" : "Trading Accounts Limit"}</div>
+              <div className="text-base font-bold font-num text-emerald-300 mt-1">
+                {subscription.accounts_used ?? accounts.length} / {subscription.max_trading_accounts}
+              </div>
+            </div>
+            <div className="rounded-xl bg-slate-950/60 border border-[#1E293B] p-3 col-span-2 sm:col-span-1">
+              <div className="text-slate-400">{isFa ? "وضعیت طرح" : "Plan Status"}</div>
+              <div className="text-base font-bold text-slate-100 mt-1">
+                {subscription.status === "ACTIVE" ? (isFa ? "فعال" : "Active") : subscription.status}
+              </div>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {historySyncMsg && (
+        <Card className="border-cyan-500/40 bg-cyan-500/10 px-4 py-2.5 text-xs text-cyan-200">
+          {historySyncMsg}
+        </Card>
+      )}
+
       {revealedToken && (
         <Card className="border-emerald-500/40 bg-emerald-500/10 space-y-2">
           <div className="text-xs font-semibold text-emerald-300">{t.settings.newTokenWarning}</div>
@@ -159,10 +216,21 @@ export default function SettingsPage() {
                   {t.settings.tokenPrefix}: {acc.ea_api_token_prefix}...
                 </div>
               </div>
-              <Button variant="outline" size="sm" onClick={() => void handleRotate(acc.id)}>
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>{t.settings.rotateToken}</span>
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={syncingId === acc.id}
+                  onClick={() => void handleSyncHistory(acc.id)}
+                >
+                  <Database className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>{t.settings.syncHistoryBtn}</span>
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => void handleRotate(acc.id)}>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{t.settings.rotateToken}</span>
+                </Button>
+              </div>
             </div>
           ))}
         </div>

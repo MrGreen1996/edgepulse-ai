@@ -149,6 +149,15 @@ class EaHistoryTradeIn(BaseModel):
     swap: Decimal = Decimal("0.0000")
     gross_pnl: Decimal
     net_pnl: Decimal
+    mfe_pips: Decimal | None = None
+    mae_pips: Decimal | None = None
+    mfe_price_distance: Decimal | None = None
+    mae_price_distance: Decimal | None = None
+    atr_entry: Decimal | None = None
+    data_source: Literal["LIVE_EA", "MT_HISTORY_ENRICHED", "MT_HISTORY_BASIC"] | None = None
+    mfe_precision: Literal["TICK_EXACT", "BAR_OHLC", "NONE"] | None = None
+    pre_entry_bars: list[CandleBarIn] = Field(default_factory=list, max_length=60)
+    post_exit_bars: list[CandleBarIn] = Field(default_factory=list, max_length=30)
 
     @field_validator("initial_sl", "initial_tp", mode="after")
     @classmethod

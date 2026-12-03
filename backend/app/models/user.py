@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import uuid
 from datetime import datetime
 from typing import Any
@@ -38,6 +40,17 @@ class User(Base):
     )
     role: Mapped[str] = mapped_column(String(20), nullable=False, default="trader", server_default=text("'trader'"))
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    onboarding_completed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    tour_completed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    history_import_consent: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="PENDING", server_default=text("'PENDING'")
+    )
+    blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_active_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
     )

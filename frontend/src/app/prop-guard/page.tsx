@@ -131,7 +131,7 @@ export default function PropGuardPage() {
       });
       setProfile(res.data);
       await loadRisk();
-      setFeedback(locale === "fa" ? "تنظیمات محافظ پراپ ذخیره شد." : "Risk & Prop Guard profile saved.");
+      setFeedback(locale === "fa" ? "تنظیمات مدیریت ریسک ذخیره شد." : "Risk & Capital Guard rules saved.");
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "Failed to save profile");
     } finally {

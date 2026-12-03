@@ -307,7 +307,10 @@ async def evaluate_trade_news_proximity(
     }
 
 
-def compute_news_vs_normal_stats(trades: Sequence[Any]) -> dict[str, Any]:
+def compute_news_vs_normal_stats(
+    trades: Sequence[Any],
+    source_scope: str = "WEIGHTED",
+) -> dict[str, Any]:
     closed = [t for t in trades if is_closed_trade(t)]
     news_trades: list[Any] = []
     normal_trades: list[Any] = []
@@ -320,8 +323,8 @@ def compute_news_vs_normal_stats(trades: Sequence[Any]) -> dict[str, Any]:
         else:
             normal_trades.append(trade)
 
-    news_stats = compute_backtest_stats(news_trades)
-    normal_stats = compute_backtest_stats(normal_trades)
+    news_stats = compute_backtest_stats(news_trades, source_scope=source_scope)
+    normal_stats = compute_backtest_stats(normal_trades, source_scope=source_scope)
 
     def _compact(stats: dict[str, Any]) -> dict[str, Any]:
         return {

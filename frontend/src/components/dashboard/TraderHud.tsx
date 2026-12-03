@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { DashboardSummary } from "@/lib/api";
-import { dictionary } from "@/lib/i18n";
+import { dictionary, formatEnumLabel } from "@/lib/i18n";
 import { useAppStore } from "@/stores/appStore";
 
 export function TraderHud({
@@ -63,7 +63,7 @@ export function TraderHud({
           </Badge>
           <Badge tone="neutral" className="font-num">
             <span>
-              {hud.level_rank} • {hud.total_xp} XP
+              {formatEnumLabel(locale, "level_rank", hud.level_rank)} • {hud.total_xp} {t.hud.xp}
             </span>
           </Badge>
           <Badge tone={hud.is_hard_locked ? "crimson" : "emerald"}>

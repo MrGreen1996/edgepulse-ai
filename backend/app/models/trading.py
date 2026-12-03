@@ -115,6 +115,15 @@ class Trade(Base):
     is_imported_history: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    data_source: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="LIVE_EA", server_default=text("'LIVE_EA'")
+    )
+    mfe_precision: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="TICK_EXACT", server_default=text("'TICK_EXACT'")
+    )
+    analytics_weight: Mapped[Decimal] = mapped_column(
+        Numeric(5, 4), nullable=False, default=Decimal("1.0000"), server_default=text("1.0000")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
     )

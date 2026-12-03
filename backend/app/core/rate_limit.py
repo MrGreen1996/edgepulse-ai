@@ -47,6 +47,15 @@ class SlidingWindowRateLimiter:
                 pass
 
         async with self._lock:
+            if len(self._memory_windows) > 500:
+                stale_keys = [
+                    k
+                    for k, dq in self._memory_windows.items()
+                    if not dq or dq[-1] <= (now - window_seconds)
+                ]
+                for sk in stale_keys:
+                    del self._memory_windows[sk]
+
             q = self._memory_windows[bucket_key]
             cutoff = now - window_seconds
             while q and q[0] <= cutoff:

@@ -1,10 +1,12 @@
+from __future__ import annotations
+
 import httpx
 import pytest
 
 from app.models import Base
 
 
-EXPECTED_22_TABLES = {
+EXPECTED_27_TABLES = {
     "users",
     "auth_tokens",
     "trading_accounts",
@@ -27,13 +29,18 @@ EXPECTED_22_TABLES = {
     "ea_command_queue",
     "notification_preferences",
     "mentor_shares_and_comments",
+    "subscription_plans",
+    "user_subscriptions",
+    "admin_broadcasts",
+    "user_notifications",
+    "admin_audit_logs",
 }
 
 
 def test_all_22_tables_registered_in_sqlalchemy_metadata():
     registered = set(Base.metadata.tables.keys())
-    assert EXPECTED_22_TABLES.issubset(registered)
-    assert len(registered) == 22
+    assert EXPECTED_27_TABLES.issubset(registered)
+    assert len(registered) == 27
 
 
 @pytest.mark.asyncio

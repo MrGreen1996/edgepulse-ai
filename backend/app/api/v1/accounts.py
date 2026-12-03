@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
 
@@ -10,8 +13,10 @@ from app.core.config import Settings, get_settings
 from app.core.responses import AppError, api_success
 from app.core.security import generate_ea_token, hash_ea_token
 from app.models.ai_gamification import RiskAndPropProfile
+from app.models.ea import EaCommandQueue
 from app.models.trading import TradingAccount
 from app.models.user import User
+from app.services.subscription import check_account_limit
 from app.schemas.accounts import (
     RotateTokenResponse,
     TradingAccountCreate,
@@ -63,6 +68,7 @@ async def create_account(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ):
+    await check_account_limit(db, current_user.id)
     raw_token, prefix = generate_ea_token()
     account = TradingAccount(
         user_id=current_user.id,
@@ -122,3 +128,67 @@ async def rotate_account_token(
         ea_api_token_prefix=prefix,
     ).model_dump(mode="json")
     return api_success(data=resp)
+
+
+@router.post("/{account_id}/trigger-history-sync", status_code=status.HTTP_202_ACCEPTED)
+async def trigger_enriched_history_sync(
+    account_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    account = await db.get(TradingAccount, account_id)
+    if account is None or account.user_id != current_user.id:
+        raise AppError(
+            code="ACCOUNT_NOT_FOUND",
+            message="Trading account not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    existing_cmd = (
+        await db.execute(
+            select(EaCommandQueue)
+            .where(
+                EaCommandQueue.account_id == account.id,
+                EaCommandQueue.command_type == "IMPORT_ENRICHED_HISTORY",
+                EaCommandQueue.status == "PENDING",
+            )
+            .order_by(EaCommandQueue.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    now = datetime.now(timezone.utc)
+    if existing_cmd is not None:
+        cmd = existing_cmd
+        already_queued = True
+    else:
+        cmd = EaCommandQueue(
+            account_id=account.id,
+            command_type="IMPORT_ENRICHED_HISTORY",
+            payload={
+                "source": "manual_trigger",
+                "batch_size": 15,
+                "lookback_days": 365,
+                "requested_by": str(current_user.id),
+            },
+            status="PENDING",
+        )
+        db.add(cmd)
+        already_queued = False
+
+    if str(current_user.history_import_consent or "PENDING").upper() == "PENDING":
+        current_user.history_import_consent = "ACCEPTED"
+    current_user.last_active_at = now
+    await db.commit()
+    await db.refresh(cmd)
+
+    return api_success(
+        data={
+            "command_id": str(cmd.id),
+            "account_id": str(account.id),
+            "command_type": cmd.command_type,
+            "status": cmd.status,
+            "already_queued": already_queued,
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )

@@ -35,36 +35,46 @@ STARTER_PLAYBOOKS_BY_STYLE: dict[str, list[dict[str, Any]]] = {
     "SCALPING": [
         {
             "name": "Session Liquidity Sweep",
+            "name_fa": "جمع‌آوری نقدینگی ابتدای سشن",
             "style_category": "SCALPING",
             "description": "High-precision stop-run reversal at previous session high/low with <= 15m confirmation.",
+            "description_fa": "برگشت دقیق پس از شکار نقدینگی در سقف یا کف سشن قبلی با تایید تایم‌فریم ۱۵ دقیقه.",
             "preferred_sessions": ["LONDON", "OVERLAP", "NY"],
         },
         {
             "name": "Opening Drive Pullback",
+            "name_fa": "اصلاح پس از حرکت بازگشایی سشن",
             "style_category": "SCALPING",
             "description": "Momentum continuation on first M5 pullback after London/NY killzone expansion.",
+            "description_fa": "ادامه مومنتوم در اولین اصلاح ۵ دقیقه‌ای پس از شروع پرقدرت سشن لندن یا نیویورک.",
             "preferred_sessions": ["LONDON", "NY"],
         },
     ],
     "DAY_TRADING": [
         {
             "name": "HTF Trend Structure Continuation",
+            "name_fa": "هم‌جهت با روند تایم‌فریم بالا",
             "style_category": "DAY_TRADING",
             "description": "Aligned H1/H4 trend pullback into institutional value zone on M15 entry.",
+            "description_fa": "ورود در پولبک هم‌جهت با روند یک‌ساعته و چهارساعته در نواحی ارزشمند.",
             "preferred_sessions": ["LONDON", "OVERLAP"],
         },
         {
             "name": "PDH / PDL Break & Retest",
+            "name_fa": "شکست و پولبک به سقف و کف روز قبل",
             "style_category": "DAY_TRADING",
             "description": "Previous day high/low breakout with clean structural retest and >= 2R target.",
+            "description_fa": "شکست معتبر سقف یا کف روز گذشته همراه با پولبک تمیز و نسبت سود به ریسک بالای ۲.",
             "preferred_sessions": ["LONDON", "NY"],
         },
     ],
     "SWING": [
         {
             "name": "Weekly / Daily Orderblock Reversal",
+            "name_fa": "برگشت از نواحی کلیدی روزانه و هفتگی",
             "style_category": "SWING",
             "description": "D1 liquidity sweep into H4 structural shift for multi-day 3R+ continuation.",
+            "description_fa": "شکار نقدینگی در تایم روزانه و تغییر ساختار چهارساعته برای حرکت‌های چندروزه با بازده بالا.",
             "preferred_sessions": ["LONDON", "NY"],
         },
     ],
@@ -226,7 +236,11 @@ async def compute_reality_gap(
     }
     declared_risk = float(to_float(declared.get("declared_max_risk_pct")) or 1.0)
 
-    bt = compute_backtest_stats(closed_trades, starting_balance=avg_balance)
+    bt = compute_backtest_stats(
+        closed_trades,
+        starting_balance=avg_balance,
+        source_scope="WEIGHTED",
+    )
     total = len(closed_trades)
 
     risk_pcts: list[float] = []
@@ -469,10 +483,13 @@ async def upsert_daily_readiness(
 
     if readiness_index < 55:
         focus_rule = "Readiness below 55%: reduce size to 0.5x and execute A+ setups only."
+        focus_rule_fa = "آمادگی زیر ۵۵٪ است: حجم معاملات را نصف کنید و فقط ستاپ‌های درجه یک را بگیرید."
     elif active_quest is not None:
         focus_rule = f"Active Quest: {active_quest.title} ({active_quest.progress_current}/{active_quest.progress_target})"
+        focus_rule_fa = f"چالش فعال امروز: {active_quest.title} ({active_quest.progress_current} از {active_quest.progress_target})"
     else:
         focus_rule = "Zero SL widening, honor hard daily loss limit, and respect news blackout."
+        focus_rule_fa = "بدون جابه‌جایی حد ضرر به سمت ضرر، رعایت سقف ضرر روزانه و پرهیز از معامله هنگام خبر مهم."
 
     row_values = {
         "user_id": user_id,
@@ -551,6 +568,26 @@ async def get_today_readiness(db: AsyncSession, user_id: UUID) -> dict[str, Any]
         )
     ).scalars().all()
 
+    rule_en = row.daily_focus_rule if row else (
+        f"Active Quest: {active_quests[0].title}" if active_quests else "Complete 30s pre-market check-in before trading."
+    )
+    rule_fa = (
+        f"چالش فعال: {active_quests[0].title}"
+        if (not row and active_quests)
+        else (
+            "فرم ۳۰ ثانیه‌ای آمادگی پیش از بازار را تکمیل کنید."
+            if not row
+            else (
+                "آمادگی زیر ۵۵٪ است: حجم را نصف کنید و فقط ستاپ‌های درجه یک را معامله کنید."
+                if row.readiness_index < 55
+                else (
+                    f"چالش فعال: {active_quests[0].title}"
+                    if active_quests
+                    else "حد ضرر را جابه‌جا نکنید، به سقف ضرر روزانه پایبند بمانید و در زمان خبرهای مهم معامله نکنید."
+                )
+            )
+        )
+    )
     return {
         "trade_date": today.isoformat(),
         "checked_in": row is not None,
@@ -558,9 +595,9 @@ async def get_today_readiness(db: AsyncSession, user_id: UUID) -> dict[str, Any]
         "stress_score": row.stress_score if row else None,
         "focus_score": row.focus_score if row else None,
         "readiness_index": row.readiness_index if row else None,
-        "daily_focus_rule": row.daily_focus_rule if row else (
-            f"Active Quest: {active_quests[0].title}" if active_quests else "Complete 30s pre-market check-in before trading."
-        ),
+        "daily_focus_rule": rule_en,
+        "daily_focus_rule_en": rule_en,
+        "daily_focus_rule_fa": rule_fa,
         "notes": row.notes if row else None,
         "checked_in_via": row.checked_in_via if row else None,
         "active_quests": [

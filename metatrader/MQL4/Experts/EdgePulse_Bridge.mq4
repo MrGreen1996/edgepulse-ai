@@ -423,6 +423,11 @@ void ProcessServerCommands(string hbResponse)
       {
          g_hud.hardLocked = false;
       }
+      else if(cmdType == "IMPORT_ENRICHED_HISTORY")
+      {
+         int lookbackDays = EP_JsonGetInt(chunks[i], "lookback_days", 365);
+         ImportEnrichedHistoryBatches(lookbackDays);
+      }
       else if(cmdType == "FETCH_POST_EXIT_BARS")
       {
          long   ticket     = EP_JsonGetLong(chunks[i], "broker_ticket", 0);
@@ -493,44 +498,57 @@ void SendHeartbeat()
 }
 
 //+------------------------------------------------------------------+
-//| Upload closed broker history in 50-trade batches                 |
+//| Upload enriched closed broker history in 15-trade batches        |
 //+------------------------------------------------------------------+
-void ImportClosedHistoryBatches()
+void ImportEnrichedHistoryBatches(int lookbackDays = 365)
 {
    int total = OrdersHistoryTotal();
    int sentTotal = 0;
-   string batchItems = "";
-   int batchCount = 0;
+   int candidateCount = 0;
+   datetime cutoff = (lookbackDays > 0) ? (TimeCurrent() - (datetime)((long)lookbackDays * 86400)) : 0;
 
    for(int i = 0; i < total; i++)
    {
       if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY)) continue;
-      int type = OrderType();
-      if(type != OP_BUY && type != OP_SELL) continue;
+      int orderType = OrderType();
+      if(orderType != OP_BUY && orderType != OP_SELL) continue;
+      if(cutoff > 0 && OrderCloseTime() < cutoff) continue;
+      candidateCount++;
+   }
 
-      string sym = OrderSymbol();
-      int digits = (int)MarketInfo(sym, MODE_DIGITS);
-      if(digits <= 0) digits = 5;
-      double net = OrderProfit() + OrderCommission() + OrderSwap();
-      string item = StringFormat(
-         "{\"broker_ticket\":%I64d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"MARKET\","
-         "\"open_time\":\"%s\",\"close_time\":\"%s\",\"volume_lots\":%.4f,"
-         "\"actual_entry_price\":%s,\"exit_price\":%s,\"initial_sl\":%s,\"initial_tp\":%s,"
-         "\"commission\":%.2f,\"swap\":%.2f,\"gross_pnl\":%.2f,\"net_pnl\":%.2f}",
-         (long)OrderTicket(), EP_JsonEscape(sym), (type == OP_BUY ? "BUY" : "SELL"),
-         EP_TimeToIso8601(EP_BrokerTimeToUtc(OrderOpenTime())),
-         EP_TimeToIso8601(EP_BrokerTimeToUtc(OrderCloseTime())),
+   string batchItems = "";
+   int batchCount = 0;
+   int seenCount = 0;
+
+   for(int i = 0; i < total; i++)
+   {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY)) continue;
+      int orderType = OrderType();
+      if(orderType != OP_BUY && orderType != OP_SELL) continue;
+      if(cutoff > 0 && OrderCloseTime() < cutoff) continue;
+      seenCount++;
+
+      string item = EP_BuildEnrichedHistoryItemJson(
+         (long)OrderTicket(),
+         OrderSymbol(),
+         (orderType == OP_BUY ? "BUY" : "SELL"),
+         OrderOpenTime(),
+         OrderCloseTime(),
          OrderLots(),
-         DoubleToString(OrderOpenPrice(), digits), DoubleToString(OrderClosePrice(), digits),
-         DoubleToString(OrderStopLoss(), digits), DoubleToString(OrderTakeProfit(), digits),
-         OrderCommission(), OrderSwap(), OrderProfit(), net
+         OrderOpenPrice(),
+         OrderClosePrice(),
+         OrderStopLoss(),
+         OrderTakeProfit(),
+         OrderCommission(),
+         OrderSwap(),
+         OrderProfit()
       );
 
       if(batchCount > 0) batchItems += ",";
       batchItems += item;
       batchCount++;
 
-      if(batchCount == 50 || i == total - 1)
+      if(batchCount == 15 || seenCount == candidateCount)
       {
          string payload = "{\"trades\":[" + batchItems + "]}";
          string resp = "";
@@ -540,8 +558,13 @@ void ImportClosedHistoryBatches()
          batchCount = 0;
       }
    }
-   g_hud.statusText = StringFormat("Imported %d", sentTotal);
+   g_hud.statusText = StringFormat("Synced %d", sentTotal);
    EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+}
+
+void ImportClosedHistoryBatches()
+{
+   ImportEnrichedHistoryBatches(365);
 }
 
 int OnInit()

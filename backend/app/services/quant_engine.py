@@ -11,8 +11,37 @@ CLOSED_TRADE_STATUSES: frozenset[str] = frozenset(
     {"CLOSED", "CLOSED_BY_SL", "CLOSED_BY_TP", "MANUAL_CLOSE", "PARTIAL_CLOSE"}
 )
 
+SOURCE_SCOPES: frozenset[str] = frozenset(
+    {"WEIGHTED", "LIVE_ONLY", "HISTORY_ONLY", "ALL_UNWEIGHTED"}
+)
+
 DAY_NAMES: tuple[str, ...] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 SESSION_ORDER: tuple[str, ...] = ("ASIA", "LONDON", "OVERLAP", "NY")
+
+
+def compute_effective_trade_weight(trade: Any, source_scope: str = "WEIGHTED") -> float:
+    scope = str(source_scope or "WEIGHTED").strip().upper()
+    data_source = str(extract_field(trade, "data_source", "LIVE_EA") or "LIVE_EA").upper()
+    is_history = bool(extract_field(trade, "is_imported_history")) or data_source.startswith("MT_HISTORY")
+
+    if scope == "LIVE_ONLY":
+        return 0.0 if is_history else 1.0
+    if scope == "HISTORY_ONLY":
+        return 1.0 if is_history else 0.0
+    if scope == "ALL_UNWEIGHTED":
+        return 1.0
+
+    raw_weight = to_float(extract_field(trade, "analytics_weight"))
+    if raw_weight is None:
+        return 0.35 if is_history else 1.0
+    return max(0.0, min(1.0, raw_weight))
+
+
+def _weighted_mean_pairs(pairs: Sequence[tuple[float, float]]) -> float | None:
+    den = sum(w for _, w in pairs if w > 0)
+    if den <= 0:
+        return None
+    return sum(v * w for v, w in pairs if w > 0) / den
 
 
 def ensure_utc(dt: datetime | str | None) -> datetime | None:
@@ -66,6 +95,18 @@ def clean_float(value: float | None, digits: int = 4) -> float | None:
 def extract_field(obj: Any, name: str, default: Any = None) -> Any:
     if isinstance(obj, Mapping):
         return obj.get(name, default)
+    try:
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy.exc import NoInspectionAvailable
+
+        try:
+            insp = sa_inspect(obj)
+            if name in insp.unloaded:
+                return default
+        except NoInspectionAvailable:
+            pass
+    except ImportError:
+        pass
     return getattr(obj, name, default)
 
 
@@ -240,20 +281,44 @@ def compute_r_gap_diagnostics(trade: Any) -> dict[str, Any]:
     }
 
 
-def compute_mfe_mae_analytics(trades: Sequence[Any]) -> dict[str, Any]:
-    closed = [t for t in trades if is_closed_trade(t)]
+def compute_mfe_mae_analytics(
+    trades: Sequence[Any],
+    source_scope: str = "WEIGHTED",
+) -> dict[str, Any]:
+    scope = str(source_scope or "WEIGHTED").strip().upper()
+    if scope not in SOURCE_SCOPES:
+        scope = "WEIGHTED"
+
+    closed_with_weights: list[tuple[Any, float]] = []
+    for t in trades:
+        if not is_closed_trade(t):
+            continue
+        w = compute_effective_trade_weight(t, scope)
+        if w > 0.0:
+            closed_with_weights.append((t, w))
+
     scatter_points: list[dict[str, Any]] = []
     winner_mae: list[float] = []
     winner_mfe: list[float] = []
-    trade_r_mae_mfe: list[tuple[float, float | None, float | None]] = []
+    trade_r_mae_mfe: list[tuple[float, float | None, float | None, float]] = []
+    live_count = 0
+    history_count = 0
 
-    for t in closed:
+    for t, w in closed_with_weights:
         rr = resolve_trade_r(t)
         pnl = to_float(extract_field(t, "net_pnl"))
         mae_r = to_float(extract_field(t, "mae_r"))
         mfe_r = to_float(extract_field(t, "mfe_r"))
         if mfe_r is None:
             mfe_r = to_float(extract_field(t, "rr_max_potential"))
+
+        data_source = str(extract_field(t, "data_source", "LIVE_EA") or "LIVE_EA").upper()
+        is_hist = bool(extract_field(t, "is_imported_history")) or data_source.startswith("MT_HISTORY")
+        if is_hist:
+            history_count += 1
+        else:
+            live_count += 1
+        mfe_precision = str(extract_field(t, "mfe_precision", "NONE" if is_hist else "TICK_EXACT") or "NONE").upper()
 
         is_winner = (rr is not None and rr > 0) or (rr is None and pnl is not None and pnl > 0)
         if is_winner:
@@ -263,7 +328,7 @@ def compute_mfe_mae_analytics(trades: Sequence[Any]) -> dict[str, Any]:
                 winner_mfe.append(max(0.0, mfe_r))
 
         if rr is not None:
-            trade_r_mae_mfe.append((rr, abs(mae_r) if mae_r is not None else None, mfe_r))
+            trade_r_mae_mfe.append((rr, abs(mae_r) if mae_r is not None else None, mfe_r, w))
 
         scatter_points.append(
             {
@@ -278,6 +343,9 @@ def compute_mfe_mae_analytics(trades: Sequence[Any]) -> dict[str, Any]:
                 "net_pnl": clean_float(pnl, 2),
                 "entry_efficiency_pct": clean_float(to_float(extract_field(t, "entry_efficiency_pct")), 2),
                 "exit_efficiency_pct": clean_float(to_float(extract_field(t, "exit_efficiency_pct")), 2),
+                "data_source": data_source,
+                "mfe_precision": mfe_precision,
+                "analytics_weight": clean_float(w, 4),
             }
         )
 
@@ -293,36 +361,37 @@ def compute_mfe_mae_analytics(trades: Sequence[Any]) -> dict[str, Any]:
     tp_uplift_pct: float | None = None
 
     if trade_r_mae_mfe:
-        base_rs = [row[0] for row in trade_r_mae_mfe]
-        baseline_expectancy = sum(base_rs) / len(base_rs)
+        baseline_expectancy = _weighted_mean_pairs([(rr, w) for rr, _mae, _mfe, w in trade_r_mae_mfe])
 
-        if optimal_sl_80 is not None and optimal_sl_80 > 0:
+        if optimal_sl_80 is not None and optimal_sl_80 > 0 and baseline_expectancy is not None:
             sl_k = min(optimal_sl_80, 1.0)
-            sim_sl_rs: list[float] = []
-            for rr, mae_val, _mfe_val in trade_r_mae_mfe:
+            sim_sl_pairs: list[tuple[float, float]] = []
+            for rr, mae_val, _mfe_val, w in trade_r_mae_mfe:
                 if rr > 0:
                     if mae_val is not None and mae_val > sl_k:
-                        sim_sl_rs.append(-sl_k)
+                        sim_sl_pairs.append((-sl_k, w))
                     else:
-                        sim_sl_rs.append(rr)
+                        sim_sl_pairs.append((rr, w))
                 elif rr < 0:
-                    sim_sl_rs.append(max(rr, -sl_k))
+                    sim_sl_pairs.append((max(rr, -sl_k), w))
                 else:
-                    sim_sl_rs.append(0.0)
-            simulated_sl_expectancy = sum(sim_sl_rs) / len(sim_sl_rs)
-            denom = max(abs(baseline_expectancy), 0.05)
-            sl_uplift_pct = ((simulated_sl_expectancy - baseline_expectancy) / denom) * 100.0
+                    sim_sl_pairs.append((0.0, w))
+            simulated_sl_expectancy = _weighted_mean_pairs(sim_sl_pairs)
+            if simulated_sl_expectancy is not None:
+                denom = max(abs(baseline_expectancy), 0.05)
+                sl_uplift_pct = ((simulated_sl_expectancy - baseline_expectancy) / denom) * 100.0
 
-        if optimal_tp_75 is not None and optimal_tp_75 > 0:
-            sim_tp_rs: list[float] = []
-            for rr, _mae_val, mfe_val in trade_r_mae_mfe:
+        if optimal_tp_75 is not None and optimal_tp_75 > 0 and baseline_expectancy is not None:
+            sim_tp_pairs: list[tuple[float, float]] = []
+            for rr, _mae_val, mfe_val, w in trade_r_mae_mfe:
                 if mfe_val is not None and mfe_val >= optimal_tp_75:
-                    sim_tp_rs.append(optimal_tp_75)
+                    sim_tp_pairs.append((optimal_tp_75, w))
                 else:
-                    sim_tp_rs.append(rr)
-            simulated_tp_expectancy = sum(sim_tp_rs) / len(sim_tp_rs)
-            denom = max(abs(baseline_expectancy), 0.05)
-            tp_uplift_pct = ((simulated_tp_expectancy - baseline_expectancy) / denom) * 100.0
+                    sim_tp_pairs.append((rr, w))
+            simulated_tp_expectancy = _weighted_mean_pairs(sim_tp_pairs)
+            if simulated_tp_expectancy is not None:
+                denom = max(abs(baseline_expectancy), 0.05)
+                tp_uplift_pct = ((simulated_tp_expectancy - baseline_expectancy) / denom) * 100.0
 
     sl_pct_text = clean_float(sl_uplift_pct, 1)
     tp_pct_text = clean_float(tp_uplift_pct, 1)
@@ -351,6 +420,9 @@ def compute_mfe_mae_analytics(trades: Sequence[Any]) -> dict[str, Any]:
     )
 
     return {
+        "source_scope": scope,
+        "live_trades_count": live_count,
+        "history_trades_count": history_count,
         "trade_count": len(scatter_points),
         "winner_count": len(winner_mae) if winner_mae else sum(1 for p in scatter_points if p["outcome"] == "WIN"),
         "scatter_points": scatter_points,
@@ -387,10 +459,22 @@ def _rate_sqn(sqn: float | None) -> str:
 def compute_backtest_stats(
     trades: Sequence[Any],
     starting_balance: float = 10000.0,
+    source_scope: str = "WEIGHTED",
 ) -> dict[str, Any]:
-    closed = [t for t in trades if is_closed_trade(t)]
+    scope = str(source_scope or "WEIGHTED").strip().upper()
+    if scope not in SOURCE_SCOPES:
+        scope = "WEIGHTED"
 
-    def _sort_key(item: Any) -> datetime:
+    closed_with_weights: list[tuple[Any, float]] = []
+    for t in trades:
+        if not is_closed_trade(t):
+            continue
+        w = compute_effective_trade_weight(t, scope)
+        if w > 0.0:
+            closed_with_weights.append((t, w))
+
+    def _sort_key(pair: tuple[Any, float]) -> datetime:
+        item = pair[0]
         dt = (
             ensure_utc(extract_field(item, "close_time"))
             or ensure_utc(extract_field(item, "open_time"))
@@ -399,29 +483,43 @@ def compute_backtest_stats(
         )
         return dt
 
-    ordered = sorted(closed, key=_sort_key)
+    ordered_pairs = sorted(closed_with_weights, key=_sort_key)
 
     r_values: list[float] = []
+    r_pairs: list[tuple[float, float]] = []
     win_rs: list[float] = []
+    win_r_pairs: list[tuple[float, float]] = []
     loss_rs: list[float] = []
-    planned_rs: list[float] = []
-    trade_returns: list[float] = []
+    loss_r_pairs: list[tuple[float, float]] = []
+    planned_r_pairs: list[tuple[float, float]] = []
+    return_pairs: list[tuple[float, float]] = []
     gross_wins = 0.0
     gross_losses_abs = 0.0
+    w_gross_wins = 0.0
+    w_gross_losses_abs = 0.0
     total_net_pnl = 0.0
 
     win_count = 0
     loss_count = 0
     breakeven_count = 0
+    w_total = 0.0
+    w_win = 0.0
+    w_loss = 0.0
     buy_total = 0
     buy_wins = 0
+    w_buy_total = 0.0
+    w_buy_win = 0.0
     sell_total = 0
     sell_wins = 0
+    w_sell_total = 0.0
+    w_sell_win = 0.0
+    live_trades_count = 0
+    history_trades_count = 0
 
     win_holds: list[float] = []
     loss_holds: list[float] = []
-    entry_effs: list[float] = []
-    exit_effs: list[float] = []
+    entry_eff_pairs: list[tuple[float, float]] = []
+    exit_eff_pairs: list[tuple[float, float]] = []
     early_exit_fear_count = 0
     greed_flag_count = 0
     choked_stop_count = 0
@@ -443,11 +541,11 @@ def compute_backtest_stats(
     equity_curve: list[dict[str, Any]] = []
 
     hour_buckets: dict[int, dict[str, Any]] = {
-        h: {"hour": h, "trades": 0, "wins": 0, "total_r": 0.0, "net_pnl": 0.0}
+        h: {"hour": h, "trades": 0, "w_total": 0.0, "w_wins": 0.0, "total_r": 0.0, "net_pnl": 0.0}
         for h in range(24)
     }
     day_buckets: dict[int, dict[str, Any]] = {
-        d: {"day_index": d, "day": DAY_NAMES[d], "trades": 0, "wins": 0, "total_r": 0.0, "net_pnl": 0.0}
+        d: {"day_index": d, "day": DAY_NAMES[d], "trades": 0, "w_total": 0.0, "w_wins": 0.0, "total_r": 0.0, "net_pnl": 0.0}
         for d in range(7)
     }
     matrix_buckets: dict[tuple[int, int], dict[str, Any]] = {
@@ -456,7 +554,8 @@ def compute_backtest_stats(
             "day": DAY_NAMES[d],
             "hour": h,
             "trades": 0,
-            "wins": 0,
+            "w_total": 0.0,
+            "w_wins": 0.0,
             "total_r": 0.0,
             "net_pnl": 0.0,
         }
@@ -464,11 +563,18 @@ def compute_backtest_stats(
         for h in range(24)
     }
     session_buckets: dict[str, dict[str, Any]] = {
-        s: {"session": s, "trades": 0, "wins": 0, "losses": 0, "r_list": [], "net_pnl": 0.0}
+        s: {"session": s, "trades": 0, "wins": 0, "losses": 0, "w_total": 0.0, "w_wins": 0.0, "r_pairs": [], "net_pnl": 0.0}
         for s in SESSION_ORDER
     }
 
-    for idx, t in enumerate(ordered):
+    for idx, (t, w) in enumerate(ordered_pairs):
+        data_source = str(extract_field(t, "data_source", "LIVE_EA") or "LIVE_EA").upper()
+        is_hist = bool(extract_field(t, "is_imported_history")) or data_source.startswith("MT_HISTORY")
+        if is_hist:
+            history_trades_count += 1
+        else:
+            live_trades_count += 1
+
         pnl = to_float(extract_field(t, "net_pnl")) or 0.0
         rr = resolve_trade_r(t)
         r_for_metrics = rr if rr is not None else 0.0
@@ -478,26 +584,32 @@ def compute_backtest_stats(
 
         planned_r = to_float(extract_field(t, "rr_planned"))
         if planned_r is not None:
-            planned_rs.append(planned_r)
+            planned_r_pairs.append((planned_r, w))
 
         if rr is not None:
             r_values.append(rr)
+            r_pairs.append((rr, w))
 
         is_win = (rr > 0) if rr is not None else (pnl > 0)
         is_loss = (rr < 0) if rr is not None else (pnl < 0)
 
+        w_total += w
         if is_win:
             win_count += 1
+            w_win += w
             if rr is not None:
                 win_rs.append(rr)
+                win_r_pairs.append((rr, w))
             cur_win_streak += 1
             cur_loss_streak = 0
             current_streak = cur_win_streak
             max_win_streak = max(max_win_streak, cur_win_streak)
         elif is_loss:
             loss_count += 1
+            w_loss += w
             if rr is not None:
                 loss_rs.append(abs(rr))
+                loss_r_pairs.append((abs(rr), w))
             cur_loss_streak += 1
             cur_win_streak = 0
             current_streak = -cur_loss_streak
@@ -510,21 +622,27 @@ def compute_backtest_stats(
 
         if direction == "BUY":
             buy_total += 1
+            w_buy_total += w
             if is_win:
                 buy_wins += 1
+                w_buy_win += w
         elif direction == "SELL":
             sell_total += 1
+            w_sell_total += w
             if is_win:
                 sell_wins += 1
+                w_sell_win += w
 
         if pnl > 0:
             gross_wins += pnl
+            w_gross_wins += pnl * w
         elif pnl < 0:
             gross_losses_abs += abs(pnl)
+            w_gross_losses_abs += abs(pnl) * w
         total_net_pnl += pnl
 
         ret_denom = max(equity, 1.0)
-        trade_returns.append(pnl / ret_denom)
+        return_pairs.append((pnl / ret_denom, w))
         equity += pnl
         cum_pnl += pnl
         cum_r += r_for_metrics
@@ -552,10 +670,10 @@ def compute_backtest_stats(
 
         ent_eff = to_float(extract_field(t, "entry_efficiency_pct"))
         if ent_eff is not None:
-            entry_effs.append(ent_eff)
+            entry_eff_pairs.append((ent_eff, w))
         ext_eff = to_float(extract_field(t, "exit_efficiency_pct"))
         if ext_eff is not None:
-            exit_effs.append(ext_eff)
+            exit_eff_pairs.append((ext_eff, w))
 
         diag = compute_r_gap_diagnostics(t)
         if diag["early_exit_fear"]:
@@ -580,6 +698,8 @@ def compute_backtest_stats(
                 "cumulative_r": clean_float(cum_r, 4),
                 "drawdown_usd": clean_float(dd_usd, 2),
                 "drawdown_r": clean_float(dd_r, 4),
+                "data_source": data_source,
+                "analytics_weight": clean_float(w, 4),
             }
         )
 
@@ -588,17 +708,20 @@ def compute_backtest_stats(
             h = ref_dt.hour
             d = ref_dt.weekday()
             hour_buckets[h]["trades"] += 1
-            hour_buckets[h]["wins"] += 1 if is_win else 0
+            hour_buckets[h]["w_total"] += w
+            hour_buckets[h]["w_wins"] += w if is_win else 0.0
             hour_buckets[h]["total_r"] += r_for_metrics
             hour_buckets[h]["net_pnl"] += pnl
 
             day_buckets[d]["trades"] += 1
-            day_buckets[d]["wins"] += 1 if is_win else 0
+            day_buckets[d]["w_total"] += w
+            day_buckets[d]["w_wins"] += w if is_win else 0.0
             day_buckets[d]["total_r"] += r_for_metrics
             day_buckets[d]["net_pnl"] += pnl
 
             matrix_buckets[(d, h)]["trades"] += 1
-            matrix_buckets[(d, h)]["wins"] += 1 if is_win else 0
+            matrix_buckets[(d, h)]["w_total"] += w
+            matrix_buckets[(d, h)]["w_wins"] += w if is_win else 0.0
             matrix_buckets[(d, h)]["total_r"] += r_for_metrics
             matrix_buckets[(d, h)]["net_pnl"] += pnl
 
@@ -609,62 +732,76 @@ def compute_backtest_stats(
                 "trades": 0,
                 "wins": 0,
                 "losses": 0,
-                "r_list": [],
+                "w_total": 0.0,
+                "w_wins": 0.0,
+                "r_pairs": [],
                 "net_pnl": 0.0,
             }
         session_buckets[sess]["trades"] += 1
         session_buckets[sess]["wins"] += 1 if is_win else 0
         session_buckets[sess]["losses"] += 1 if is_loss else 0
+        session_buckets[sess]["w_total"] += w
+        session_buckets[sess]["w_wins"] += w if is_win else 0.0
         if rr is not None:
-            session_buckets[sess]["r_list"].append(rr)
+            session_buckets[sess]["r_pairs"].append((rr, w))
         session_buckets[sess]["net_pnl"] += pnl
 
-    total_trades = len(ordered)
-    win_rate_pct = (win_count / total_trades * 100.0) if total_trades > 0 else 0.0
-    buy_win_rate_pct = (buy_wins / buy_total * 100.0) if buy_total > 0 else None
-    sell_win_rate_pct = (sell_wins / sell_total * 100.0) if sell_total > 0 else None
+    total_trades = len(ordered_pairs)
+    win_rate_pct = (w_win / w_total * 100.0) if w_total > 0 else 0.0
+    raw_win_rate_pct = (win_count / total_trades * 100.0) if total_trades > 0 else 0.0
+    buy_win_rate_pct = (w_buy_win / w_buy_total * 100.0) if w_buy_total > 0 else None
+    sell_win_rate_pct = (w_sell_win / w_sell_total * 100.0) if w_sell_total > 0 else None
 
-    avg_win_r = statistics.mean(win_rs) if win_rs else 0.0
-    avg_loss_r = statistics.mean(loss_rs) if loss_rs else 0.0
-    win_prob = (win_count / total_trades) if total_trades > 0 else 0.0
-    loss_prob = (loss_count / total_trades) if total_trades > 0 else 0.0
-    expectancy_r = (win_prob * avg_win_r) - (loss_prob * avg_loss_r) if r_values else None
+    avg_win_r = _weighted_mean_pairs(win_r_pairs) or 0.0
+    avg_loss_r = _weighted_mean_pairs(loss_r_pairs) or 0.0
+    win_prob = (w_win / w_total) if w_total > 0 else 0.0
+    loss_prob = (w_loss / w_total) if w_total > 0 else 0.0
+    expectancy_r = (win_prob * avg_win_r) - (loss_prob * avg_loss_r) if r_pairs else None
 
     profit_factor: float | None
     profit_factor_infinite = False
-    if gross_losses_abs > 0:
-        profit_factor = gross_wins / gross_losses_abs
-    elif gross_wins > 0:
+    if w_gross_losses_abs > 0:
+        profit_factor = w_gross_wins / w_gross_losses_abs
+    elif w_gross_wins > 0:
         profit_factor = None
         profit_factor_infinite = True
     else:
         profit_factor = 0.0
 
     annualized_trades = 252.0
-    if len(ordered) >= 2:
-        first_dt = _sort_key(ordered[0])
-        last_dt = _sort_key(ordered[-1])
+    if len(ordered_pairs) >= 2:
+        first_dt = _sort_key(ordered_pairs[0])
+        last_dt = _sort_key(ordered_pairs[-1])
         span_days = max((last_dt - first_dt).total_seconds() / 86400.0, 1.0)
         if span_days >= 7.0:
-            annualized_trades = min(1000.0, max(12.0, (len(ordered) * 365.25) / span_days))
+            annualized_trades = min(1000.0, max(12.0, (len(ordered_pairs) * 365.25) / span_days))
 
     sharpe_ratio: float | None = None
     sortino_ratio: float | None = None
-    if len(trade_returns) >= 2:
-        mean_ret = statistics.mean(trade_returns)
-        std_ret = statistics.stdev(trade_returns)
+    if len(return_pairs) >= 2:
+        w_sum_ret = sum(pw for _, pw in return_pairs)
+        mean_ret = (_weighted_mean_pairs(return_pairs) or 0.0)
+        n_ret = len(return_pairs)
+        var_ret = sum(pw * ((rv - mean_ret) ** 2) for rv, pw in return_pairs)
+        denom_var = w_sum_ret * ((n_ret - 1) / n_ret) if w_sum_ret > 0 else 0.0
+        std_ret = math.sqrt(var_ret / denom_var) if denom_var > 0 else 0.0
         if std_ret > 0:
             sharpe_ratio = (mean_ret / std_ret) * math.sqrt(annualized_trades)
-        downside_sq = [min(0.0, r) ** 2 for r in trade_returns]
-        downside_dev = math.sqrt(sum(downside_sq) / len(trade_returns))
+        downside_num = sum(pw * (min(0.0, rv) ** 2) for rv, pw in return_pairs)
+        downside_dev = math.sqrt(downside_num / w_sum_ret) if w_sum_ret > 0 else 0.0
         if downside_dev > 0:
             sortino_ratio = (mean_ret / downside_dev) * math.sqrt(annualized_trades)
 
     sqn: float | None = None
-    if len(r_values) >= 2:
-        r_std = statistics.stdev(r_values)
+    if len(r_pairs) >= 2:
+        w_sum_r = sum(pw for _, pw in r_pairs)
+        mean_r_w = _weighted_mean_pairs(r_pairs) or 0.0
+        n_r = len(r_pairs)
+        var_r = sum(pw * ((rv - mean_r_w) ** 2) for rv, pw in r_pairs)
+        denom_r = w_sum_r * ((n_r - 1) / n_r) if w_sum_r > 0 else 0.0
+        r_std = math.sqrt(var_r / denom_r) if denom_r > 0 else 0.0
         if r_std > 0:
-            sqn = math.sqrt(min(len(r_values), 100)) * (statistics.mean(r_values) / r_std)
+            sqn = math.sqrt(min(len(r_pairs), 100)) * (mean_r_w / r_std)
 
     avg_win_hold = statistics.mean(win_holds) if win_holds else None
     avg_loss_hold = statistics.mean(loss_holds) if loss_holds else None
@@ -676,7 +813,7 @@ def compute_backtest_stats(
         {
             "hour": b["hour"],
             "trades": b["trades"],
-            "win_rate_pct": clean_float((b["wins"] / b["trades"] * 100.0) if b["trades"] > 0 else 0.0, 2),
+            "win_rate_pct": clean_float((b["w_wins"] / b["w_total"] * 100.0) if b["w_total"] > 0 else 0.0, 2),
             "total_r": clean_float(b["total_r"], 4),
             "net_pnl": clean_float(b["net_pnl"], 2),
         }
@@ -687,7 +824,7 @@ def compute_backtest_stats(
             "day_index": b["day_index"],
             "day": b["day"],
             "trades": b["trades"],
-            "win_rate_pct": clean_float((b["wins"] / b["trades"] * 100.0) if b["trades"] > 0 else 0.0, 2),
+            "win_rate_pct": clean_float((b["w_wins"] / b["w_total"] * 100.0) if b["w_total"] > 0 else 0.0, 2),
             "total_r": clean_float(b["total_r"], 4),
             "net_pnl": clean_float(b["net_pnl"], 2),
         }
@@ -699,7 +836,7 @@ def compute_backtest_stats(
             "day": b["day"],
             "hour": b["hour"],
             "trades": b["trades"],
-            "win_rate_pct": clean_float((b["wins"] / b["trades"] * 100.0) if b["trades"] > 0 else 0.0, 2),
+            "win_rate_pct": clean_float((b["w_wins"] / b["w_total"] * 100.0) if b["w_total"] > 0 else 0.0, 2),
             "total_r": clean_float(b["total_r"], 4),
             "net_pnl": clean_float(b["net_pnl"], 2),
         }
@@ -710,32 +847,37 @@ def compute_backtest_stats(
             "session": s_data["session"],
             "trades": s_data["trades"],
             "win_rate_pct": clean_float(
-                (s_data["wins"] / s_data["trades"] * 100.0) if s_data["trades"] > 0 else 0.0, 2
+                (s_data["w_wins"] / s_data["w_total"] * 100.0) if s_data["w_total"] > 0 else 0.0, 2
             ),
             "expectancy_r": clean_float(
-                statistics.mean(s_data["r_list"]) if s_data["r_list"] else None, 4
+                _weighted_mean_pairs(s_data["r_pairs"]), 4
             ),
-            "total_r": clean_float(sum(s_data["r_list"]), 4) if s_data["r_list"] else 0.0,
+            "total_r": clean_float(sum(rv for rv, _ in s_data["r_pairs"]), 4) if s_data["r_pairs"] else 0.0,
             "net_pnl": clean_float(s_data["net_pnl"], 2),
         }
         for s_data in session_buckets.values()
     ]
 
     return {
+        "source_scope": scope,
+        "live_trades_count": live_trades_count,
+        "history_trades_count": history_trades_count,
+        "effective_sample_weight": clean_float(w_total, 2),
         "total_trades": total_trades,
         "win_count": win_count,
         "loss_count": loss_count,
         "breakeven_count": breakeven_count,
         "win_rate_pct": clean_float(win_rate_pct, 2),
+        "raw_win_rate_pct": clean_float(raw_win_rate_pct, 2),
         "buy_count": buy_total,
         "buy_win_rate_pct": clean_float(buy_win_rate_pct, 2),
         "sell_count": sell_total,
         "sell_win_rate_pct": clean_float(sell_win_rate_pct, 2),
         "expectancy_r": clean_float(expectancy_r, 4),
-        "avg_win_r": clean_float(avg_win_r, 4) if win_rs else None,
-        "avg_loss_r": clean_float(avg_loss_r, 4) if loss_rs else None,
-        "avg_rr_planned": clean_float(statistics.mean(planned_rs), 4) if planned_rs else None,
-        "avg_rr_realized": clean_float(statistics.mean(r_values), 4) if r_values else None,
+        "avg_win_r": clean_float(avg_win_r, 4) if win_r_pairs else None,
+        "avg_loss_r": clean_float(avg_loss_r, 4) if loss_r_pairs else None,
+        "avg_rr_planned": clean_float(_weighted_mean_pairs(planned_r_pairs), 4),
+        "avg_rr_realized": clean_float(_weighted_mean_pairs(r_pairs), 4),
         "total_r": clean_float(sum(r_values), 4) if r_values else 0.0,
         "gross_wins_usd": clean_float(gross_wins, 2),
         "gross_losses_abs_usd": clean_float(gross_losses_abs, 2),
@@ -756,8 +898,8 @@ def compute_backtest_stats(
         "avg_holding_loss_seconds": clean_float(avg_loss_hold, 1),
         "disposition_ratio": clean_float(disposition_ratio, 4),
         "disposition_bias_flag": bool(disposition_ratio is not None and disposition_ratio > 1.5),
-        "avg_entry_efficiency_pct": clean_float(statistics.mean(entry_effs), 2) if entry_effs else None,
-        "avg_exit_efficiency_pct": clean_float(statistics.mean(exit_effs), 2) if exit_effs else None,
+        "avg_entry_efficiency_pct": clean_float(_weighted_mean_pairs(entry_eff_pairs), 2),
+        "avg_exit_efficiency_pct": clean_float(_weighted_mean_pairs(exit_eff_pairs), 2),
         "early_exit_fear_count": early_exit_fear_count,
         "greed_flag_count": greed_flag_count,
         "choked_stop_count": choked_stop_count,
@@ -1030,10 +1172,24 @@ def analyze_pre_entry_candles(
     }
 
 
-def compute_regime_breakdown(trades: Sequence[Any]) -> list[dict[str, Any]]:
-    closed = [t for t in trades if is_closed_trade(t)]
+def compute_regime_breakdown(
+    trades: Sequence[Any],
+    source_scope: str = "WEIGHTED",
+) -> list[dict[str, Any]]:
+    scope = str(source_scope or "WEIGHTED").strip().upper()
+    if scope not in SOURCE_SCOPES:
+        scope = "WEIGHTED"
+
+    closed_with_weights: list[tuple[Any, float]] = []
+    for t in trades:
+        if not is_closed_trade(t):
+            continue
+        w = compute_effective_trade_weight(t, scope)
+        if w > 0.0:
+            closed_with_weights.append((t, w))
+
     groups: dict[str, dict[str, Any]] = {}
-    for t in closed:
+    for t, w in closed_with_weights:
         mr = extract_field(t, "market_regime") or {}
         regime = str(mr.get("regime", "UNKNOWN") if isinstance(mr, Mapping) else "UNKNOWN").upper()
         if regime not in groups:
@@ -1041,20 +1197,24 @@ def compute_regime_breakdown(trades: Sequence[Any]) -> list[dict[str, Any]]:
                 "regime": regime,
                 "trades": 0,
                 "wins": 0,
-                "r_list": [],
+                "w_total": 0.0,
+                "w_wins": 0.0,
+                "r_pairs": [],
                 "net_pnl": 0.0,
                 "adx_list": [],
                 "choked_stops": 0,
             }
         g = groups[regime]
         g["trades"] += 1
+        g["w_total"] += w
         rr = resolve_trade_r(t)
         pnl = to_float(extract_field(t, "net_pnl")) or 0.0
         is_win = (rr > 0) if rr is not None else (pnl > 0)
         if is_win:
             g["wins"] += 1
+            g["w_wins"] += w
         if rr is not None:
-            g["r_list"].append(rr)
+            g["r_pairs"].append((rr, w))
         g["net_pnl"] += pnl
         if isinstance(mr, Mapping):
             adx = to_float(mr.get("adx_14"))
@@ -1070,9 +1230,9 @@ def compute_regime_breakdown(trades: Sequence[Any]) -> list[dict[str, Any]]:
         {
             "regime": g["regime"],
             "trades": g["trades"],
-            "win_rate_pct": clean_float((g["wins"] / g["trades"] * 100.0) if g["trades"] > 0 else 0.0, 2),
-            "expectancy_r": clean_float(statistics.mean(g["r_list"]) if g["r_list"] else None, 4),
-            "total_r": clean_float(sum(g["r_list"]), 4) if g["r_list"] else 0.0,
+            "win_rate_pct": clean_float((g["w_wins"] / g["w_total"] * 100.0) if g["w_total"] > 0 else 0.0, 2),
+            "expectancy_r": clean_float(_weighted_mean_pairs(g["r_pairs"]), 4),
+            "total_r": clean_float(sum(rv for rv, _ in g["r_pairs"]), 4) if g["r_pairs"] else 0.0,
             "net_pnl": clean_float(g["net_pnl"], 2),
             "avg_adx": clean_float(statistics.mean(g["adx_list"]), 2) if g["adx_list"] else None,
             "choked_stops": g["choked_stops"],

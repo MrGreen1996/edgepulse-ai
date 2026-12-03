@@ -1,3 +1,12 @@
+from __future__ import annotations
+
+from app.models.admin import (
+    AdminAuditLog,
+    AdminBroadcast,
+    SubscriptionPlan,
+    UserNotification,
+    UserSubscription,
+)
 from app.models.ai_gamification import (
     AiInteractionAndDebrief,
     GamificationProfile,
@@ -50,4 +59,9 @@ __all__ = [
     "GamificationQuestBadge",
     "AiInteractionAndDebrief",
     "EaCommandQueue",
+    "SubscriptionPlan",
+    "UserSubscription",
+    "AdminBroadcast",
+    "UserNotification",
+    "AdminAuditLog",
 ]

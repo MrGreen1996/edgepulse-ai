@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 
 import { Card } from "@/components/ui/card";
+import { AnimatedNumber } from "@/components/ui/MotionPrimitives";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { DashboardSummary } from "@/lib/api";
 import { dictionary } from "@/lib/i18n";
@@ -115,12 +116,22 @@ export function KpiGrid({
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.25, delay: idx * 0.03 }}
           >
-            <Card className="h-full flex flex-col justify-between gap-2 p-3 sm:p-4">
+            <Card className="vibrant-card h-full flex flex-col justify-between gap-2 p-3 sm:p-4">
               <div className="flex items-center justify-between text-[11px] sm:text-xs text-slate-400 gap-1">
                 <span className="truncate">{item.label}</span>
                 <Icon className="w-4 h-4 text-slate-500 shrink-0" />
               </div>
-              <div className={`text-lg sm:text-xl font-bold font-num ${item.tone}`}>{item.value}</div>
+              <div className={`text-lg sm:text-xl font-bold font-num ${item.tone}`}>
+                {item.label === t.kpi.winRate && s ? (
+                  <AnimatedNumber value={s.win_rate_pct} decimals={1} suffix="%" />
+                ) : item.label === t.kpi.totalTrades && s ? (
+                  <AnimatedNumber value={s.total_trades} decimals={0} />
+                ) : item.label === t.kpi.openTrades && s ? (
+                  <AnimatedNumber value={s.open_trades} decimals={0} />
+                ) : (
+                  item.value
+                )}
+              </div>
             </Card>
           </motion.div>
         );

@@ -465,6 +465,11 @@ void ProcessServerCommands(string hbResponse)
       {
          g_hud.hardLocked = false;
       }
+      else if(cmdType == "IMPORT_ENRICHED_HISTORY")
+      {
+         int lookbackDays = EP_JsonGetInt(chunks[i], "lookback_days", 365);
+         ImportEnrichedHistoryBatches(lookbackDays);
+      }
       else if(cmdType == "FETCH_POST_EXIT_BARS")
       {
          long   ticket     = EP_JsonGetLong(chunks[i], "broker_ticket", 0);
@@ -535,11 +540,12 @@ void SendHeartbeat()
 }
 
 //+------------------------------------------------------------------+
-//| Import MT5 closed history correlating IN & OUT deals by Pos ID   |
+//| Import MT5 closed history in enriched 15-trade OHLC batches      |
 //+------------------------------------------------------------------+
-void ImportClosedHistoryBatches()
+void ImportEnrichedHistoryBatches(int lookbackDays = 365)
 {
-   if(!HistorySelect(0, TimeCurrent() + 60)) return;
+   datetime fromDt = (lookbackDays > 0) ? (TimeCurrent() - (datetime)((long)lookbackDays * 86400)) : 0;
+   if(!HistorySelect(fromDt, TimeCurrent() + 60)) return;
    int total = HistoryDealsTotal();
 
    EP_HistoryPosAgg positions[];
@@ -649,32 +655,27 @@ void ImportClosedHistoryBatches()
       if(!positions[k].hasOutDeal) continue;
       seenClosed++;
 
-      string sym = positions[k].symbol;
-      int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
-      if(digits <= 0) digits = 5;
-      double net = positions[k].grossPnl + positions[k].commission + positions[k].swap;
-
-      string item = StringFormat(
-         "{\"broker_ticket\":%I64d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"MARKET\","
-         "\"open_time\":\"%s\",\"close_time\":\"%s\",\"volume_lots\":%.4f,"
-         "\"actual_entry_price\":%s,\"exit_price\":%s,\"initial_sl\":%s,\"initial_tp\":%s,"
-         "\"commission\":%.2f,\"swap\":%.2f,\"gross_pnl\":%.2f,\"net_pnl\":%.2f}",
-         positions[k].posId, EP_JsonEscape(sym), positions[k].direction,
-         EP_TimeToIso8601(EP_BrokerTimeToUtc(positions[k].openTime)),
-         EP_TimeToIso8601(EP_BrokerTimeToUtc(positions[k].closeTime)),
-         MathMax(0.01, positions[k].volume),
-         DoubleToString(positions[k].entryPrice, digits),
-         DoubleToString(positions[k].exitPrice, digits),
-         DoubleToString(positions[k].initialSl, digits),
-         DoubleToString(positions[k].initialTp, digits),
-         positions[k].commission, positions[k].swap, positions[k].grossPnl, net
+      string item = EP_BuildEnrichedHistoryItemJson(
+         positions[k].posId,
+         positions[k].symbol,
+         positions[k].direction,
+         positions[k].openTime,
+         positions[k].closeTime,
+         positions[k].volume,
+         positions[k].entryPrice,
+         positions[k].exitPrice,
+         positions[k].initialSl,
+         positions[k].initialTp,
+         positions[k].commission,
+         positions[k].swap,
+         positions[k].grossPnl
       );
 
       if(batchCount > 0) batchItems += ",";
       batchItems += item;
       batchCount++;
 
-      if(batchCount == 50 || seenClosed == closedCount)
+      if(batchCount == 15 || seenClosed == closedCount)
       {
          string payload = "{\"trades\":[" + batchItems + "]}";
          string resp = "";
@@ -684,8 +685,13 @@ void ImportClosedHistoryBatches()
          batchCount = 0;
       }
    }
-   g_hud.statusText = StringFormat("Imported %d", sentTotal);
+   g_hud.statusText = StringFormat("Synced %d", sentTotal);
    EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+}
+
+void ImportClosedHistoryBatches()
+{
+   ImportEnrichedHistoryBatches(365);
 }
 
 int OnInit()

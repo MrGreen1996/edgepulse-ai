@@ -852,9 +852,228 @@ void EP_RenderHud(bool showHud, int scalePct, const EP_HudState &hud)
 
    rowY += (int)(26 * baseScale);
    EP_HudCreateButton(EP_HUD_PREFIX + "BTN_IMP", x0 + (int)(10 * baseScale), rowY,
-                      innerW, (int)(26 * baseScale), "Import History (50/batch)", cardClr, cyan, fontSm);
+                      innerW, (int)(26 * baseScale), "Sync Enriched History", cardClr, cyan, fontSm);
 
    ChartRedraw(0);
+}
+
+//+------------------------------------------------------------------+
+//| Binary-search bar shift by broker timestamp (0=newest)           |
+//+------------------------------------------------------------------+
+int EP_FindBarShiftByTime(string symbol, ENUM_TIMEFRAMES tf, datetime targetBrokerTime)
+{
+   int avail = Bars(symbol, tf);
+   if(avail <= 2 || targetBrokerTime <= 0) return -1;
+
+   datetime oldest = iTime(symbol, tf, avail - 1);
+   datetime newest = iTime(symbol, tf, 0);
+   if(oldest <= 0 || targetBrokerTime < oldest - 86400) return -1;
+   if(targetBrokerTime >= newest) return 0;
+
+   int lo = 0;
+   int hi = avail - 1;
+   while(lo <= hi)
+   {
+      int mid = (lo + hi) / 2;
+      datetime mt = iTime(symbol, tf, mid);
+      if(mt == targetBrokerTime) return mid;
+      if(mt > targetBrokerTime) lo = mid + 1;
+      else hi = mid - 1;
+   }
+   if(lo >= avail) return avail - 1;
+   return lo;
+}
+
+//+------------------------------------------------------------------+
+//| Pure OHLC ATR(period) prior to startShift (MT4+MT5 compatible)   |
+//+------------------------------------------------------------------+
+double EP_CalcAtrFromHistory(string symbol, ENUM_TIMEFRAMES tf, int startShift, int period = 14)
+{
+   int avail = Bars(symbol, tf);
+   if(startShift < 0 || period <= 0 || startShift + period + 1 >= avail) return 0.0;
+
+   double trSum = 0.0;
+   int used = 0;
+   for(int k = startShift; k < startShift + period; k++)
+   {
+      double h = iHigh(symbol, tf, k);
+      double l = iLow(symbol, tf, k);
+      double prevC = iClose(symbol, tf, k + 1);
+      if(h <= 0.0 || l <= 0.0 || prevC <= 0.0) continue;
+      double tr = MathMax(h - l, MathMax(MathAbs(h - prevC), MathAbs(l - prevC)));
+      trSum += tr;
+      used++;
+   }
+   if(used <= 0) return 0.0;
+   return trSum / (double)used;
+}
+
+//+------------------------------------------------------------------+
+//| Build chronological OHLC slice array for [oldestShift..newest]   |
+//+------------------------------------------------------------------+
+string EP_BuildHistorySliceCandlesJson(string symbol, ENUM_TIMEFRAMES tf, int newestShift, int oldestShift, int digits)
+{
+   int avail = Bars(symbol, tf);
+   if(avail <= 2 || oldestShift < newestShift) return "[]";
+
+   int clampedOld = MathMin(avail - 1, oldestShift);
+   int clampedNew = MathMax(1, newestShift);
+   if(clampedOld < clampedNew) return "[]";
+
+   string tfStr = EP_TimeframeToString(tf);
+   string arr = "[";
+   int added = 0;
+   for(int sh = clampedOld; sh >= clampedNew; sh--)
+   {
+      datetime bt = iTime(symbol, tf, sh);
+      if(bt <= 0) continue;
+      double o = iOpen(symbol, tf, sh);
+      double h = iHigh(symbol, tf, sh);
+      double l = iLow(symbol, tf, sh);
+      double c = iClose(symbol, tf, sh);
+      long   v = (long)iVolume(symbol, tf, sh);
+      string row = StringFormat(
+         "{\"timeframe\":\"%s\",\"bar_time\":\"%s\",\"open\":%s,\"high\":%s,\"low\":%s,\"close\":%s,\"tick_volume\":%I64d}",
+         tfStr,
+         EP_TimeToIso8601(EP_BrokerTimeToUtc(bt)),
+         DoubleToString(o, digits),
+         DoubleToString(h, digits),
+         DoubleToString(l, digits),
+         DoubleToString(c, digits),
+         v
+      );
+      if(added > 0) arr += ",";
+      arr += row;
+      added++;
+   }
+   arr += "]";
+   return arr;
+}
+
+//+------------------------------------------------------------------+
+//| Build enriched JSON trade object with OHLC MFE/MAE, ATR & bars   |
+//+------------------------------------------------------------------+
+string EP_BuildEnrichedHistoryItemJson(
+   long ticket,
+   string symbol,
+   string direction,
+   datetime openBrokerTime,
+   datetime closeBrokerTime,
+   double volume,
+   double entryPrice,
+   double exitPrice,
+   double sl,
+   double tp,
+   double commission,
+   double swap,
+   double grossPnl
+)
+{
+   int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   if(digits <= 0) digits = 5;
+   double netPnl = grossPnl + commission + swap;
+
+   ENUM_TIMEFRAMES scanTf = PERIOD_M15;
+   int openShift  = EP_FindBarShiftByTime(symbol, scanTf, openBrokerTime);
+   int closeShift = EP_FindBarShiftByTime(symbol, scanTf, closeBrokerTime);
+   if(openShift < 0 || closeShift < 0)
+   {
+      scanTf     = PERIOD_H1;
+      openShift  = EP_FindBarShiftByTime(symbol, scanTf, openBrokerTime);
+      closeShift = EP_FindBarShiftByTime(symbol, scanTf, closeBrokerTime);
+   }
+
+   bool hasOhlc = false;
+   double mfeDist = 0.0;
+   double maeDist = 0.0;
+   double mfePips = 0.0;
+   double maePips = 0.0;
+   double atrEntry = 0.0;
+   string preBarsJson = "[]";
+   string postBarsJson = "[]";
+
+   if(openShift >= 0 && closeShift >= 0)
+   {
+      int avail = Bars(symbol, scanTf);
+      int startSh = MathMin(avail - 1, MathMax(openShift, closeShift));
+      int endSh   = MathMax(0, MathMin(openShift, closeShift));
+      if(avail > 2 && startSh >= endSh)
+      {
+         hasOhlc = true;
+         for(int sh = startSh; sh >= endSh; sh--)
+         {
+            double barHigh = iHigh(symbol, scanTf, sh);
+            double barLow  = iLow(symbol, scanTf, sh);
+            double fav = 0.0;
+            double adv = 0.0;
+            if(direction == "BUY")
+            {
+               fav = barHigh - entryPrice;
+               adv = entryPrice - barLow;
+            }
+            else
+            {
+               fav = entryPrice - barLow;
+               adv = barHigh - entryPrice;
+            }
+            if(fav > mfeDist) mfeDist = fav;
+            if(adv > maeDist) maeDist = adv;
+         }
+
+         double pipSize = EP_GetPipSize(symbol);
+         if(pipSize > 0.0)
+         {
+            mfePips = mfeDist / pipSize;
+            maePips = maeDist / pipSize;
+         }
+         atrEntry = EP_CalcAtrFromHistory(symbol, scanTf, startSh + 1, 14);
+         if(startSh + 1 < avail - 1)
+         {
+            preBarsJson = EP_BuildHistorySliceCandlesJson(
+               symbol, scanTf, startSh + 1, MathMin(avail - 2, startSh + 50), digits
+            );
+         }
+         if(endSh >= 2)
+         {
+            postBarsJson = EP_BuildHistorySliceCandlesJson(
+               symbol, scanTf, MathMax(1, endSh - 20), endSh - 1, digits
+            );
+         }
+      }
+   }
+
+   string ohlcFields = "";
+   if(hasOhlc)
+   {
+      string atrPart = (atrEntry > 0.0) ? StringFormat(",\"atr_entry\":%s", DoubleToString(atrEntry, digits + 1)) : "";
+      ohlcFields = StringFormat(
+         ",\"data_source\":\"MT_HISTORY_ENRICHED\",\"mfe_precision\":\"BAR_OHLC\""
+         ",\"mfe_pips\":%.2f,\"mae_pips\":%.2f"
+         ",\"mfe_price_distance\":%s,\"mae_price_distance\":%s%s"
+         ",\"pre_entry_bars\":%s,\"post_exit_bars\":%s",
+         mfePips, maePips,
+         DoubleToString(mfeDist, digits + 1), DoubleToString(maeDist, digits + 1),
+         atrPart, preBarsJson, postBarsJson
+      );
+   }
+   else
+   {
+      ohlcFields = ",\"data_source\":\"MT_HISTORY_BASIC\",\"mfe_precision\":\"NONE\"";
+   }
+
+   return StringFormat(
+      "{\"broker_ticket\":%I64d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"MARKET\","
+      "\"open_time\":\"%s\",\"close_time\":\"%s\",\"volume_lots\":%.4f,"
+      "\"actual_entry_price\":%s,\"exit_price\":%s,\"initial_sl\":%s,\"initial_tp\":%s,"
+      "\"commission\":%.2f,\"swap\":%.2f,\"gross_pnl\":%.2f,\"net_pnl\":%.2f%s}",
+      ticket, EP_JsonEscape(symbol), EP_JsonEscape(direction),
+      EP_TimeToIso8601(EP_BrokerTimeToUtc(openBrokerTime)),
+      EP_TimeToIso8601(EP_BrokerTimeToUtc(closeBrokerTime)),
+      MathMax(0.01, volume),
+      DoubleToString(entryPrice, digits), DoubleToString(exitPrice, digits),
+      DoubleToString(sl, digits), DoubleToString(tp, digits),
+      commission, swap, grossPnl, netPnl, ohlcFields
+   );
 }
 
 #endif // __EDGEPULSE_COMMON_MQH__

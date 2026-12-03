@@ -776,6 +776,86 @@ async def ea_media_upload(
     )
 
 
+async def _upsert_post_exit_analysis(
+    db: AsyncSession,
+    trade: Trade,
+    window_type: str,
+    bars_to_save: list[Any],
+    close_dt: datetime | None,
+) -> dict[str, Any]:
+    close_reason_hint = (
+        str((trade.market_regime or {}).get("close_reason", ""))
+        if isinstance(trade.market_regime, dict)
+        else ""
+    )
+    evaluation = evaluate_post_exit_bars(
+        direction=trade.direction,
+        status=trade.status,
+        actual_entry_price=trade.actual_entry_price,
+        initial_sl=trade.initial_sl,
+        initial_tp=trade.initial_tp,
+        exit_price=trade.exit_price,
+        atr_entry=trade.atr_entry,
+        post_exit_bars=bars_to_save,
+        stop_to_atr_ratio=trade.stop_to_atr_ratio,
+        final_sl=trade.final_sl,
+        net_pnl=trade.net_pnl,
+        pip_size=get_pip_size(trade.symbol),
+        close_reason=close_reason_hint or None,
+        close_time=close_dt,
+    )
+
+    now = datetime.now(timezone.utc)
+    row_values = {
+        "id": uuid.uuid4(),
+        "trade_id": trade.id,
+        "window_type": window_type,
+        "evaluated_at": now,
+        "bars_evaluated": evaluation["bars_evaluated"],
+        "hit_tp_after_sl": evaluation["hit_tp_after_sl"],
+        "max_favorable_after_exit_r": (
+            Decimal(str(evaluation["max_favorable_after_exit_r"]))
+            if evaluation["max_favorable_after_exit_r"] is not None
+            else None
+        ),
+        "left_on_table_r": (
+            Decimal(str(evaluation["left_on_table_r"]))
+            if evaluation["left_on_table_r"] is not None
+            else None
+        ),
+        "stop_hunt_distance_atr": (
+            Decimal(str(evaluation["stop_hunt_distance_atr"]))
+            if evaluation["stop_hunt_distance_atr"] is not None
+            else None
+        ),
+        "ai_micro_report": evaluation["ai_micro_report"],
+    }
+    update_fields = {k: v for k, v in row_values.items() if k not in {"id", "trade_id", "window_type"}}
+
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else "postgresql"
+    if dialect_name == "postgresql":
+        upsert_stmt = (
+            pg_insert(PostExitAnalysis)
+            .values(row_values)
+            .on_conflict_do_update(
+                index_elements=["trade_id", "window_type"],
+                set_=update_fields,
+            )
+        )
+    else:
+        upsert_stmt = (
+            sqlite_insert(PostExitAnalysis)
+            .values(row_values)
+            .on_conflict_do_update(
+                index_elements=["trade_id", "window_type"],
+                set_=update_fields,
+            )
+        )
+    await db.execute(upsert_stmt)
+    return evaluation
+
+
 @router.post("/history-import", status_code=status.HTTP_202_ACCEPTED)
 async def ea_history_import(
     body: EaHistoryImportRequest,
@@ -796,13 +876,29 @@ async def ea_history_import(
 
     imported_count = 0
     updated_count = 0
+    enriched_count = 0
+    post_exit_evaluated_count = 0
+    fallback_balance = account.current_balance or account.initial_balance
+
     for item in body.trades:
         open_dt = ensure_utc(item.open_time)
         close_dt = ensure_utc(item.close_time)
         holding_secs = max(0, int((close_dt - open_dt).total_seconds()))
 
+        has_excursions = any(
+            v is not None
+            for v in (
+                item.mfe_price_distance,
+                item.mae_price_distance,
+                item.mfe_pips,
+                item.mae_pips,
+            )
+        )
+        has_ohlc_enrichment = bool(has_excursions or item.pre_entry_bars or item.post_exit_bars or item.atr_entry)
+
         existing = existing_by_ticket.get(item.broker_ticket)
         if existing is not None:
+            preserve_live = (existing.data_source or "LIVE_EA") == "LIVE_EA" and not existing.is_imported_history
             existing.status = "CLOSED"
             existing.exit_price = item.exit_price
             existing.gross_pnl = item.gross_pnl
@@ -811,17 +907,25 @@ async def ea_history_import(
             existing.swap = item.swap
             existing.close_time = close_dt
             existing.holding_seconds = holding_secs
-            existing.is_imported_history = True
+            if existing.initial_sl is None and item.initial_sl is not None:
+                existing.initial_sl = item.initial_sl
+                existing.final_sl = existing.final_sl or item.initial_sl
+            if existing.initial_tp is None and item.initial_tp is not None:
+                existing.initial_tp = item.initial_tp
+                existing.final_tp = existing.final_tp or item.initial_tp
+
+            if not preserve_live:
+                existing.is_imported_history = True
+                existing.data_source = item.data_source or (
+                    "MT_HISTORY_ENRICHED" if has_ohlc_enrichment else "MT_HISTORY_BASIC"
+                )
+                existing.mfe_precision = item.mfe_precision or ("BAR_OHLC" if has_excursions else "NONE")
+                existing.analytics_weight = Decimal("0.3500")
+            trade = existing
             updated_count += 1
         else:
-            rr_planned = None
-            if item.initial_sl and item.initial_sl != 0 and item.initial_tp and item.initial_tp != 0:
-                risk_dist = abs(item.actual_entry_price - item.initial_sl)
-                if risk_dist > 0:
-                    rr_planned = (abs(item.initial_tp - item.actual_entry_price) / risk_dist).quantize(
-                        Decimal("0.0001")
-                    )
-
+            data_src = item.data_source or ("MT_HISTORY_ENRICHED" if has_ohlc_enrichment else "MT_HISTORY_BASIC")
+            mfe_prec = item.mfe_precision or ("BAR_OHLC" if has_excursions else "NONE")
             trade = Trade(
                 user_id=account.user_id,
                 account_id=account.id,
@@ -845,15 +949,76 @@ async def ea_history_import(
                 swap=item.swap,
                 gross_pnl=item.gross_pnl,
                 net_pnl=item.net_pnl,
-                rr_planned=rr_planned,
                 holding_seconds=holding_secs,
                 is_imported_history=True,
+                data_source=data_src,
+                mfe_precision=mfe_prec,
+                analytics_weight=Decimal("0.3500"),
             )
             db.add(trade)
             await db.flush()
             db.add(TradeJournalEntry(trade_id=trade.id))
             imported_count += 1
 
+        if trade.data_source == "MT_HISTORY_ENRICHED":
+            enriched_count += 1
+
+        if item.atr_entry is not None and item.atr_entry > 0:
+            trade.atr_entry = item.atr_entry
+            if trade.initial_sl and trade.initial_sl > 0 and trade.actual_entry_price:
+                sl_dist = abs(trade.actual_entry_price - trade.initial_sl)
+                if sl_dist > 0:
+                    trade.stop_to_atr_ratio = (sl_dist / item.atr_entry).quantize(Decimal("0.0001"))
+
+        if item.pre_entry_bars:
+            pre_quant = analyze_pre_entry_candles(
+                candles=item.pre_entry_bars,
+                entry_price=trade.actual_entry_price,
+                initial_sl=trade.initial_sl,
+                open_time=open_dt,
+            )
+            if trade.atr_entry is None and pre_quant["atr_entry"] is not None:
+                trade.atr_entry = Decimal(str(pre_quant["atr_entry"]))
+            if pre_quant["atr_avg"] is not None:
+                trade.atr_avg = Decimal(str(pre_quant["atr_avg"]))
+            if pre_quant["volatility_percentile"] is not None:
+                trade.volatility_percentile = Decimal(str(pre_quant["volatility_percentile"]))
+            if trade.stop_to_atr_ratio is None and pre_quant["stop_to_atr_ratio"] is not None:
+                trade.stop_to_atr_ratio = Decimal(str(pre_quant["stop_to_atr_ratio"]))
+            trade.market_regime = pre_quant["market_regime"]
+
+        metrics = compute_close_metrics(
+            trade=trade,
+            exit_price=item.exit_price,
+            net_pnl=item.net_pnl,
+            mfe_pips=item.mfe_pips,
+            mae_pips=item.mae_pips,
+            mfe_price_distance=item.mfe_price_distance,
+            mae_price_distance=item.mae_price_distance,
+            account_balance=fallback_balance,
+        )
+        for field_name, val in metrics.items():
+            if val is not None and (getattr(trade, field_name) is None or not (trade.data_source == "LIVE_EA" and not trade.is_imported_history)):
+                setattr(trade, field_name, val)
+
+        trade.news_proximity = await evaluate_trade_news_proximity(
+            db=db,
+            symbol=trade.symbol,
+            open_time=open_dt,
+            close_time=close_dt,
+        )
+
+        if item.post_exit_bars:
+            await _upsert_post_exit_analysis(
+                db=db,
+                trade=trade,
+                window_type="HISTORY_OHLC",
+                bars_to_save=item.post_exit_bars,
+                close_dt=close_dt,
+            )
+            post_exit_evaluated_count += 1
+
+    await refresh_dna_calibration_stage(db, account.user_id)
     await db.commit()
     await redis_mgr.publish_user_event(
         str(account.user_id),
@@ -862,12 +1027,16 @@ async def ea_history_import(
             "account_id": str(account.id),
             "imported_count": imported_count,
             "updated_count": updated_count,
+            "enriched_count": enriched_count,
+            "post_exit_evaluated_count": post_exit_evaluated_count,
         },
     )
     return api_success(
         data={
             "imported_count": imported_count,
             "updated_count": updated_count,
+            "enriched_count": enriched_count,
+            "post_exit_evaluated_count": post_exit_evaluated_count,
             "total_processed": len(body.trades),
         },
         status_code=status.HTTP_202_ACCEPTED,
@@ -932,76 +1101,14 @@ async def ea_event_post_exit_bars(
         bars=bars_to_save,
     )
 
-    close_reason_hint = (
-        str((trade.market_regime or {}).get("close_reason", ""))
-        if isinstance(trade.market_regime, dict)
-        else ""
+    evaluation = await _upsert_post_exit_analysis(
+        db=db,
+        trade=trade,
+        window_type=body.window_type,
+        bars_to_save=bars_to_save,
+        close_dt=close_dt,
     )
-    evaluation = evaluate_post_exit_bars(
-        direction=trade.direction,
-        status=trade.status,
-        actual_entry_price=trade.actual_entry_price,
-        initial_sl=trade.initial_sl,
-        initial_tp=trade.initial_tp,
-        exit_price=trade.exit_price,
-        atr_entry=trade.atr_entry,
-        post_exit_bars=bars_to_save,
-        stop_to_atr_ratio=trade.stop_to_atr_ratio,
-        final_sl=trade.final_sl,
-        net_pnl=trade.net_pnl,
-        pip_size=get_pip_size(trade.symbol),
-        close_reason=close_reason_hint or None,
-        close_time=close_dt,
-    )
-
     now = datetime.now(timezone.utc)
-    row_values = {
-        "id": uuid.uuid4(),
-        "trade_id": trade.id,
-        "window_type": body.window_type,
-        "evaluated_at": now,
-        "bars_evaluated": evaluation["bars_evaluated"],
-        "hit_tp_after_sl": evaluation["hit_tp_after_sl"],
-        "max_favorable_after_exit_r": (
-            Decimal(str(evaluation["max_favorable_after_exit_r"]))
-            if evaluation["max_favorable_after_exit_r"] is not None
-            else None
-        ),
-        "left_on_table_r": (
-            Decimal(str(evaluation["left_on_table_r"]))
-            if evaluation["left_on_table_r"] is not None
-            else None
-        ),
-        "stop_hunt_distance_atr": (
-            Decimal(str(evaluation["stop_hunt_distance_atr"]))
-            if evaluation["stop_hunt_distance_atr"] is not None
-            else None
-        ),
-        "ai_micro_report": evaluation["ai_micro_report"],
-    }
-    update_fields = {k: v for k, v in row_values.items() if k not in {"id", "trade_id", "window_type"}}
-
-    bind = db.get_bind()
-    dialect_name = bind.dialect.name if bind is not None else "postgresql"
-    if dialect_name == "postgresql":
-        upsert_stmt = (
-            pg_insert(PostExitAnalysis)
-            .values(row_values)
-            .on_conflict_do_update(
-                index_elements=["trade_id", "window_type"],
-                set_=update_fields,
-            )
-        )
-    else:
-        upsert_stmt = (
-            sqlite_insert(PostExitAnalysis)
-            .values(row_values)
-            .on_conflict_do_update(
-                index_elements=["trade_id", "window_type"],
-                set_=update_fields,
-            )
-        )
-    await db.execute(upsert_stmt)
 
     if body.command_id is not None:
         cmd = await db.get(EaCommandQueue, body.command_id)

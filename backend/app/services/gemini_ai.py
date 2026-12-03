@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
 import logging
 import re
@@ -26,7 +27,7 @@ from app.models.ai_gamification import (
     RiskAndPropProfile,
 )
 from app.models.analytics import Playbook
-from app.models.trading import PendingNearMiss, PostExitAnalysis, Trade, TradeJournalEntry, TradingAccount
+from app.models.trading import PendingNearMiss, PostExitAnalysis, Trade, TradeCandle, TradeJournalEntry, TradingAccount
 from app.models.user import User
 from app.services.cold_start import refresh_dna_calibration_stage
 from app.services.economic_calendar import evaluate_trade_news_proximity
@@ -42,6 +43,7 @@ from app.services.quant_engine import (
 )
 from app.services.risk_prop_guardian import evaluate_account_risk_and_tilt
 from app.services.storage import SupabaseStorageClient, storage_client
+from app.services.subscription import check_ai_quota_and_increment
 from app.services.what_if_engine import simulate_what_if
 
 logger = logging.getLogger(__name__)
@@ -250,6 +252,7 @@ class GeminiService:
                 message="Voice note audio payload is empty",
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
+        await check_ai_quota_and_increment(db, user.id)
 
         if trade_id is not None:
             trade = (
@@ -479,6 +482,8 @@ class GeminiService:
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
+        await check_ai_quota_and_increment(db, user.id)
+
         pb_rules = "No specific playbook rules linked."
         if trade.journal_entry and trade.journal_entry.setup_id:
             pb = await db.get(Playbook, trade.journal_entry.setup_id)
@@ -562,6 +567,7 @@ class GeminiService:
         image_mime_type: str = "image/png",
         channel: str = "WEB",
     ) -> dict[str, Any]:
+        await check_ai_quota_and_increment(db, user.id)
         now = datetime.now(timezone.utc)
         sym = symbol.strip().upper()
 
@@ -701,6 +707,32 @@ class GeminiService:
         await db.commit()
         return out
 
+    async def _load_candles_for_intervened_trades(
+        self,
+        db: AsyncSession,
+        trades: list[Trade],
+        max_trades: int = 50,
+    ) -> dict[str, list[TradeCandle]]:
+        """Load non-pre-entry candles ONLY for trades that had manual interventions."""
+        intervened_ids = [t.id for t in trades if t.interventions][:max_trades]
+        if not intervened_ids:
+            return {}
+        rows = (
+            await db.execute(
+                select(TradeCandle)
+                .where(
+                    TradeCandle.trade_id.in_(intervened_ids),
+                    TradeCandle.bar_phase != "PRE_ENTRY",
+                )
+                .order_by(TradeCandle.bar_time.asc())
+                .limit(max_trades * 200)
+            )
+        ).scalars().all()
+        grouped: dict[str, list[TradeCandle]] = {}
+        for bar in rows:
+            grouped.setdefault(str(bar.trade_id), []).append(bar)
+        return grouped
+
     async def generate_debrief(
         self,
         db: AsyncSession,
@@ -708,12 +740,13 @@ class GeminiService:
         period_days: int = 7,
         channel: str = "WEB",
     ) -> dict[str, Any]:
+        await check_ai_quota_and_increment(db, user.id)
         period_type = "DAILY" if period_days <= 1 else "WEEKLY"
         since = datetime.now(timezone.utc) - timedelta(days=max(1, period_days))
 
         stmt = (
             select(Trade)
-            .options(selectinload(Trade.journal_entry), selectinload(Trade.candles))
+            .options(selectinload(Trade.journal_entry), selectinload(Trade.interventions))
             .where(
                 Trade.user_id == user.id,
                 Trade.status.in_(list(CLOSED_TRADE_STATUSES)),
@@ -722,7 +755,8 @@ class GeminiService:
         )
         trades = list((await db.execute(stmt)).scalars().all())
         bt = compute_backtest_stats(trades)
-        saf = simulate_what_if(trades, {"set_and_forget": True})
+        candles_map = await self._load_candles_for_intervened_trades(db, trades)
+        saf = simulate_what_if(trades, {"set_and_forget": True}, candles_by_trade_id=candles_map)
         no_tilt = simulate_what_if(trades, {"exclude_revenge_tilt": True})
 
         error_counts: dict[str, int] = {}
@@ -848,6 +882,7 @@ class GeminiService:
             tokens_used=self._extract_tokens(raw_resp),
         )
         await db.commit()
+        gc.collect()
         return out
 
     async def _execute_edge_tool(
@@ -865,7 +900,6 @@ class GeminiService:
                     .options(
                         selectinload(Trade.journal_entry),
                         selectinload(Trade.interventions),
-                        selectinload(Trade.candles),
                     )
                     .where(Trade.user_id == user_id)
                 )
@@ -956,13 +990,18 @@ class GeminiService:
         if name == "get_what_if_delta":
             sym = str(args["symbol"]).upper() if args.get("symbol") else None
             subset = [t for t in base_trades if (sym is None or t.symbol == sym)]
+            use_saf = bool(args.get("set_and_forget", False))
+            candles_map = (
+                await self._load_candles_for_intervened_trades(db, subset) if use_saf else None
+            )
             res = simulate_what_if(
                 subset,
                 {
-                    "set_and_forget": bool(args.get("set_and_forget", False)),
+                    "set_and_forget": use_saf,
                     "exclude_revenge_tilt": bool(args.get("exclude_revenge_tilt", False)),
                     "exclude_news_trades": bool(args.get("exclude_news_trades", False)),
                 },
+                candles_by_trade_id=candles_map,
             )
             return {"delta": res["delta"], "excluded": res["excluded_trade_count"], "modified": res["modified_trade_count"]}
 
@@ -1021,6 +1060,7 @@ class GeminiService:
         question: str,
         channel: str = "WEB",
     ) -> dict[str, Any]:
+        await check_ai_quota_and_increment(db, user.id)
         tool_declarations = [
             {
                 "name": "get_filtered_performance",

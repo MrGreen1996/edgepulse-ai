@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 from collections.abc import Callable
@@ -11,6 +12,7 @@ from redis.exceptions import RedisError
 from aiogram import Bot
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import URLInputFile
 
 from bot.keyboards.journal import quick_journal_keyboard, risk_cooldown_keyboard
 
@@ -72,7 +74,7 @@ async def handle_outbound_event(
         if not telegram_id:
             return
         chat_id = int(telegram_id)
-        title = "🔥 <b>هشدار تیلت لحظه‌ای (Tilt Detector)</b>" if event_type == "tilt.alert" else "🚨 <b>هشدار ریسک و محافظ پراپ</b>"
+        title = "🔥 <b>هشدار فشار روانی و معامله احساسی</b>" if event_type == "tilt.alert" else "🚨 <b>هشدار ریسک و محافظ سرمایه</b>"
         await bot.send_message(
             chat_id=chat_id,
             text=(
@@ -99,12 +101,39 @@ async def handle_outbound_event(
         )
         return
 
+    if event_type == "admin.broadcast" and telegram_id:
+        chat_id = int(telegram_id)
+        media_type = str(payload.get("media_type") or "TEXT").upper()
+        title = html.escape(str(payload.get("title") or "").strip())
+        body_text = html.escape(str(payload.get("body_text") or "").strip())
+        formatted = f"📣 <b>{title}</b>\n\n{body_text}" if title else body_text
+        media_url = payload.get("media_url")
+        caption = formatted[:1021] + "..." if len(formatted) > 1024 else formatted
+
+        if media_type == "PHOTO" and media_url:
+            await bot.send_photo(chat_id=chat_id, photo=media_url, caption=caption, parse_mode=ParseMode.HTML)
+        elif media_type == "VIDEO" and media_url:
+            await bot.send_video(chat_id=chat_id, video=media_url, caption=caption, parse_mode=ParseMode.HTML)
+        elif media_type == "VOICE" and media_url:
+            await bot.send_voice(chat_id=chat_id, voice=media_url, caption=caption, parse_mode=ParseMode.HTML)
+        elif media_type == "DOCUMENT" and media_url:
+            await bot.send_document(
+                chat_id=chat_id,
+                document=URLInputFile(media_url, filename=payload.get("media_filename") or "document"),
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            msg_text = formatted[:4093] + "..." if len(formatted) > 4096 else formatted
+            await bot.send_message(chat_id=chat_id, text=msg_text, parse_mode=ParseMode.HTML)
+        return
+
     if event_type == "mentor.commented" and telegram_id:
         await bot.send_message(
             chat_id=int(telegram_id),
             text=(
-                f"🎓 <b>کامنت جدید استاد/مربی روی {payload.get('symbol', '')}</b>\n"
-                f"• نویسنده: <b>{payload.get('mentor_name', 'Mentor')}</b>\n"
+                f"🎓 <b>نظر جدید مربی درباره {payload.get('symbol', '')}</b>\n"
+                f"• مربی: <b>{payload.get('mentor_name', 'مربی')}</b>\n"
                 f"• متن: {payload.get('comment_text', '')}"
             ),
             parse_mode=ParseMode.HTML,

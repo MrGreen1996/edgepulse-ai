@@ -88,6 +88,7 @@ class WhatIfSimulateRequest(BaseModel):
     exclude_setup_ids: list[str] = Field(default_factory=list)
     fixed_risk_pct: float | None = Field(default=None, gt=0, le=20)
     starting_balance: float | None = Field(default=None, gt=0)
+    source_scope: Literal["WEIGHTED", "LIVE_ONLY", "HISTORY_ONLY", "ALL_UNWEIGHTED"] = "WEIGHTED"
 
 
 class TelegramGhostCreateRequest(BaseModel):

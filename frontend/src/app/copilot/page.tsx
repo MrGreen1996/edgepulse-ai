@@ -255,9 +255,9 @@ export default function CoPilotPage() {
   ];
 
   const presets = [
-    locale === "fa" ? "بهترین و بدترین سشن من کدام است؟" : "Which session has my highest Expectancy R?",
-    locale === "fa" ? "آیا پس از باخت دچار تیلت می‌شوم؟" : "Compare my performance after a WIN vs after a LOSS.",
-    locale === "fa" ? "تفاوت واقعی با پلن Set & Forget چقدر است؟" : "How much money did I leave on the table vs Set-and-Forget?",
+    locale === "fa" ? "بهترین و ضعیف‌ترین زمان معاملاتی من کدام است؟" : "Which session has my highest expectancy?",
+    locale === "fa" ? "عملکرد من پس از معاملات زیان‌ده چطور تغییر می‌کند؟" : "Compare my performance after a win vs after a loss.",
+    locale === "fa" ? "اگر حد ضرر و سود را دستکاری نمی‌کردم نتیجه چقدر فرق می‌کرد؟" : "How much return did I miss compared to leaving initial SL and TP untouched?",
   ];
 
   return (
@@ -713,19 +713,19 @@ export default function CoPilotPage() {
                 <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs space-y-1">
                   <div className="font-semibold text-emerald-300">{quizRes.archetype_label}</div>
                   <div className="text-slate-300">
-                    Recommended Starter Playbooks:{" "}
+                    {locale === "fa" ? "استراتژی‌های پیشنهادی شروع: " : "Recommended Starter Strategies: "}
                     {quizRes.starter_playbooks.map((sp) => sp.name).join(" • ")}
                   </div>
                 </div>
               )}
             </Card>
 
-            <Card title={locale === "fa" ? "گزارش آینه حقیقت (Reality Gap)" : "Reality Mirror Report"}>
+            <Card title={locale === "fa" ? "گزارش آینه واقعیت (مقایسه گفتار و رفتار)" : "Reality Mirror Report"}>
               {!realityGap ? (
                 <p className="text-xs text-slate-500 py-6 text-center">
                   {locale === "fa"
-                    ? "برای مشاهده شکاف بین خوداظهاری و آمار واقعی اجرا، دکمه آینه حقیقت را بزنید."
-                    : "Click Compute Reality Gap Report to compare self-reported habits vs actual telemetry."}
+                    ? "برای مقایسه رفتار واقعی با پاسخ‌های اولیه خود، دکمه محاسبه آینه واقعیت را بزنید."
+                    : "Click Compare Reality Mirror to compare self-reported habits against live execution data."}
                 </p>
               ) : (
                 <div className="space-y-3">

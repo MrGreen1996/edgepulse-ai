@@ -4,8 +4,10 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from app.services.quant_engine import (
+    SOURCE_SCOPES,
     clean_float,
     compute_backtest_stats,
+    compute_effective_trade_weight,
     detect_session_utc,
     ensure_utc,
     extract_field,
@@ -28,7 +30,11 @@ def _cfg_value(config: Any, key: str, default: Any = None) -> Any:
     return default
 
 
-def _reconstruct_set_and_forget_r(trade: Any, fallback_r: float) -> tuple[float, bool]:
+def _reconstruct_set_and_forget_r(
+    trade: Any,
+    fallback_r: float,
+    candles_override: Sequence[Any] | None = None,
+) -> tuple[float, bool]:
     direction = str(extract_field(trade, "direction", "BUY") or "BUY").upper()
     entry = to_float(extract_field(trade, "actual_entry_price"))
     init_sl = to_float(extract_field(trade, "initial_sl"))
@@ -48,7 +54,7 @@ def _reconstruct_set_and_forget_r(trade: Any, fallback_r: float) -> tuple[float,
     if rr_planned is None and init_tp is not None:
         rr_planned = abs(init_tp - entry) / risk_price
 
-    raw_candles = extract_field(trade, "candles") or []
+    raw_candles = candles_override if candles_override is not None else (extract_field(trade, "candles") or [])
     open_dt = ensure_utc(extract_field(trade, "open_time"))
 
     sortable: list[tuple[datetime, float, float]] = []
@@ -134,8 +140,15 @@ def simulate_what_if(
     trades_data: Sequence[Any],
     config: Mapping[str, Any] | Any,
     starting_balance: float = 10000.0,
+    candles_by_trade_id: Mapping[str, Sequence[Any]] | None = None,
 ) -> dict[str, Any]:
-    closed = [t for t in trades_data if is_closed_trade(t)]
+    raw_scope = str(_cfg_value(config, "source_scope", "WEIGHTED") or "WEIGHTED").strip().upper()
+    source_scope = raw_scope if raw_scope in SOURCE_SCOPES else "WEIGHTED"
+    closed = [
+        t
+        for t in trades_data
+        if is_closed_trade(t) and compute_effective_trade_weight(t, source_scope) > 0.0
+    ]
 
     def _sort_key(item: Any) -> datetime:
         return (
@@ -146,7 +159,11 @@ def simulate_what_if(
         )
 
     ordered = sorted(closed, key=_sort_key)
-    real_stats = compute_backtest_stats(ordered, starting_balance=starting_balance)
+    real_stats = compute_backtest_stats(
+        ordered,
+        starting_balance=starting_balance,
+        source_scope=source_scope,
+    )
 
     mode = str(_cfg_value(config, "mode", "") or "").upper()
     set_and_forget = bool(_cfg_value(config, "set_and_forget", False)) or mode == "SET_AND_FORGET"
@@ -225,7 +242,9 @@ def simulate_what_if(
         sim_r = r_val
         changed = False
         if set_and_forget:
-            sim_r, changed = _reconstruct_set_and_forget_r(t, r_val)
+            tid_key = str(extract_field(t, "id", ""))
+            bar_override = candles_by_trade_id.get(tid_key) if candles_by_trade_id is not None else None
+            sim_r, changed = _reconstruct_set_and_forget_r(t, r_val, candles_override=bar_override)
             if changed:
                 modified_count += 1
 
@@ -262,10 +281,17 @@ def simulate_what_if(
                 "entry_efficiency_pct": extract_field(t, "entry_efficiency_pct"),
                 "exit_efficiency_pct": extract_field(t, "exit_efficiency_pct"),
                 "stop_to_atr_ratio": extract_field(t, "stop_to_atr_ratio"),
+                "data_source": extract_field(t, "data_source", "LIVE_EA"),
+                "is_imported_history": extract_field(t, "is_imported_history", False),
+                "analytics_weight": extract_field(t, "analytics_weight", 1.0),
             }
         )
 
-    sim_stats = compute_backtest_stats(simulated_trades, starting_balance=starting_balance)
+    sim_stats = compute_backtest_stats(
+        simulated_trades,
+        starting_balance=starting_balance,
+        source_scope=source_scope,
+    )
 
     def _diff(key: str, digits: int = 4) -> float | None:
         a = sim_stats.get(key)

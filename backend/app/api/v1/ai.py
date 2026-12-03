@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -11,12 +12,15 @@ from app.api.deps import get_current_user, get_db, get_redis
 from app.core.redis import RedisManager
 from app.core.responses import AppError, api_success
 from app.models.ai_gamification import AiInteractionAndDebrief
+from app.models.ea import EaCommandQueue
+from app.models.trading import TradingAccount
 from app.models.user import User
 from app.schemas.stage3 import (
     DailyReadinessRequest,
     DebriefRequest,
     EdgeChatRequest,
     FlightCheckRequest,
+    HistoryConsentRequest,
     OnboardingQuizRequest,
 )
 from app.services.cold_start import (
@@ -213,8 +217,90 @@ async def post_onboarding_quiz(
     db: AsyncSession = Depends(get_db),
 ):
     result = await submit_onboarding_quiz(db, current_user, body.model_dump())
+    if body.complete_onboarding:
+        current_user.onboarding_completed = True
+    current_user.last_active_at = datetime.now(timezone.utc)
     await db.commit()
+    result["onboarding_completed"] = bool(current_user.onboarding_completed)
     return api_success(result)
+
+
+@router.post("/onboarding/history-consent")
+async def post_onboarding_history_consent(
+    body: HistoryConsentRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    now = datetime.now(timezone.utc)
+    current_user.history_import_consent = body.consent
+    current_user.onboarding_completed = True
+    current_user.last_active_at = now
+
+    queued_commands: list[dict[str, Any]] = []
+    if body.consent == "ACCEPTED":
+        acct_stmt = select(TradingAccount).where(TradingAccount.user_id == current_user.id)
+        if body.account_id is not None:
+            acct_stmt = acct_stmt.where(TradingAccount.id == body.account_id)
+        accounts = (await db.execute(acct_stmt)).scalars().all()
+        if body.account_id is not None and not accounts:
+            raise AppError(
+                code="ACCOUNT_NOT_FOUND",
+                message="Trading account not found",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+        for acct in accounts:
+            existing_cmd = (
+                await db.execute(
+                    select(EaCommandQueue)
+                    .where(
+                        EaCommandQueue.account_id == acct.id,
+                        EaCommandQueue.command_type == "IMPORT_ENRICHED_HISTORY",
+                        EaCommandQueue.status == "PENDING",
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_cmd is not None:
+                queued_commands.append(
+                    {
+                        "command_id": str(existing_cmd.id),
+                        "account_id": str(acct.id),
+                        "status": existing_cmd.status,
+                        "already_queued": True,
+                    }
+                )
+            else:
+                cmd = EaCommandQueue(
+                    account_id=acct.id,
+                    command_type="IMPORT_ENRICHED_HISTORY",
+                    payload={
+                        "source": "onboarding_consent",
+                        "batch_size": 15,
+                        "lookback_days": 365,
+                        "requested_by": str(current_user.id),
+                    },
+                    status="PENDING",
+                )
+                db.add(cmd)
+                await db.flush()
+                queued_commands.append(
+                    {
+                        "command_id": str(cmd.id),
+                        "account_id": str(acct.id),
+                        "status": cmd.status,
+                        "already_queued": False,
+                    }
+                )
+
+    await db.commit()
+    return api_success(
+        {
+            "consent": current_user.history_import_consent,
+            "onboarding_completed": bool(current_user.onboarding_completed),
+            "queued_commands": queued_commands,
+        }
+    )
 
 
 @router.post("/dna/reality-gap")

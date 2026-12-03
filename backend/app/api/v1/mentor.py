@@ -50,14 +50,6 @@ async def _resolve_valid_share(
         )
     ).scalar_one_or_none()
     if share is None:
-        share = (
-            await db.execute(
-                select(MentorShareAndComment)
-                .where(MentorShareAndComment.share_token_hash == token_h)
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-    if share is None:
         raise AppError(
             code="MENTOR_SHARE_NOT_FOUND",
             message="Mentor share link not found",
@@ -147,17 +139,27 @@ async def revoke_mentor_share(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    row = await db.get(MentorShareAndComment, share_id)
-    if row is None or row.owner_user_id != current_user.id:
+    row = (
+        await db.execute(
+            select(MentorShareAndComment).where(
+                MentorShareAndComment.id == share_id,
+                MentorShareAndComment.owner_user_id == current_user.id,
+                MentorShareAndComment.comment_text.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
         raise AppError(
             code="MENTOR_SHARE_NOT_FOUND",
             message="Mentor share not found",
             status_code=status.HTTP_404_NOT_FOUND,
         )
+    # Delete ONLY the root share row so historical mentor coaching comments remain permanently on trades.
     await db.execute(
         delete(MentorShareAndComment).where(
+            MentorShareAndComment.id == share_id,
             MentorShareAndComment.owner_user_id == current_user.id,
-            MentorShareAndComment.share_token_hash == row.share_token_hash,
+            MentorShareAndComment.comment_text.is_(None),
         )
     )
     await db.commit()

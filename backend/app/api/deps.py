@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import Annotated
 from uuid import UUID
 
@@ -23,6 +25,15 @@ def get_redis() -> RedisManager:
     return redis_manager
 
 
+def _raise_if_blocked(user: User) -> None:
+    if not user.is_active:
+        raise AppError(
+            code="ACCOUNT_BLOCKED",
+            message=user.blocked_reason or "User account is blocked by an administrator",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+
+
 async def get_current_user(
     authorization: Annotated[str | None, Header()] = None,
     db: AsyncSession = Depends(get_db),
@@ -46,13 +57,26 @@ async def get_current_user(
         ) from exc
 
     user = await db.get(User, user_id)
-    if user is None or not user.is_active:
+    if user is None:
         raise AppError(
             code="USER_INACTIVE",
-            message="User account does not exist or is disabled",
+            message="User account does not exist",
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
+    _raise_if_blocked(user)
     return user
+
+
+async def require_admin_user(
+    current_user: User = Depends(get_current_user),
+) -> User:
+    if current_user.role != "admin":
+        raise AppError(
+            code="ADMIN_REQUIRED",
+            message="Administrator privileges required",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+    return current_user
 
 
 async def get_current_ea_account(
@@ -67,14 +91,20 @@ async def get_current_ea_account(
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
     token_hash = hash_ea_token(x_ea_token.strip(), settings.EA_TOKEN_PEPPER)
-    stmt = select(TradingAccount).where(TradingAccount.ea_api_token_hash == token_hash)
-    account = (await db.execute(stmt)).scalar_one_or_none()
-    if account is None:
+    stmt = (
+        select(TradingAccount, User)
+        .join(User, TradingAccount.user_id == User.id)
+        .where(TradingAccount.ea_api_token_hash == token_hash)
+    )
+    row = (await db.execute(stmt)).first()
+    if row is None:
         raise AppError(
             code="INVALID_EA_TOKEN",
             message="EA API token is invalid",
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
+    account, owner = row
+    _raise_if_blocked(owner)
     return account
 
 
@@ -108,7 +138,7 @@ async def get_journal_actor(
                 message="Invalid internal service signature",
                 status_code=status.HTTP_403_FORBIDDEN,
             )
-        stmt = select(User).where(User.telegram_id == x_telegram_id, User.is_active.is_(True))
+        stmt = select(User).where(User.telegram_id == x_telegram_id)
         user = (await db.execute(stmt)).scalar_one_or_none()
         if user is None:
             raise AppError(
@@ -116,6 +146,7 @@ async def get_journal_actor(
                 message="Telegram user is not registered",
                 status_code=status.HTTP_404_NOT_FOUND,
             )
+        _raise_if_blocked(user)
         return user
 
     raise AppError(

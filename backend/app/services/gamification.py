@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -446,29 +446,39 @@ async def get_anonymous_leaderboard(
     current_user_id: UUID,
     limit: int = 25,
 ) -> list[dict[str, Any]]:
-    profiles = (
-        await db.execute(
-            select(GamificationProfile, User)
-            .join(User, GamificationProfile.user_id == User.id)
+    realized_r_expr = case(
+        (Trade.rr_realized.is_not(None), Trade.rr_realized),
+        (Trade.risk_amount_usd > 0, Trade.net_pnl / Trade.risk_amount_usd),
+        else_=0,
+    )
+    trade_stats_sq = (
+        select(
+            Trade.user_id.label("user_id"),
+            func.avg(Trade.discipline_score).label("avg_disc"),
+            func.sum(realized_r_expr).label("sum_r"),
         )
-    ).all()
+        .where(Trade.status.in_(list(CLOSED_TRADE_STATUSES)))
+        .group_by(Trade.user_id)
+        .subquery()
+    )
+
+    stmt = (
+        select(
+            GamificationProfile,
+            User,
+            trade_stats_sq.c.avg_disc,
+            trade_stats_sq.c.sum_r,
+        )
+        .join(User, GamificationProfile.user_id == User.id)
+        .outerjoin(trade_stats_sq, trade_stats_sq.c.user_id == User.id)
+        .where(User.is_active.is_(True))
+    )
+    agg_rows = (await db.execute(stmt)).all()
 
     rows: list[dict[str, Any]] = []
-    for gp, usr in profiles:
-        closed_trades = (
-            await db.execute(
-                select(Trade)
-                .where(
-                    Trade.user_id == usr.id,
-                    Trade.status.in_(list(CLOSED_TRADE_STATUSES)),
-                )
-            )
-        ).scalars().all()
-        disc_vals = [float(t.discipline_score) for t in closed_trades if t.discipline_score is not None]
-        avg_disc = round(statistics.mean(disc_vals), 1) if disc_vals else 0.0
-        total_r = round(
-            sum(r for r in (resolve_trade_r(t) for t in closed_trades) if r is not None), 2
-        )
+    for gp, usr, avg_disc_raw, sum_r_raw in agg_rows:
+        avg_disc = round(float(avg_disc_raw), 1) if avg_disc_raw is not None else 0.0
+        total_r = round(float(sum_r_raw), 2) if sum_r_raw is not None else 0.0
         handle = (
             usr.username
             if usr.id == current_user_id

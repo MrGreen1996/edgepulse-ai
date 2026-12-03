@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -52,6 +54,9 @@ class UserSummary(BaseModel):
     locale: str
     timezone: str
     role: str
+    onboarding_completed: bool = False
+    tour_completed: bool = False
+    history_import_consent: str = "PENDING"
     created_at: datetime
 
 

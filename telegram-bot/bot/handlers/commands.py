@@ -112,11 +112,11 @@ async def cmd_ghost_trade(
     if len(parts) < 6:
         await message.answer(
             text=(
-                "👻 <b>ثبت معامله شبح (Ghost Trade)</b>\n"
+                "👻 <b>ثبت فرصت ازدست‌رفته (معامله نگرفته)</b>\n"
                 "فرمت ارسال سریع:\n"
                 "<code>/ghost SYMBOL BUY|SELL ENTRY SL TP [EMOTION] [REASON]</code>\n"
                 "مثال:\n"
-                "<code>/ghost EURUSD BUY 1.0850 1.0830 1.0910 FEAR Missed London entry due to hesitation</code>"
+                "<code>/ghost EURUSD BUY 1.0850 1.0830 1.0910 FEAR ورود لندن به دلیل تردید از دست رفت</code>"
             ),
             parse_mode=ParseMode.HTML,
         )
@@ -170,11 +170,11 @@ async def cmd_ghost_trade(
     rr_text = f"{created['planned_rr']}R" if created.get("planned_rr") is not None else "-"
     await message.answer(
         text=(
-            f"👻 <b>معامله شبح با موفقیت ثبت شد</b>\n"
+            f"👻 <b>فرصت ازدست‌رفته با موفقیت ثبت شد</b>\n"
             f"• نماد: <b>{html.escape(created['symbol'])}</b> ({created['direction']})\n"
-            f"• ورود: <code>{created['planned_entry']}</code> | SL: <code>{created['planned_sl']}</code> | TP: <code>{created['planned_tp']}</code>\n"
-            f"• R:R برنامه‌ریزی‌شده: <b>{rr_text}</b> | احساس: <b>{html.escape(str(created.get('emotion_tag') or '-'))}</b>\n"
-            f"• وضعیت: <code>TRACKING</code>"
+            f"• ورود: <code>{created['planned_entry']}</code> | حد ضرر: <code>{created['planned_sl']}</code> | حد سود: <code>{created['planned_tp']}</code>\n"
+            f"• نسبت سود به ریسک: <b>{rr_text}</b> | حس لحظه‌ای: <b>{html.escape(str(created.get('emotion_tag') or '-'))}</b>\n"
+            f"• وضعیت: <code>در حال پیگیری</code>"
         ),
         parse_mode=ParseMode.HTML,
     )
@@ -220,8 +220,8 @@ async def cmd_daily_checkin(
         text=(
             f"🧠 <b>گزارش آمادگی امروز ثبت شد</b>\n"
             f"• شاخص آمادگی (Readiness): <b>{res.get('readiness_index')}/100</b>\n"
-            f"• قانون کلیدی امروز: <i>{html.escape(str(res.get('daily_focus_rule') or '-'))}</i>\n"
-            f"• اخبار پیش‌رو (۲۴h): <b>{news_count}</b> رویداد"
+            f"• تمرکز کلیدی امروز: <i>{html.escape(str(res.get('daily_focus_rule_fa') or res.get('daily_focus_rule') or '-'))}</i>\n"
+            f"• رویدادهای خبری ۲۴ ساعت آینده: <b>{news_count}</b> مورد"
         ),
         parse_mode=ParseMode.HTML,
     )
@@ -244,14 +244,14 @@ async def cmd_hud(
         await message.answer(f"❌ خطا در دریافت HUD: {html.escape(str(exc))}")
         return
 
-    lock_txt = "🔒 <b>فعال</b>" if hud.get("is_hard_locked") else "🟢 آماده"
+    lock_txt = "🔒 <b>قفل موقت فعال</b>" if hud.get("is_hard_locked") else "🟢 آماده معامله"
     await message.answer(
         text=(
-            f"🎮 <b>EdgePulse Trader HUD ({html.escape(str(hud.get('username', '')))})</b>\n"
-            f"• سطح / لیگ: <b>{hud.get('level_rank')} • {hud.get('league_tier')}</b> (<code>{hud.get('total_xp')} XP</code>)\n"
-            f"• ظرفیت ریسک روزانه (HP): <b>{hud.get('daily_hp_remaining_pct')}%</b>\n"
-            f"• گیج تیلت (Tilt Meter): <b>{hud.get('tilt_meter_score')}/100</b>\n"
-            f"• استریک دیسیپلین: <b>{hud.get('discipline_streak')}</b> | قفل سخت: {lock_txt}"
+            f"🎮 <b>وضعیت لحظه‌ای معامله‌گر (Trader HUD • {html.escape(str(hud.get('username', '')))})</b>\n"
+            f"• سطح / لیگ: <b>{hud.get('level_rank')} • {hud.get('league_tier')}</b> (<code>{hud.get('total_xp')} امتیاز</code>)\n"
+            f"• ظرفیت ریسک روزانه: <b>{hud.get('daily_hp_remaining_pct')}%</b>\n"
+            f"• شاخص هیجان و خشم: <b>{hud.get('tilt_meter_score')}/100</b>\n"
+            f"• زنجیره روزهای منظم: <b>{hud.get('discipline_streak')}</b> | محافظ سرمایه: {lock_txt}"
         ),
         parse_mode=ParseMode.HTML,
     )
@@ -348,7 +348,7 @@ async def cmd_ask_edge(
         await message.answer(f"❌ خطا در تحلیل کوانت: {html.escape(str(exc))}")
         return
     await message.answer(
-        text=f"🤖 <b>تحلیلگر EdgePulse Co-Pilot</b>\n\n{html.escape(str(res.get('answer_markdown', '')))}",
+        text=f"🤖 <b>پاسخ دستیار هوشمند</b>\n\n{html.escape(str(res.get('answer_markdown', '')))}",
         parse_mode=ParseMode.HTML,
     )
 
@@ -385,7 +385,7 @@ async def cmd_flight_check(
     summary = fc.get("summary_fa") or fc.get("summary_en") or ""
     await message.answer(
         text=(
-            f"{icon} <b>Flight Check: {fc.get('verdict')} ({fc.get('readiness_score')}/100)</b>\n"
+            f"{icon} <b>نتیجه بررسی پیش از ورود: {fc.get('verdict')} ({fc.get('readiness_score')}/100)</b>\n"
             f"• نماد: <b>{sym} {direction}</b>\n"
             f"• جمع‌بندی: {html.escape(str(summary))}"
         ),
@@ -489,6 +489,6 @@ async def handle_chart_photo_flightcheck(
     icon = "🟢" if fc.get("verdict") == "GREEN" else ("🟡" if fc.get("verdict") == "YELLOW" else "🔴")
     summary = fc.get("summary_fa") or fc.get("summary_en") or ""
     await message.answer(
-        text=f"{icon} <b>Chart Flight Check: {fc.get('verdict')} ({fc.get('readiness_score')}/100)</b>\n{html.escape(str(summary))}",
+        text=f"{icon} <b>بررسی نمودار پیش از ورود: {fc.get('verdict')} ({fc.get('readiness_score')}/100)</b>\n{html.escape(str(summary))}",
         parse_mode=ParseMode.HTML,
     )

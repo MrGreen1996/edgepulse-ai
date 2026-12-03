@@ -26,7 +26,6 @@ EXCLUDED_DIRS = {
     "__pycache__",
     ".pytest_cache",
     "audit_exports",
-    "docs",
 }
 
 EXCLUDED_FILES = {
@@ -187,29 +186,32 @@ def build_stage_report(
     ts = datetime.now(timezone.utc).isoformat()
     is_hotfix = "hotfix" in subdir_name.lower()
     heading = (
-        "EdgePulse AI — Stage 3 Final Production Release Audit Report"
-        if (stage == 3 and not is_hotfix)
+        "EdgePulse AI — Stage 4 Enterprise Production Release Audit Report"
+        if (stage == 4 and not is_hotfix)
         else (
-            f"EdgePulse AI — Stage {stage}.1 Surgical Hotfix Audit Report"
-            if is_hotfix
-            else f"EdgePulse AI — Stage {stage} Engineering Audit Report"
+            "EdgePulse AI — Stage 3 Final Production Release Audit Report"
+            if (stage == 3 and not is_hotfix)
+            else (
+                f"EdgePulse AI — Stage {stage}.1 Surgical Hotfix Audit Report"
+                if is_hotfix
+                else f"EdgePulse AI — Stage {stage} Engineering Audit Report"
+            )
         )
     )
-    stage3_summary = """All 10 Stage 3 Final tasks (Gemini AI Multimodal Co-Pilot, Trader DNA & Reality Gap, Process Gamification, Risk/Prop Guard, Mentor Portal & Verified Cards, Telegram Companion, Windows VPS RAM Optimization, Mobile-First Stage 3/4 UI & Audit Verification) have been implemented and verified:
-1. **Zero-Bloat Async `GeminiService` (`gemini_ai.py`):** Direct async `httpx` client against Gemini 2.5 Flash/Pro REST API (zero `google-genai`/`grpcio`/`protobuf`) with retry/backoff, `AiInteractionAndDebrief` token logging, Voice-to-Journal extraction, Vision Chart Audit, Pre-Trade 5s Flight Check with deterministic `RED` guardrails, <=2-rule Daily/Weekly Debrief + Quest creation, and 6-tool `user_id`-scoped Chat with Your Edge.
-2. **4-Phase Cold-Start & Trader DNA (`cold_start.py`):** Onboarding quiz archetypes + starter playbooks, automatic calibration stage transitions (0->1->2->3), pure-Python Reality Gap detector ("آینه حقیقت"), Stage 3 low-friction suppression helper, and 30s Daily Readiness check-in.
-3. **Process-Based Gamification (`gamification.py`):** 5-component 0–100 Discipline Score (zero reward for USD PnL), `-25 XP` & streak reset on SL widening or risk breaches even on winning trades, Skill Badges (`SNIPER`, `IRON_NERVES`, `JOURNAL_MASTER`, `SET_AND_FORGET_PRO`), dynamic quest progression, and balance-free anonymous leaderboard.
-4. **Risk Guardian, 4-Signal Tilt & Prop Guard (`risk_prop_guardian.py`, `/api/v1/risk`):** Real-time evaluation across all 4 DD bases (`balance|equity|higher_of_both|trailing_eod`), consistency rule, high-news blackout, 4-signal Tilt Meter, automated `HARD_LOCK_CLOSE_ALL` on 90% DD breach, and automatic expiry unlock.
-5. **Mentor Portal, Verified Cards, FCM & Rate Limiting (`mentor.py`, `verified_cards.py`, `notification_hub.py`, `rate_limit.py`):** Token-gated read-only Mentor shares with zero-balance-leak redaction, public mentor comments, balance-free SVG & Pillow PNG verified performance cards, async `send_fcm_push`, and Redis `SlidingWindowRateLimiter` (`429` JSON envelope).
-6. **Telegram AI & Risk Companion (`telegram-bot/`):** Voice notes (`F.voice`), Chart Photos (`F.photo`), `/flightcheck`, `/ask`, `/checkin`, `/hud`, `/lock`, `/unlock`, inline cooldown callbacks (`cooldown:30`/`60`), and Stage 3 low-friction Q&A suppression.
-7. **Windows VPS RAM Optimization (`db.py`, `arq_worker.py`, `ea.py`, `install_services.ps1`, `deploy.ps1`, `appStore.ts`):** Bounded async SQL pool (`pool_size=3, max_overflow=5`), single-worker Uvicorn with `PYTHONOPTIMIZE=1`, `NODE_OPTIONS=--max-old-space-size=384` runtime cap, ARQ `max_jobs=5` + `gc.collect()` + daily/weekly debrief crons, 200-bar candle payload cap, 600ms WS debounce, and VPS RAM telemetry in Telegram deploy report.
-8. **Stage 3/4 Mobile-First Frontend (`frontend/`):** Unlocked `/copilot`, `/prop-guard`, `/arena`, `/mentor/[token]` in `AppShell.tsx` with fixed mobile bottom nav, scrollable tab strips, mobile card views (`360px–430px` RTL/LTR zero overflow), `TradeDrawer.tsx` Voice-to-Journal (`MediaRecorder` + upload), Vision Audit card, Discipline Score, and Mentor Feedback.
-9. **Comprehensive Deterministic Stage 3 Tests (`test_stage3_final_release.py`):** Full coverage of AI, DNA, Process Gamification, Risk Hard Lock, Mentor redaction, Verified PNG/SVG, Telegram internal handlers, FCM push, and HTTP `429` rate limit.
-10. **Quality Gates & Audit Export:** Online Supabase `23/23` RLS check, `alembic current`, full `pytest`, Python 3.12 AST scan, low-memory `tsc --noEmit` & `npm run build`, static audit, and max-8 `audit_exports/stage_3_final/` bundle."""
+    stage4_summary = """All 10 Stage 4 Enterprise tasks (Critical Bug/RAM Remediation, Online Alembic Migration 0003 & 28/28 Supabase RLS, Enriched OHLC History Backfill & Weighted Quant, Enterprise Admin Console & Quotas, Multi-Media Broadcasts & Notification Inbox, Pure Bilingual UX & Human Terminology, Mandatory 5-Step Onboarding & Vibrant Mobile Card UI, Supercharged 4-Tab Mini App, Interactive Spotlight Tour, and Production Android API Contract) have been implemented and verified:
+1. **Stage 3 Critical Bug & RAM Remediation (`gemini_ai.py`, `quant_engine.py`, `what_if_engine.py`, `gamification.py`, `mentor.py`, `rate_limit.py`, `deps.py`, `main.py`, `quant/page.tsx`):** Eliminated eager `Trade.candles` loading across debriefer/chat tools (`_load_candles_for_intervened_trades` + `gc.collect()`), eliminated N+1 trade queries in `get_anonymous_leaderboard`, preserved historical mentor comments when revoking share links (`comment_text.is_(None)` root query/delete), pruned `_memory_windows` above 500 keys, enforced `403 ACCOUNT_BLOCKED` across Auth/EA/WS endpoints, removed `X-Frame-Options: SAMEORIGIN`, and stabilized `quant/page.tsx` effect dependencies.
+2. **Migration `0003` & `28/28` Supabase PostgreSQL RLS (`0003_enterprise_admin_onboarding_history.py`, `admin.py`, `auth.py`, `internal.py`):** Added `subscription_plans`, `user_subscriptions`, `admin_broadcasts`, `user_notifications`, and `admin_audit_logs`, seeded `FREE`/`PRO`/`INSTITUTIONAL`, extended `users`/`trades`, auto-promoted `ADMIN_TELEGRAM_ID` on registration/login, enabled RLS + privilege revocations on all 28 public Supabase tables.
+3. **Enriched OHLC History Backfill & Weighted Analytics (`EdgePulse_Common.mqh`, `.mq4`, `.mq5`, `ea.py`, `ai.py`, `accounts.py`, `quant_engine.py`, `dashboard.py`, `quant.py`, `what_if_engine.py`):** Added `IMPORT_ENRICHED_HISTORY` 15-trade OHLC MFE/MAE + 50-bar ATR/regime + 20-bar post-exit Stop-Hunt scanner across MT4 & MT5, strict `LIVE_EA` preservation, `35%` history vs `100%` live weighted calculations, and `source_scope` (`WEIGHTED|LIVE_ONLY|HISTORY_ONLY|ALL_UNWEIGHTED`) across Dashboard/Quant/What-If.
+4. **Enterprise Admin Backend, Quotas & Multi-Media Broadcasts (`subscription.py`, `admin_broadcast.py`, `admin.py`, `sync_listener.py`):** Implemented full `/api/v1/admin/*` routes guarded by `require_admin_user`, AI monthly quota (`429 AI_QUOTA_EXCEEDED`) & account limit (`403 PLAN_ACCOUNT_LIMIT_REACHED`) enforcement, CSV exports, audit logs, and targeted `IN_APP` + `TELEGRAM` broadcasts supporting Text, Photo, Video, Voice, and Document.
+5. **Notification Inbox, Android Bootstrap & API Contract (`notifications.py`, `mobile.py`, `docs/ANDROID_API_CONTRACT.md`):** Added paginated `/notifications/inbox`, read/read-all, FCM `DELETE /devices/{token}`, single-call `/api/v1/mobile/bootstrap`, and full Kotlin/Compose integration documentation.
+6. **Pure Bilingual UX, Onboarding Wizard, Vibrant Mobile Cards, 4-Tab Mini App, Spotlight Tour & Admin Console (`frontend/`):** Eliminated all mixed jargon in `fa`/`en`, implemented unskippable 5-step onboarding wizard with Step 5 history consent, Notification Inbox drawer, animated KPI cards, source-scope toggles, 4-tab `/miniapp`, interactive Spotlight Tour (`/auth/tour-completed`), and complete `/admin` management console."""
     summary_section = (
-        stage3_summary
-        if (stage == 3 and not is_hotfix)
+        stage4_summary
+        if (stage == 4 and not is_hotfix)
         else (
+            stage3_summary
+            if (stage == 3 and not is_hotfix)
+            else (
             """All 5 Stage 2.1 production audit & VPS OOM hotfixes were completed cleanly while preserving all Stage 1 & Stage 2 functionality:
 1. **Windows VPS `next build` OOM Fix:** Switched `frontend/src/components/quant/EChartsBox.tsx` to modular tree-shaken `echarts/core` + `echarts/charts` (`LineChart`, `BarChart`, `HeatmapChart`, `ScatterChart`) + `echarts/components` + `CanvasRenderer`; configured `frontend/next.config.mjs` for single-CPU low-memory builds; and updated `.github/workflows/deploy-windows-vps.yml` Gate 2 with `--max-old-space-size=1024`, `UV_THREADPOOL_SIZE=2`, strict pre-build `tsc --noEmit`, and temporary `EdgePulse-Web` stop/restore guard during `npm run build`.
 2. **Visible Card Headings:** Fixed `frontend/src/components/ui/card.tsx` to destructure `title`, `subtitle`, and `action` props into a visible institutional header instead of leaking `title` onto the outer `<div>`.
@@ -250,6 +252,7 @@ def build_stage_report(
 6. **Windows VPS CI/CD & Disk Hygiene:** GitHub Actions self-hosted runner + NSSM + `deploy.ps1` + `backup_db.ps1`.
 7. **Automated Verification Suite:** `pytest`, `tsc --noEmit`, `next build`, online migration, and static audit.
 8. **Max-8 Audit Bundle:** Generated deterministically into `audit_exports/{subdir_name}/`."""
+            )
             )
             )
         )

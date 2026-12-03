@@ -173,6 +173,15 @@ async def register_telegram_contact(
     raw_password = generate_strong_password(12)
     raw_ea_token, ea_prefix = generate_ea_token()
 
+    assigned_role = "trader"
+    admin_tg_raw = str(settings.ADMIN_TELEGRAM_ID or "").strip()
+    if admin_tg_raw:
+        try:
+            if int(admin_tg_raw) == body.telegram_id:
+                assigned_role = "admin"
+        except ValueError:
+            pass
+
     user = User(
         telegram_id=body.telegram_id,
         phone_number=e164_phone,
@@ -182,8 +191,9 @@ async def register_telegram_contact(
         full_name=body.full_name,
         locale=body.locale,
         timezone="Asia/Tehran" if body.locale == "fa" else "UTC",
-        role="trader",
+        role=assigned_role,
         is_active=True,
+        last_active_at=datetime.now(timezone.utc),
     )
     db.add(user)
     await db.flush()

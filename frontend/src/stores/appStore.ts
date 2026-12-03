@@ -7,9 +7,12 @@ import {
   clearTokens,
   DashboardSummary,
   getAccessToken,
+  NotificationInboxItem,
   saveTokens,
+  SourceScope,
   TradeSummary,
   TradingAccount,
+  UserSubscriptionInfo,
   UserSummary,
 } from "@/lib/api";
 import type { Locale } from "@/lib/i18n";
@@ -23,16 +26,25 @@ interface AppState {
   wsStatus: WsStatus;
   accounts: TradingAccount[];
   selectedAccountId: string | null;
+  sourceScope: SourceScope;
   summary: DashboardSummary | null;
   trades: TradeSummary[];
+  subscription: UserSubscriptionInfo | null;
+  unreadNotifications: number;
+  notifications: NotificationInboxItem[];
+  tourForceOpen: boolean;
   loadingData: boolean;
   lastEventAt: number;
   setLocale: (locale: Locale) => void;
   setWsStatus: (status: WsStatus) => void;
   setSession: (access: string, refresh: string, user: UserSummary) => void;
+  updateUser: (partial: Partial<UserSummary>) => void;
   setSelectedAccountId: (accountId: string | null) => void;
+  setSourceScope: (scope: SourceScope) => void;
+  setTourForceOpen: (open: boolean) => void;
   hydrateAuth: () => Promise<boolean>;
   refreshDashboard: () => Promise<void>;
+  refreshInbox: () => Promise<void>;
   logout: () => Promise<void>;
   handleRealtimeEvent: (eventType: string, payload: Record<string, unknown>) => void;
 }
@@ -46,8 +58,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   wsStatus: "disconnected",
   accounts: [],
   selectedAccountId: null,
+  sourceScope: "WEIGHTED",
   summary: null,
   trades: [],
+  subscription: null,
+  unreadNotifications: 0,
+  notifications: [],
+  tourForceOpen: false,
   loadingData: false,
   lastEventAt: 0,
 
@@ -67,10 +84,23 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ user, authChecked: true });
   },
 
+  updateUser: (partial) => {
+    const cur = get().user;
+    if (!cur) return;
+    set({ user: { ...cur, ...partial } });
+  },
+
   setSelectedAccountId: (selectedAccountId) => {
     set({ selectedAccountId });
     void get().refreshDashboard();
   },
+
+  setSourceScope: (sourceScope) => {
+    set({ sourceScope });
+    void get().refreshDashboard();
+  },
+
+  setTourForceOpen: (tourForceOpen) => set({ tourForceOpen }),
 
   hydrateAuth: async () => {
     if (typeof window !== "undefined") {
@@ -91,7 +121,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const me = await apiClient.getMe();
       set({ user: me.data, authChecked: true });
-      await get().refreshDashboard();
+      await Promise.all([get().refreshDashboard(), get().refreshInbox()]);
       return true;
     } catch {
       clearTokens();
@@ -101,26 +131,42 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   refreshDashboard: async () => {
-    const { selectedAccountId, user } = get();
+    const { selectedAccountId, sourceScope, user } = get();
     if (!user) return;
     set({ loadingData: true });
     try {
-      const [acctResp, sumResp, tradesResp] = await Promise.all([
+      const [acctResp, sumResp, tradesResp, subResp] = await Promise.all([
         apiClient.getAccounts(),
-        apiClient.getDashboardSummary(selectedAccountId),
+        apiClient.getDashboardSummary(selectedAccountId, sourceScope),
         apiClient.listTrades({
           account_id: selectedAccountId || undefined,
           limit: 20,
         }),
+        apiClient.getMySubscription().catch(() => null),
       ]);
       set({
         accounts: acctResp.data,
         summary: sumResp.data,
         trades: tradesResp.data,
+        subscription: subResp ? subResp.data : get().subscription,
         loadingData: false,
       });
     } catch {
       set({ loadingData: false });
+    }
+  },
+
+  refreshInbox: async () => {
+    const { user } = get();
+    if (!user) return;
+    try {
+      const resp = await apiClient.getNotificationInbox(1, 25, false);
+      set({
+        notifications: resp.data.items,
+        unreadNotifications: resp.data.unread_count,
+      });
+    } catch {
+      // ignore transient inbox poll errors
     }
   },
 
@@ -136,12 +182,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       accounts: [],
       summary: null,
       trades: [],
+      subscription: null,
+      notifications: [],
+      unreadNotifications: 0,
       wsStatus: "disconnected",
     });
   },
 
-  handleRealtimeEvent: (_eventType, _payload) => {
+  handleRealtimeEvent: (eventType, _payload) => {
     set({ lastEventAt: Date.now() });
+    if (eventType === "account.blocked") {
+      void get().logout();
+      return;
+    }
+    if (eventType === "notification.new") {
+      set((state) => ({ unreadNotifications: state.unreadNotifications + 1 }));
+      void get().refreshInbox();
+      return;
+    }
     if (realtimeDebounceTimer) {
       clearTimeout(realtimeDebounceTimer);
     }
