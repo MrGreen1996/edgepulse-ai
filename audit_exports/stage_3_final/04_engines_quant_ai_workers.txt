@@ -1,0 +1,3518 @@
+===== FILE: backend/app/services/cold_start.py =====
+from __future__ import annotations
+
+import statistics
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.models.ai_gamification import (
+    GamificationQuestBadge,
+    RiskAndPropProfile,
+    TraderDnaProfile,
+)
+from app.models.analytics import DailyReadiness, EconomicEvent
+from app.models.trading import Trade, TradingAccount
+from app.models.user import User
+from app.services.economic_calendar import extract_symbol_currencies
+from app.services.quant_engine import (
+    CLOSED_TRADE_STATUSES,
+    clean_float,
+    compute_backtest_stats,
+    ensure_utc,
+    resolve_trade_r,
+    to_float,
+)
+
+
+STARTER_PLAYBOOKS_BY_STYLE: dict[str, list[dict[str, Any]]] = {
+    "SCALPING": [
+        {
+            "name": "Session Liquidity Sweep",
+            "style_category": "SCALPING",
+            "description": "High-precision stop-run reversal at previous session high/low with <= 15m confirmation.",
+            "preferred_sessions": ["LONDON", "OVERLAP", "NY"],
+        },
+        {
+            "name": "Opening Drive Pullback",
+            "style_category": "SCALPING",
+            "description": "Momentum continuation on first M5 pullback after London/NY killzone expansion.",
+            "preferred_sessions": ["LONDON", "NY"],
+        },
+    ],
+    "DAY_TRADING": [
+        {
+            "name": "HTF Trend Structure Continuation",
+            "style_category": "DAY_TRADING",
+            "description": "Aligned H1/H4 trend pullback into institutional value zone on M15 entry.",
+            "preferred_sessions": ["LONDON", "OVERLAP"],
+        },
+        {
+            "name": "PDH / PDL Break & Retest",
+            "style_category": "DAY_TRADING",
+            "description": "Previous day high/low breakout with clean structural retest and >= 2R target.",
+            "preferred_sessions": ["LONDON", "NY"],
+        },
+    ],
+    "SWING": [
+        {
+            "name": "Weekly / Daily Orderblock Reversal",
+            "style_category": "SWING",
+            "description": "D1 liquidity sweep into H4 structural shift for multi-day 3R+ continuation.",
+            "preferred_sessions": ["LONDON", "NY"],
+        },
+    ],
+}
+
+
+def _derive_quiz_psychology_metrics(answers: dict[str, Any]) -> dict[str, Any]:
+    # Support flexible dict q1..q8 scores (1..5 or strings)
+    numeric_scores: list[float] = []
+    for k, v in answers.items():
+        if k.startswith("q") and isinstance(v, (int, float)) and not isinstance(v, bool):
+            numeric_scores.append(float(v))
+
+    declared_patience = to_float(answers.get("patience_score")) or (
+        statistics.mean(numeric_scores[:3]) * 20.0 if len(numeric_scores) >= 3 else 75.0
+    )
+    declared_stop_disc = to_float(answers.get("stop_discipline_score")) or (
+        statistics.mean(numeric_scores[3:6]) * 20.0 if len(numeric_scores) >= 6 else 85.0
+    )
+    declared_tilt_ctrl = to_float(answers.get("tilt_control_score")) or (
+        statistics.mean(numeric_scores[6:8]) * 20.0 if len(numeric_scores) >= 8 else 80.0
+    )
+    return {
+        "self_reported_patience_pct": round(max(10.0, min(100.0, declared_patience)), 1),
+        "self_reported_stop_discipline_pct": round(max(10.0, min(100.0, declared_stop_disc)), 1),
+        "self_reported_tilt_control_pct": round(max(10.0, min(100.0, declared_tilt_ctrl)), 1),
+    }
+
+
+async def get_or_create_dna_profile(db: AsyncSession, user_id: UUID) -> TraderDnaProfile:
+    dna = (
+        await db.execute(select(TraderDnaProfile).where(TraderDnaProfile.user_id == user_id))
+    ).scalar_one_or_none()
+    if dna is None:
+        dna = TraderDnaProfile(
+            user_id=user_id,
+            calibration_stage=0,
+            total_tracked_trades=0,
+            calibration_progress_pct=Decimal("0.00"),
+            tone_preference="balanced",
+        )
+        db.add(dna)
+        await db.flush()
+    return dna
+
+
+async def submit_onboarding_quiz(
+    db: AsyncSession,
+    user: User,
+    quiz_payload: dict[str, Any],
+) -> dict[str, Any]:
+    dna = await get_or_create_dna_profile(db, user.id)
+    style = str(quiz_payload.get("trading_style") or "DAY_TRADING").strip().upper()
+    declared_risk = float(to_float(quiz_payload.get("declared_max_risk_pct")) or 1.0)
+    declared_risk = max(0.1, min(10.0, declared_risk))
+    psych = _derive_quiz_psychology_metrics(quiz_payload)
+
+    declared_profile = {
+        "trading_style": style,
+        "timeframes": [str(x).upper() for x in (quiz_payload.get("timeframes") or ["M15", "H1"])],
+        "markets": [str(x).upper() for x in (quiz_payload.get("markets") or ["EURUSD", "XAUUSD"])],
+        "declared_max_risk_pct": round(declared_risk, 2),
+        "preferred_sessions": [
+            str(x).upper() for x in (quiz_payload.get("preferred_sessions") or ["LONDON", "NY"])
+        ],
+        "account_type": str(quiz_payload.get("account_type") or "personal").lower(),
+        **psych,
+    }
+
+    if style == "SCALPING" and declared_risk > 1.5:
+        archetype = "Aggressive Momentum Scalper"
+    elif style == "SCALPING":
+        archetype = "Session Liquidity Sniper"
+    elif style == "SWING":
+        archetype = "Patient Macro Swing Strategist"
+    else:
+        archetype = "Structured Intraday Executor"
+
+    dna.onboarding_quiz_answers = quiz_payload
+    dna.declared_profile = declared_profile
+    dna.archetype_label = dna.archetype_label or archetype
+    if quiz_payload.get("tone_preference"):
+        dna.tone_preference = str(quiz_payload["tone_preference"]).lower()[:32]
+    dna.last_recalibrated_at = datetime.now(timezone.utc)
+
+    # Initialize baseline RiskAndPropProfile across user accounts
+    accounts = (
+        await db.execute(select(TradingAccount).where(TradingAccount.user_id == user.id))
+    ).scalars().all()
+    for acc in accounts:
+        rp = (
+            await db.execute(
+                select(RiskAndPropProfile).where(RiskAndPropProfile.account_id == acc.id)
+            )
+        ).scalar_one_or_none()
+        if rp is None:
+            rp = RiskAndPropProfile(
+                account_id=acc.id,
+                daily_loss_limit_pct=Decimal("5.00"),
+                max_total_dd_pct=Decimal("10.00"),
+                max_risk_per_trade_pct=Decimal(str(round(declared_risk, 2))),
+            )
+            db.add(rp)
+        else:
+            rp.max_risk_per_trade_pct = Decimal(str(round(declared_risk, 2)))
+
+    await db.flush()
+    recommendations = STARTER_PLAYBOOKS_BY_STYLE.get(
+        style, STARTER_PLAYBOOKS_BY_STYLE["DAY_TRADING"]
+    )
+    return {
+        "dna_id": str(dna.id),
+        "calibration_stage": dna.calibration_stage,
+        "calibration_progress_pct": float(dna.calibration_progress_pct),
+        "archetype_label": dna.archetype_label,
+        "declared_profile": dna.declared_profile,
+        "starter_playbooks": recommendations,
+    }
+
+
+def _friction_mode_for_stage(stage: int) -> str:
+    if stage <= 0:
+        return "ONBOARDING"
+    if stage == 1:
+        return "HIGH_TOUCH"
+    if stage == 2:
+        return "REALITY_CHECK"
+    return "LOW_FRICTION_ANOMALY_ONLY"
+
+
+async def compute_reality_gap(
+    db: AsyncSession,
+    user_id: UUID,
+) -> dict[str, Any]:
+    dna = await get_or_create_dna_profile(db, user_id)
+    stmt = (
+        select(Trade)
+        .options(selectinload(Trade.interventions), selectinload(Trade.journal_entry))
+        .where(Trade.user_id == user_id, Trade.status.in_(list(CLOSED_TRADE_STATUSES)))
+        .order_by(Trade.close_time.asc().nulls_last(), Trade.open_time.asc().nulls_last())
+    )
+    closed_trades = list((await db.execute(stmt)).scalars().all())
+
+    accounts = (
+        await db.execute(select(TradingAccount).where(TradingAccount.user_id == user_id))
+    ).scalars().all()
+    avg_balance = (
+        sum(float(a.current_balance or a.initial_balance or 10000.0) for a in accounts)
+        / max(1, len(accounts))
+        if accounts
+        else 10000.0
+    )
+
+    declared = dna.declared_profile or {
+        "declared_max_risk_pct": 1.0,
+        "self_reported_patience_pct": 80.0,
+        "self_reported_stop_discipline_pct": 85.0,
+        "self_reported_tilt_control_pct": 80.0,
+    }
+    declared_risk = float(to_float(declared.get("declared_max_risk_pct")) or 1.0)
+
+    bt = compute_backtest_stats(closed_trades, starting_balance=avg_balance)
+    total = len(closed_trades)
+
+    risk_pcts: list[float] = []
+    sl_widened_trades = 0
+    early_exit_trades = 0
+    revenge_trades = 0
+    discipline_scores: list[float] = []
+    prev_loss_close: datetime | None = None
+
+    for tr in closed_trades:
+        rp = to_float(tr.risk_percent)
+        if rp is None and tr.risk_amount_usd and avg_balance > 0:
+            rp = (float(tr.risk_amount_usd) / avg_balance) * 100.0
+        if rp is not None and rp > 0:
+            risk_pcts.append(rp)
+
+        ivs = list(tr.interventions or [])
+        if any(iv.intervention_type == "SL_WIDENED" for iv in ivs):
+            sl_widened_trades += 1
+
+        rr = resolve_trade_r(tr)
+        mfe_r = to_float(tr.rr_max_potential)
+        if (
+            rr is not None
+            and rr > 0
+            and mfe_r is not None
+            and mfe_r >= 1.0
+            and rr < mfe_r * 0.65
+        ) or any(iv.intervention_type in {"MANUAL_EARLY_EXIT", "EARLY_BE"} for iv in ivs):
+            if rr is not None and rr > 0:
+                early_exit_trades += 1
+
+        open_dt = ensure_utc(tr.open_time)
+        close_dt = ensure_utc(tr.close_time) or open_dt
+        if prev_loss_close is not None and open_dt is not None:
+            if 0 <= (open_dt - prev_loss_close).total_seconds() < 300:
+                revenge_trades += 1
+
+        pnl = to_float(tr.net_pnl) or 0.0
+        if (rr is not None and rr < 0) or (rr is None and pnl < 0):
+            if close_dt is not None:
+                prev_loss_close = close_dt
+
+        if tr.discipline_score is not None:
+            discipline_scores.append(float(tr.discipline_score))
+
+    actual_avg_risk = statistics.mean(risk_pcts) if risk_pcts else declared_risk
+    actual_max_risk = max(risk_pcts) if risk_pcts else declared_risk
+    sl_widened_rate = (sl_widened_trades / total * 100.0) if total > 0 else 0.0
+    win_total = max(1, bt["win_count"])
+    early_exit_rate = (early_exit_trades / win_total * 100.0) if bt["win_count"] > 0 else 0.0
+    revenge_rate = (revenge_trades / total * 100.0) if total > 0 else 0.0
+    avg_disc = statistics.mean(discipline_scores) if discipline_scores else None
+
+    observed_profile = {
+        "closed_trades_analyzed": total,
+        "actual_avg_risk_pct": clean_float(actual_avg_risk, 2),
+        "max_risk_pct_observed": clean_float(actual_max_risk, 2),
+        "sl_widened_rate_pct": clean_float(sl_widened_rate, 2),
+        "early_exit_rate_pct": clean_float(early_exit_rate, 2),
+        "revenge_reentry_rate_pct": clean_float(revenge_rate, 2),
+        "disposition_ratio": bt["disposition_ratio"],
+        "win_rate_pct": bt["win_rate_pct"],
+        "expectancy_r": bt["expectancy_r"],
+        "avg_discipline_score": clean_float(avg_disc, 1),
+    }
+
+    gaps: list[dict[str, Any]] = []
+    if actual_avg_risk > declared_risk * 1.2:
+        gaps.append(
+            {
+                "metric": "risk_per_trade",
+                "severity": "HIGH" if actual_avg_risk > declared_risk * 1.5 else "MEDIUM",
+                "declared_value": f"{declared_risk:.2f}%",
+                "observed_value": f"{actual_avg_risk:.2f}%",
+                "message_fa": f"شما ریسک مجاز را {declared_risk:.2f}٪ اعلام کردید، اما میانگین ریسک واقعی شما {actual_avg_risk:.2f}٪ است.",
+                "message_en": f"You declared {declared_risk:.2f}% max risk, but live telemetry averages {actual_avg_risk:.2f}% per trade.",
+            }
+        )
+    if sl_widened_rate >= 10.0:
+        gaps.append(
+            {
+                "metric": "stop_discipline",
+                "severity": "HIGH" if sl_widened_rate >= 25.0 else "MEDIUM",
+                "declared_value": f"{declared.get('self_reported_stop_discipline_pct', 85)}%",
+                "observed_value": f"{sl_widened_rate:.1f}% SL widened",
+                "message_fa": f"در {sl_widened_rate:.1f}٪ معاملات استاپ‌لاس خود را بزرگ کرده‌اید (نقض دیسیپلین پلن).",
+                "message_en": f"Stop-loss was widened in {sl_widened_rate:.1f}% of executed trades.",
+            }
+        )
+    if early_exit_rate >= 40.0 or (bt["disposition_ratio"] is not None and bt["disposition_ratio"] > 1.5):
+        gaps.append(
+            {
+                "metric": "patience_and_holding",
+                "severity": "MEDIUM",
+                "declared_value": f"{declared.get('self_reported_patience_pct', 80)}%",
+                "observed_value": f"{early_exit_rate:.1f}% early exits",
+                "message_fa": f"خروج زودهنگام از ترس در {early_exit_rate:.1f}٪ برنده‌ها ثبت شده است (نسبت دیسپوزیشن: {bt['disposition_ratio'] or '-'}x).",
+                "message_en": f"Early fear-based exits occurred on {early_exit_rate:.1f}% of winning trades (disposition ratio: {bt['disposition_ratio'] or '-'}x).",
+            }
+        )
+    if revenge_rate >= 10.0:
+        gaps.append(
+            {
+                "metric": "tilt_control",
+                "severity": "HIGH",
+                "declared_value": f"{declared.get('self_reported_tilt_control_pct', 80)}%",
+                "observed_value": f"{revenge_rate:.1f}% <5m re-entries",
+                "message_fa": f"در {revenge_rate:.1f}٪ معاملات، کمتر از ۵ دقیقه پس از استاپ دوباره وارد بازار شده‌اید.",
+                "message_en": f"{revenge_rate:.1f}% of entries happened under 5 minutes after a stop-out.",
+            }
+        )
+
+    if total >= 30 and not gaps:
+        calibrated_archetype = "Institutional Disciplined Executor"
+    elif sl_widened_rate >= 25 or revenge_rate >= 15:
+        calibrated_archetype = "High-Adrenaline Impulse Trader"
+    elif early_exit_rate >= 50:
+        calibrated_archetype = "Risk-Averse Early Profit Taker"
+    else:
+        calibrated_archetype = dna.archetype_label or "Calibrating Edge Trader"
+
+    report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "total_trades_analyzed": total,
+        "reality_gap_count": len(gaps),
+        "gaps": gaps,
+        "summary_fa": (
+            f"آینه حقیقت ({total} معامله): {len(gaps)} شکاف میان خوداظهاری و عملکرد واقعی شناسایی شد."
+            if gaps
+            else f"آینه حقیقت ({total} معامله): رفتار اجرایی شما با پروفایل خوداظهاری هم‌راستاست."
+        ),
+        "summary_en": (
+            f"Reality Mirror ({total} trades): {len(gaps)} measurable behavioral discrepancy(ies) detected."
+            if gaps
+            else f"Reality Mirror ({total} trades): execution telemetry aligns cleanly with your declared DNA."
+        ),
+    }
+
+    dna.observed_profile = observed_profile
+    dna.reality_gap_report = report
+    if total >= 30:
+        dna.archetype_label = calibrated_archetype
+    dna.last_recalibrated_at = datetime.now(timezone.utc)
+    await db.flush()
+    return report
+
+
+async def refresh_dna_calibration_stage(db: AsyncSession, user_id: UUID) -> dict[str, Any]:
+    dna = await get_or_create_dna_profile(db, user_id)
+    closed_count = int(
+        (
+            await db.execute(
+                select(func.count(Trade.id)).where(
+                    Trade.user_id == user_id,
+                    Trade.status.in_(list(CLOSED_TRADE_STATUSES)),
+                )
+            )
+        ).scalar()
+        or 0
+    )
+
+    dna.total_tracked_trades = closed_count
+    if closed_count >= 100:
+        dna.calibration_stage = 3
+        dna.calibration_progress_pct = Decimal("100.00")
+    elif closed_count >= 30:
+        dna.calibration_stage = 2
+        pct = min(100.0, 30.0 + ((closed_count - 30) / 70.0) * 70.0)
+        dna.calibration_progress_pct = Decimal(str(round(pct, 2)))
+    elif closed_count >= 1:
+        dna.calibration_stage = 1
+        pct = min(30.0, (closed_count / 30.0) * 30.0)
+        dna.calibration_progress_pct = Decimal(str(round(pct, 2)))
+    else:
+        dna.calibration_stage = 0
+        dna.calibration_progress_pct = Decimal("0.00")
+
+    dna.last_recalibrated_at = datetime.now(timezone.utc)
+    if dna.calibration_stage >= 2:
+        await compute_reality_gap(db, user_id)
+    else:
+        await db.flush()
+
+    return {
+        "calibration_stage": dna.calibration_stage,
+        "total_tracked_trades": dna.total_tracked_trades,
+        "calibration_progress_pct": float(dna.calibration_progress_pct),
+        "friction_mode": _friction_mode_for_stage(dna.calibration_stage),
+        "archetype_label": dna.archetype_label,
+        "declared_profile": dna.declared_profile,
+        "observed_profile": dna.observed_profile,
+        "reality_gap_report": dna.reality_gap_report,
+        "tone_preference": dna.tone_preference,
+    }
+
+
+def should_suppress_repetitive_prompts(
+    dna: TraderDnaProfile | None,
+    discipline_score: int | None,
+    tilt_score: int = 0,
+    has_bad_intervention: bool = False,
+) -> bool:
+    if dna is None or dna.calibration_stage < 3:
+        return False
+    is_clean = (
+        (discipline_score is None or discipline_score >= 80)
+        and tilt_score < 50
+        and not has_bad_intervention
+    )
+    return is_clean
+
+
+async def upsert_daily_readiness(
+    db: AsyncSession,
+    user_id: UUID,
+    sleep_score: int,
+    stress_score: int,
+    focus_score: int,
+    notes: str | None = None,
+    checked_in_via: str = "WEB",
+) -> dict[str, Any]:
+    today = datetime.now(timezone.utc).date()
+    readiness_index = int(
+        round((sleep_score * 0.35 + (11 - stress_score) * 0.30 + focus_score * 0.35) * 10)
+    )
+    readiness_index = max(0, min(100, readiness_index))
+
+    active_quest = (
+        await db.execute(
+            select(GamificationQuestBadge)
+            .where(
+                GamificationQuestBadge.user_id == user_id,
+                GamificationQuestBadge.item_type == "QUEST",
+                GamificationQuestBadge.status == "ACTIVE",
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    if readiness_index < 55:
+        focus_rule = "Readiness below 55%: reduce size to 0.5x and execute A+ setups only."
+    elif active_quest is not None:
+        focus_rule = f"Active Quest: {active_quest.title} ({active_quest.progress_current}/{active_quest.progress_target})"
+    else:
+        focus_rule = "Zero SL widening, honor hard daily loss limit, and respect news blackout."
+
+    row_values = {
+        "user_id": user_id,
+        "trade_date": today,
+        "sleep_score": sleep_score,
+        "stress_score": stress_score,
+        "focus_score": focus_score,
+        "readiness_index": readiness_index,
+        "daily_focus_rule": focus_rule,
+        "notes": notes,
+        "checked_in_via": checked_in_via.upper()[:24],
+    }
+
+    existing = (
+        await db.execute(
+            select(DailyReadiness).where(
+                DailyReadiness.user_id == user_id,
+                DailyReadiness.trade_date == today,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        existing = DailyReadiness(**row_values)
+        db.add(existing)
+    else:
+        for k, v in row_values.items():
+            if k not in {"user_id", "trade_date"}:
+                setattr(existing, k, v)
+    await db.flush()
+    return await get_today_readiness(db, user_id)
+
+
+async def get_today_readiness(db: AsyncSession, user_id: UUID) -> dict[str, Any]:
+    today = datetime.now(timezone.utc).date()
+    row = (
+        await db.execute(
+            select(DailyReadiness).where(
+                DailyReadiness.user_id == user_id,
+                DailyReadiness.trade_date == today,
+            )
+        )
+    ).scalar_one_or_none()
+
+    active_quests = (
+        await db.execute(
+            select(GamificationQuestBadge).where(
+                GamificationQuestBadge.user_id == user_id,
+                GamificationQuestBadge.item_type == "QUEST",
+                GamificationQuestBadge.status == "ACTIVE",
+            )
+        )
+    ).scalars().all()
+
+    symbols = (
+        await db.execute(
+            select(Trade.symbol).where(Trade.user_id == user_id).distinct().limit(20)
+        )
+    ).scalars().all()
+    currencies: set[str] = {"USD", "EUR"}
+    for s in symbols:
+        currencies.update(extract_symbol_currencies(s))
+
+    now = datetime.now(timezone.utc)
+    day_end = now + timedelta(hours=24)
+    events = (
+        await db.execute(
+            select(EconomicEvent)
+            .where(
+                EconomicEvent.currency.in_(sorted(currencies)),
+                EconomicEvent.impact.in_(["HIGH", "MEDIUM"]),
+                EconomicEvent.event_time >= now - timedelta(minutes=30),
+                EconomicEvent.event_time <= day_end,
+            )
+            .order_by(EconomicEvent.event_time.asc())
+            .limit(15)
+        )
+    ).scalars().all()
+
+    return {
+        "trade_date": today.isoformat(),
+        "checked_in": row is not None,
+        "sleep_score": row.sleep_score if row else None,
+        "stress_score": row.stress_score if row else None,
+        "focus_score": row.focus_score if row else None,
+        "readiness_index": row.readiness_index if row else None,
+        "daily_focus_rule": row.daily_focus_rule if row else (
+            f"Active Quest: {active_quests[0].title}" if active_quests else "Complete 30s pre-market check-in before trading."
+        ),
+        "notes": row.notes if row else None,
+        "checked_in_via": row.checked_in_via if row else None,
+        "active_quests": [
+            {
+                "id": str(q.id),
+                "code": q.code,
+                "title": q.title,
+                "progress_current": q.progress_current,
+                "progress_target": q.progress_target,
+                "xp_reward": q.xp_reward,
+            }
+            for q in active_quests
+        ],
+        "upcoming_news": [
+            {
+                "id": str(ev.id),
+                "event_time": ensure_utc(ev.event_time).isoformat() if ev.event_time else None,
+                "currency": ev.currency,
+                "impact": ev.impact,
+                "title": ev.title,
+            }
+            for ev in events
+        ],
+    }
+
+===== FILE: backend/app/services/gamification.py =====
+from __future__ import annotations
+
+import statistics
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.models.ai_gamification import (
+    GamificationProfile,
+    GamificationQuestBadge,
+    RiskAndPropProfile,
+)
+from app.models.trading import Trade, TradeIntervention, TradeJournalEntry, TradingAccount
+from app.models.user import User
+from app.services.quant_engine import (
+    CLOSED_TRADE_STATUSES,
+    clean_float,
+    ensure_utc,
+    resolve_trade_r,
+    to_float,
+)
+
+
+def compute_level_rank(xp: int) -> str:
+    if xp >= 5000:
+        return "Institutional"
+    if xp >= 2500:
+        return "Quant"
+    if xp >= 1000:
+        return "Disciplined"
+    if xp >= 300:
+        return "Apprentice"
+    return "Rookie"
+
+
+def compute_league_tier(xp: int) -> str:
+    if xp >= 5000:
+        return "Obsidian"
+    if xp >= 2500:
+        return "Diamond"
+    if xp >= 1000:
+        return "Gold"
+    if xp >= 300:
+        return "Silver"
+    return "Bronze"
+
+
+def _is_within_allowed_hours(
+    open_time: datetime | None,
+    allowed_cfg: dict[str, Any] | None,
+) -> bool:
+    if not open_time or not allowed_cfg:
+        return True
+    utc_dt = ensure_utc(open_time)
+    if utc_dt is None:
+        return True
+    start_h = allowed_cfg.get("start_hour")
+    end_h = allowed_cfg.get("end_hour")
+    if start_h is None or end_h is None:
+        return True
+    try:
+        sh = int(start_h)
+        eh = int(end_h)
+    except (TypeError, ValueError):
+        return True
+    hr = utc_dt.hour
+    if sh <= eh:
+        return sh <= hr < eh
+    return hr >= sh or hr < eh
+
+
+def compute_trade_discipline_score(
+    trade: Trade,
+    journal: TradeJournalEntry | None,
+    interventions: list[TradeIntervention],
+    risk_profile: RiskAndPropProfile | None,
+    account_balance: float,
+    prev_loss_close_time: datetime | None,
+    in_news_blackout: bool = False,
+) -> dict[str, Any]:
+    """5-component process-only score (0..100). NEVER rewards USD PnL."""
+    max_risk = float(risk_profile.max_risk_per_trade_pct) if risk_profile else 1.0
+    if max_risk <= 0:
+        max_risk = 1.0
+
+    has_initial_sl = trade.initial_sl is not None and trade.initial_sl > 0
+    obs_risk_pct = to_float(trade.risk_percent)
+    if obs_risk_pct is None and trade.risk_amount_usd and account_balance > 0:
+        obs_risk_pct = (float(trade.risk_amount_usd) / account_balance) * 100.0
+    if obs_risk_pct is None and has_initial_sl and trade.actual_entry_price is not None:
+        # Rough fallback if EA didn't send risk_percent yet: assume standard within plan when SL set
+        obs_risk_pct = max_risk * 0.9
+
+    severe_risk_violation = bool(
+        not has_initial_sl or (obs_risk_pct is not None and obs_risk_pct > (1.5 * max_risk))
+    )
+    if severe_risk_violation:
+        c1_risk_sl = 0
+    elif obs_risk_pct is not None and obs_risk_pct > max_risk:
+        c1_risk_sl = 12
+    else:
+        c1_risk_sl = 25
+
+    sl_widened_count = sum(1 for iv in interventions if iv.intervention_type == "SL_WIDENED")
+    has_bad_intervention = sl_widened_count > 0
+    emotions = (
+        {str(e).upper() for e in (journal.emotion_before or []) + (journal.emotion_during or [])}
+        if journal
+        else set()
+    )
+    early_emotional_exit = any(
+        iv.intervention_type == "MANUAL_EARLY_EXIT" for iv in interventions
+    ) and bool(emotions & {"FEAR", "GREED", "TILT", "REVENGE"})
+
+    c2_plan = 25
+    if sl_widened_count > 0:
+        c2_plan -= 20
+    if early_emotional_exit:
+        c2_plan -= 10
+    c2_plan = max(0, c2_plan)
+
+    open_dt = ensure_utc(trade.open_time)
+    allowed_hours_ok = _is_within_allowed_hours(
+        open_dt, risk_profile.allowed_trading_hours if risk_profile else None
+    )
+    revenge_reentry = False
+    if prev_loss_close_time is not None and open_dt is not None:
+        gap = (open_dt - ensure_utc(prev_loss_close_time)).total_seconds()
+        if 0 <= gap < 300:
+            revenge_reentry = True
+
+    c3_timing = 20
+    if not allowed_hours_ok:
+        c3_timing -= 6
+    if in_news_blackout:
+        c3_timing -= 8
+    if revenge_reentry:
+        c3_timing -= 12
+    c3_timing = max(0, c3_timing)
+
+    c4_journal = 15 if (journal is not None and journal.is_completed) else 0
+
+    grade_points_map = {"A+": 15.0, "A": 12.0, "B": 8.0, "C": 3.0}
+    grade_pts = grade_points_map.get(journal.setup_grade or "", 0.0) if journal else 0.0
+    vision_score = (
+        to_float((journal.ai_vision_audit or {}).get("alignment_score"))
+        if (journal and isinstance(journal.ai_vision_audit, dict))
+        else None
+    )
+    if journal and journal.setup_grade and vision_score is not None:
+        c5_playbook = int(round((grade_pts + (vision_score / 100.0) * 15.0) / 2.0))
+    elif journal and journal.setup_grade:
+        c5_playbook = int(round(grade_pts))
+    elif vision_score is not None:
+        c5_playbook = int(round((vision_score / 100.0) * 15.0))
+    else:
+        c5_playbook = 0
+    c5_playbook = max(0, min(15, c5_playbook))
+
+    total_score = max(0, min(100, c1_risk_sl + c2_plan + c3_timing + c4_journal + c5_playbook))
+    severe_violation = bool(severe_risk_violation or sl_widened_count > 0 or revenge_reentry)
+
+    if total_score < 50 or severe_violation:
+        target_xp = -25
+    elif total_score >= 85:
+        target_xp = 50
+    elif total_score >= 65:
+        target_xp = 25
+    else:
+        target_xp = 0
+
+    return {
+        "discipline_score": total_score,
+        "target_xp_delta": target_xp,
+        "severe_violation": severe_violation,
+        "has_bad_intervention": has_bad_intervention,
+        "revenge_reentry": revenge_reentry,
+        "components": {
+            "risk_and_sl": c1_risk_sl,
+            "plan_adherence": c2_plan,
+            "timing_news_tilt": c3_timing,
+            "journal_completion": c4_journal,
+            "playbook_and_vision": c5_playbook,
+        },
+    }
+
+
+async def _award_badge_once(
+    db: AsyncSession,
+    user_id: UUID,
+    code: str,
+    title: str,
+    description: str,
+    xp_reward: int,
+) -> bool:
+    exists = (
+        await db.execute(
+            select(GamificationQuestBadge.id).where(
+                GamificationQuestBadge.user_id == user_id,
+                GamificationQuestBadge.item_type == "BADGE",
+                GamificationQuestBadge.code == code,
+            )
+        )
+    ).scalar_one_or_none()
+    if exists is not None:
+        return False
+    badge = GamificationQuestBadge(
+        user_id=user_id,
+        item_type="BADGE",
+        code=code,
+        title=title,
+        description=description,
+        progress_current=1,
+        progress_target=1,
+        status="EARNED",
+        xp_reward=xp_reward,
+        earned_at=datetime.now(timezone.utc),
+    )
+    db.add(badge)
+    return True
+
+
+async def evaluate_and_apply_trade_gamification(
+    db: AsyncSession,
+    trade_id: UUID,
+) -> dict[str, Any] | None:
+    stmt = (
+        select(Trade)
+        .options(selectinload(Trade.journal_entry), selectinload(Trade.interventions))
+        .where(Trade.id == trade_id)
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+    if trade is None:
+        return None
+
+    acc = await db.get(TradingAccount, trade.account_id)
+    risk_profile = (
+        await db.execute(
+            select(RiskAndPropProfile).where(RiskAndPropProfile.account_id == trade.account_id)
+        )
+    ).scalar_one_or_none()
+
+    prev_loss_stmt = (
+        select(Trade.close_time)
+        .where(
+            Trade.account_id == trade.account_id,
+            Trade.id != trade.id,
+            Trade.status.in_(list(CLOSED_TRADE_STATUSES)),
+            Trade.net_pnl < 0,
+            Trade.close_time.is_not(None),
+        )
+        .order_by(Trade.close_time.desc())
+        .limit(1)
+    )
+    if trade.open_time is not None:
+        prev_loss_stmt = prev_loss_stmt.where(Trade.close_time <= trade.open_time)
+    prev_loss = (await db.execute(prev_loss_stmt)).scalar_one_or_none()
+
+    in_news_blackout = False
+    if isinstance(trade.news_proximity, dict) and risk_profile is not None:
+        abs_min = to_float(trade.news_proximity.get("abs_minutes_to_event"))
+        if (
+            abs_min is not None
+            and trade.news_proximity.get("nearest_event_impact") == "HIGH"
+            and abs_min <= float(risk_profile.news_restriction_mins)
+        ):
+            in_news_blackout = True
+
+    bal = float(acc.current_balance or acc.initial_balance or 10000.0) if acc else 10000.0
+    result = compute_trade_discipline_score(
+        trade=trade,
+        journal=trade.journal_entry,
+        interventions=list(trade.interventions or []),
+        risk_profile=risk_profile,
+        account_balance=bal,
+        prev_loss_close_time=prev_loss,
+        in_news_blackout=in_news_blackout,
+    )
+
+    is_first_scoring = trade.discipline_score is None
+    trade.discipline_score = result["discipline_score"]
+
+    profile = (
+        await db.execute(
+            select(GamificationProfile).where(GamificationProfile.user_id == trade.user_id)
+        )
+    ).scalar_one_or_none()
+    if profile is None:
+        profile = GamificationProfile(user_id=trade.user_id)
+        db.add(profile)
+        await db.flush()
+
+    prev_xp_awarded = int(trade.xp_awarded or 0)
+    target_xp = int(result["target_xp_delta"])
+    xp_diff = target_xp - prev_xp_awarded
+    if xp_diff != 0:
+        profile.total_xp = max(0, int(profile.total_xp or 0) + xp_diff)
+        trade.xp_awarded = target_xp
+
+    if is_first_scoring or xp_diff < 0 or (prev_xp_awarded < 50 <= target_xp):
+        if result["target_xp_delta"] < 0 or result["severe_violation"]:
+            profile.current_discipline_streak = 0
+        elif result["discipline_score"] >= 85:
+            profile.current_discipline_streak = int(profile.current_discipline_streak or 0) + 1
+            profile.longest_discipline_streak = max(
+                int(profile.longest_discipline_streak or 0),
+                profile.current_discipline_streak,
+            )
+
+    profile.level_rank = compute_level_rank(profile.total_xp)
+    profile.league_tier = compute_league_tier(profile.total_xp)
+
+    # Update Journal streak & Quest / Badge milestones across closed trades
+    if trade.status in CLOSED_TRADE_STATUSES:
+        recent_closed = list(
+            (
+                await db.execute(
+                    select(Trade)
+                    .options(selectinload(Trade.journal_entry), selectinload(Trade.interventions))
+                    .where(
+                        Trade.user_id == trade.user_id,
+                        Trade.status.in_(list(CLOSED_TRADE_STATUSES)),
+                    )
+                    .order_by(Trade.close_time.desc().nulls_last(), Trade.open_time.desc().nulls_last())
+                    .limit(15)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        # Current journal streak
+        j_streak = 0
+        for rc in recent_closed:
+            if rc.journal_entry and rc.journal_entry.is_completed:
+                j_streak += 1
+            else:
+                break
+        profile.current_journal_streak = j_streak
+
+        # Skill badges
+        if j_streak >= 7:
+            await _award_badge_once(
+                db, trade.user_id, "JOURNAL_MASTER", "Journal Master", "7 consecutive fully journaled trades.", 100
+            )
+
+        last_10 = recent_closed[:10]
+        if len(last_10) == 10:
+            effs = [to_float(t.entry_efficiency_pct) for t in last_10]
+            if all(e is not None for e in effs) and statistics.mean([float(e) for e in effs]) >= 85.0:
+                await _award_badge_once(
+                    db, trade.user_id, "SNIPER", "Sniper Entry", "Average entry efficiency >= 85% over 10 trades.", 150
+                )
+            if all(len(t.interventions or []) == 0 for t in last_10):
+                await _award_badge_once(
+                    db,
+                    trade.user_id,
+                    "SET_AND_FORGET_PRO",
+                    "Set & Forget Pro",
+                    "10 consecutive trades with zero manual interventions.",
+                    150,
+                )
+
+        last_3 = recent_closed[:3]
+        if len(last_3) == 3:
+            all_losses = all(
+                ((to_float(t.net_pnl) or 0.0) < 0.0) for t in last_3
+            )
+            all_disciplined = all((t.discipline_score or 0) >= 80 for t in last_3)
+            vols = [float(t.volume_lots) for t in last_3 if t.volume_lots]
+            no_vol_spike = len(vols) < 2 or max(vols) <= (statistics.mean(vols) * 1.2)
+            if all_losses and all_disciplined and no_vol_spike:
+                await _award_badge_once(
+                    db,
+                    trade.user_id,
+                    "IRON_NERVES",
+                    "Iron Nerves",
+                    "3 consecutive losses handled with >= 80 discipline score and zero revenge sizing.",
+                    120,
+                )
+
+        # Progress active quests
+        active_quests = (
+            await db.execute(
+                select(GamificationQuestBadge).where(
+                    GamificationQuestBadge.user_id == trade.user_id,
+                    GamificationQuestBadge.item_type == "QUEST",
+                    GamificationQuestBadge.status == "ACTIVE",
+                )
+            )
+        ).scalars().all()
+        for q in active_quests:
+            ctype = str((q.criteria_json or {}).get("criteria_type") or q.code).upper()
+            progressed = False
+            reset = False
+            if ctype in {"NO_SL_TP_MODIFY", "SET_AND_FORGET"}:
+                if len(trade.interventions or []) == 0:
+                    progressed = True
+                else:
+                    reset = True
+            elif ctype in {"COOLDOWN_AFTER_LOSS_20M", "NO_REVENGE"}:
+                if not result["revenge_reentry"]:
+                    progressed = True
+                else:
+                    reset = True
+            elif ctype == "COMPLETE_JOURNAL_STREAK":
+                if trade.journal_entry and trade.journal_entry.is_completed:
+                    progressed = True
+                else:
+                    reset = True
+            elif ctype == "ZERO_RISK_VIOLATIONS":
+                if not result["severe_violation"]:
+                    progressed = True
+                else:
+                    reset = True
+
+            if reset:
+                q.progress_current = 0
+            elif progressed and is_first_scoring:
+                q.progress_current = int(q.progress_current or 0) + 1
+                if q.progress_current >= q.progress_target:
+                    q.status = "EARNED"
+                    q.earned_at = datetime.now(timezone.utc)
+                    profile.total_xp = int(profile.total_xp or 0) + int(q.xp_reward or 50)
+                    profile.level_rank = compute_level_rank(profile.total_xp)
+                    profile.league_tier = compute_league_tier(profile.total_xp)
+
+    await db.flush()
+    return {
+        **result,
+        "total_xp": profile.total_xp,
+        "level_rank": profile.level_rank,
+        "league_tier": profile.league_tier,
+        "current_discipline_streak": profile.current_discipline_streak,
+        "current_journal_streak": profile.current_journal_streak,
+    }
+
+
+async def get_anonymous_leaderboard(
+    db: AsyncSession,
+    current_user_id: UUID,
+    limit: int = 25,
+) -> list[dict[str, Any]]:
+    profiles = (
+        await db.execute(
+            select(GamificationProfile, User)
+            .join(User, GamificationProfile.user_id == User.id)
+        )
+    ).all()
+
+    rows: list[dict[str, Any]] = []
+    for gp, usr in profiles:
+        closed_trades = (
+            await db.execute(
+                select(Trade)
+                .where(
+                    Trade.user_id == usr.id,
+                    Trade.status.in_(list(CLOSED_TRADE_STATUSES)),
+                )
+            )
+        ).scalars().all()
+        disc_vals = [float(t.discipline_score) for t in closed_trades if t.discipline_score is not None]
+        avg_disc = round(statistics.mean(disc_vals), 1) if disc_vals else 0.0
+        total_r = round(
+            sum(r for r in (resolve_trade_r(t) for t in closed_trades) if r is not None), 2
+        )
+        handle = (
+            usr.username
+            if usr.id == current_user_id
+            else f"{usr.username[:3]}***{str(usr.id)[:3]}"
+        )
+        rows.append(
+            {
+                "handle": handle,
+                "is_self": usr.id == current_user_id,
+                "level_rank": gp.level_rank,
+                "league_tier": gp.league_tier,
+                "avg_discipline_score": avg_disc,
+                "total_xp": gp.total_xp,
+                "total_r": total_r,
+                "discipline_streak": gp.current_discipline_streak,
+            }
+        )
+
+    rows.sort(
+        key=lambda r: (r["avg_discipline_score"], r["total_xp"], r["total_r"]),
+        reverse=True,
+    )
+    for idx, r in enumerate(rows[:limit], start=1):
+        r["rank"] = idx
+    return rows[:limit]
+
+===== FILE: backend/app/services/gemini_ai.py =====
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal
+from uuid import UUID
+
+import httpx
+from fastapi import status
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.core.config import Settings, get_settings
+from app.core.redis import RedisManager
+from app.core.responses import AppError
+from app.models.ai_gamification import (
+    AiInteractionAndDebrief,
+    GamificationProfile,
+    GamificationQuestBadge,
+    RiskAndPropProfile,
+)
+from app.models.analytics import Playbook
+from app.models.trading import PendingNearMiss, PostExitAnalysis, Trade, TradeJournalEntry, TradingAccount
+from app.models.user import User
+from app.services.cold_start import refresh_dna_calibration_stage
+from app.services.economic_calendar import evaluate_trade_news_proximity
+from app.services.gamification import evaluate_and_apply_trade_gamification
+from app.services.quant_engine import (
+    CLOSED_TRADE_STATUSES,
+    clean_float,
+    compute_backtest_stats,
+    compute_mfe_mae_analytics,
+    ensure_utc,
+    resolve_trade_r,
+    to_float,
+)
+from app.services.risk_prop_guardian import evaluate_account_risk_and_tilt
+from app.services.storage import SupabaseStorageClient, storage_client
+from app.services.what_if_engine import simulate_what_if
+
+logger = logging.getLogger(__name__)
+
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+
+
+class VoiceJournalExtraction(BaseModel):
+    transcript: str = ""
+    setup_name: str | None = None
+    htf_bias: Literal["BULLISH", "BEARISH", "NEUTRAL"] | None = None
+    confidence_pct: int | None = Field(default=None, ge=0, le=100)
+    emotion_before: list[str] = Field(default_factory=list)
+    emotion_during: list[str] = Field(default_factory=list)
+    emotion_after: list[str] = Field(default_factory=list)
+    sl_reason: str | None = None
+    tp_reason: str | None = None
+    error_category: Literal["NONE", "SYSTEMIC_STOP", "HUMAN_ERROR"] = "NONE"
+    error_tags: list[str] = Field(default_factory=list)
+    notes_text: str | None = None
+
+
+class VisionAuditOutput(BaseModel):
+    alignment_score: int = Field(..., ge=0, le=100)
+    verdict: Literal["ALIGNED", "PARTIAL", "CONTRADICTS"]
+    visual_observations: list[str] = Field(default_factory=list)
+    rule_violations: list[str] = Field(default_factory=list)
+    coaching_note_fa: str = ""
+    coaching_note_en: str = ""
+
+
+class FlightCheckOutput(BaseModel):
+    verdict: Literal["GREEN", "YELLOW", "RED"]
+    readiness_score: int = Field(..., ge=0, le=100)
+    risk_check_ok: bool = True
+    news_check_ok: bool = True
+    playbook_check_ok: bool = True
+    warnings: list[str] = Field(default_factory=list)
+    summary_fa: str = ""
+    summary_en: str = ""
+
+
+class DebriefQuestSuggestion(BaseModel):
+    code: str
+    title_fa: str
+    title_en: str
+    criteria_type: str = "NO_SL_TP_MODIFY"
+    target_count: int = Field(default=5, ge=1, le=30)
+    xp_reward: int = Field(default=100, ge=25, le=500)
+
+
+class DebriefOutput(BaseModel):
+    period_type: str = "WEEKLY"
+    biggest_strength_fa: str = ""
+    biggest_strength_en: str = ""
+    biggest_leak_title: str = ""
+    biggest_leak_usd: float = 0.0
+    biggest_leak_r: float = 0.0
+    prescription_rules: list[str] = Field(default_factory=list)
+    suggested_quest: DebriefQuestSuggestion
+
+
+def _extract_json_block(raw_text: str) -> dict[str, Any]:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.S).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.S)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+    return {}
+
+
+class GeminiService:
+    """Zero-bloat async httpx REST client for Google Gemini 2.5 Flash & Pro."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        storage: SupabaseStorageClient | None = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.http_client = http_client
+        self.storage = storage or storage_client
+
+    async def _post_generate_content(
+        self,
+        model: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        api_key = (self.settings.GEMINI_API_KEY or "").strip()
+        if not api_key and self.http_client is None:
+            raise AppError(
+                code="GEMINI_NOT_CONFIGURED",
+                message="GEMINI_API_KEY is not configured on the server.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        url = f"{GEMINI_BASE_URL}/{model}:generateContent?key={api_key or 'mock-test-key'}"
+        owns_client = self.http_client is None
+        client = self.http_client or httpx.AsyncClient(timeout=30.0, trust_env=False)
+        try:
+            max_attempts = 3
+            last_exc: Exception | None = None
+            for attempt in range(max_attempts):
+                try:
+                    resp = await client.post(url, json=payload)
+                    if resp.status_code in (429, 503) and attempt < max_attempts - 1:
+                        delay = 0.05 if self.settings.APP_ENV == "test" else 0.4 * (2**attempt)
+                        await asyncio.sleep(delay)
+                        continue
+                    if resp.status_code >= 400:
+                        raise AppError(
+                            code="GEMINI_UPSTREAM_ERROR",
+                            message=f"Gemini API returned HTTP {resp.status_code}",
+                            status_code=status.HTTP_502_BAD_GATEWAY,
+                        )
+                    return resp.json()
+                except httpx.TransportError as exc:
+                    last_exc = exc
+                    if attempt < max_attempts - 1:
+                        delay = 0.05 if self.settings.APP_ENV == "test" else 0.4 * (2**attempt)
+                        await asyncio.sleep(delay)
+                        continue
+            raise AppError(
+                code="GEMINI_TRANSPORT_ERROR",
+                message=f"Gemini transport failed: {last_exc}",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+            )
+        finally:
+            if owns_client:
+                await client.aclose()
+
+    @staticmethod
+    def _extract_tokens(raw_resp: dict[str, Any]) -> int | None:
+        meta = raw_resp.get("usageMetadata") or {}
+        tot = meta.get("totalTokenCount")
+        return int(tot) if isinstance(tot, int) else None
+
+    @staticmethod
+    def _extract_text_and_calls(raw_resp: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+        candidates = raw_resp.get("candidates") or []
+        if not candidates:
+            return "", []
+        content = candidates[0].get("content") or {}
+        parts = content.get("parts") or []
+        texts: list[str] = []
+        calls: list[dict[str, Any]] = []
+        for p in parts:
+            if isinstance(p, dict):
+                if "text" in p and p["text"] is not None:
+                    texts.append(str(p["text"]))
+                if "functionCall" in p and isinstance(p["functionCall"], dict):
+                    calls.append(p["functionCall"])
+        return "\n".join(texts).strip(), calls
+
+    async def _log_interaction(
+        self,
+        db: AsyncSession,
+        user_id: UUID,
+        interaction_type: str,
+        channel: str,
+        prompt_summary: str,
+        structured_response: dict[str, Any],
+        model_used: str,
+        tokens_used: int | None,
+        trade_id: UUID | None = None,
+    ) -> AiInteractionAndDebrief:
+        rec = AiInteractionAndDebrief(
+            user_id=user_id,
+            trade_id=trade_id,
+            interaction_type=interaction_type[:32],
+            channel=channel[:24],
+            prompt_summary=prompt_summary[:2000],
+            structured_response=structured_response,
+            model_used=model_used[:64],
+            tokens_used=tokens_used,
+        )
+        db.add(rec)
+        await db.flush()
+        return rec
+
+    async def parse_voice_to_journal(
+        self,
+        db: AsyncSession,
+        user: User,
+        audio_bytes: bytes,
+        mime_type: str = "audio/ogg",
+        trade_id: UUID | None = None,
+        channel: str = "WEB",
+        redis_mgr: RedisManager | None = None,
+    ) -> dict[str, Any]:
+        if not audio_bytes:
+            raise AppError(
+                code="EMPTY_AUDIO",
+                message="Voice note audio payload is empty",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if trade_id is not None:
+            trade = (
+                await db.execute(
+                    select(Trade)
+                    .options(selectinload(Trade.journal_entry))
+                    .where(Trade.id == trade_id, Trade.user_id == user.id)
+                )
+            ).scalar_one_or_none()
+        else:
+            trade = (
+                await db.execute(
+                    select(Trade)
+                    .options(selectinload(Trade.journal_entry))
+                    .where(Trade.user_id == user.id, Trade.status == "OPEN")
+                    .order_by(Trade.open_time.desc().nulls_last())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if trade is None:
+                trade = (
+                    await db.execute(
+                        select(Trade)
+                        .options(selectinload(Trade.journal_entry))
+                        .where(Trade.user_id == user.id)
+                        .order_by(Trade.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+
+        if trade is None:
+            raise AppError(
+                code="TRADE_NOT_FOUND",
+                message="No trade found to attach voice journal",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+        ext = "webm" if "webm" in mime_type else ("wav" if "wav" in mime_type else "ogg")
+        ts_sec = int(datetime.now(timezone.utc).timestamp())
+        storage_path = f"{user.id}/{trade.id}/VOICE_{ts_sec}.{ext}"
+        if self.storage.is_configured:
+            await self.storage.upload_bytes(storage_path, audio_bytes, content_type=mime_type)
+
+        playbooks = list(
+            (
+                await db.execute(
+                    select(Playbook).where(Playbook.user_id == user.id, Playbook.is_active.is_(True))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        pb_names = [pb.name for pb in playbooks]
+
+        schema = {
+            "type": "OBJECT",
+            "properties": {
+                "transcript": {"type": "STRING"},
+                "setup_name": {"type": "STRING", "nullable": True},
+                "htf_bias": {"type": "STRING", "enum": ["BULLISH", "BEARISH", "NEUTRAL"], "nullable": True},
+                "confidence_pct": {"type": "INTEGER", "nullable": True},
+                "emotion_before": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "emotion_during": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "emotion_after": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "sl_reason": {"type": "STRING", "nullable": True},
+                "tp_reason": {"type": "STRING", "nullable": True},
+                "error_category": {"type": "STRING", "enum": ["NONE", "SYSTEMIC_STOP", "HUMAN_ERROR"]},
+                "error_tags": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "notes_text": {"type": "STRING", "nullable": True},
+            },
+            "required": ["transcript", "error_category"],
+        }
+
+        prompt = (
+            f"Transcribe this trader's Persian or English voice note for trade {trade.symbol} ({trade.direction}) "
+            f"and extract structured journal fields. Active Playbook setups: {pb_names}. "
+            "Map setup_name strictly to one of the active Playbook names if mentioned."
+        )
+        model = self.settings.GEMINI_FLASH_MODEL
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": prompt},
+                        {
+                            "inline_data": {
+                                "mime_type": mime_type,
+                                "data": base64.b64encode(audio_bytes).decode("ascii"),
+                            }
+                        },
+                    ],
+                }
+            ],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": schema,
+                "temperature": 0.1,
+            },
+        }
+        raw_resp = await self._post_generate_content(model, payload)
+        text, _calls = self._extract_text_and_calls(raw_resp)
+        extracted = VoiceJournalExtraction.model_validate(_extract_json_block(text))
+
+        journal = trade.journal_entry
+        if journal is None:
+            journal = TradeJournalEntry(trade_id=trade.id)
+            db.add(journal)
+            await db.flush()
+
+        if extracted.setup_name:
+            needle = extracted.setup_name.strip().lower()
+            matched_pb = next((p for p in playbooks if p.name.strip().lower() == needle), None)
+            if matched_pb:
+                journal.setup_id = matched_pb.id
+
+        if extracted.htf_bias is not None:
+            journal.htf_bias = extracted.htf_bias
+            journal.htf_aligned = (
+                (trade.direction == "BUY")
+                if extracted.htf_bias == "BULLISH"
+                else (trade.direction == "SELL" if extracted.htf_bias == "BEARISH" else False)
+            )
+        if extracted.confidence_pct is not None:
+            journal.confidence_pct = extracted.confidence_pct
+        if extracted.emotion_before:
+            journal.emotion_before = [e.upper()[:32] for e in extracted.emotion_before]
+        if extracted.emotion_during:
+            journal.emotion_during = [e.upper()[:32] for e in extracted.emotion_during]
+        if extracted.emotion_after:
+            journal.emotion_after = [e.upper()[:32] for e in extracted.emotion_after]
+        if extracted.sl_reason:
+            journal.sl_reason = extracted.sl_reason
+        if extracted.tp_reason:
+            journal.tp_reason = extracted.tp_reason
+        journal.error_category = extracted.error_category
+        if extracted.error_tags:
+            journal.error_tags = [t.upper()[:48] for t in extracted.error_tags]
+        journal.notes_text = extracted.notes_text or extracted.transcript
+        journal.voice_transcript = extracted.transcript
+        journal.voice_storage_path = storage_path
+        journal.is_completed = True
+        journal.completed_via = channel.upper()[:16]
+        journal.updated_at = datetime.now(timezone.utc)
+        trade.updated_at = datetime.now(timezone.utc)
+
+        await db.flush()
+        disc = await evaluate_and_apply_trade_gamification(db, trade.id)
+        data_out = {
+            "trade_id": str(trade.id),
+            "symbol": trade.symbol,
+            "direction": trade.direction,
+            "setup_id": str(journal.setup_id) if journal.setup_id else None,
+            "setup_name": extracted.setup_name,
+            "voice_storage_path": storage_path,
+            "discipline_score": disc["discipline_score"] if disc else trade.discipline_score,
+            **extracted.model_dump(),
+        }
+        await self._log_interaction(
+            db=db,
+            user_id=user.id,
+            trade_id=trade.id,
+            interaction_type="VOICE_JOURNAL",
+            channel=channel,
+            prompt_summary=f"Voice journal ({mime_type}, {len(audio_bytes)} bytes)",
+            structured_response=data_out,
+            model_used=model,
+            tokens_used=self._extract_tokens(raw_resp),
+        )
+        await db.commit()
+
+        if redis_mgr is not None:
+            sync_payload = {
+                "trade_id": str(trade.id),
+                "user_id": str(user.id),
+                "telegram_id": user.telegram_id,
+                "symbol": trade.symbol,
+                "direction": trade.direction,
+                "htf_bias": journal.htf_bias,
+                "confidence_pct": journal.confidence_pct,
+                "notes_text": journal.notes_text,
+                "completed_via": journal.completed_via,
+            }
+            await redis_mgr.publish_user_event(str(user.id), "journal.updated", sync_payload)
+            await redis_mgr.publish_telegram_outbound("journal.updated", sync_payload)
+
+        return data_out
+
+    async def audit_trade_chart_vision(
+        self,
+        db: AsyncSession,
+        user: User,
+        trade_id: UUID,
+        channel: str = "WEB",
+    ) -> dict[str, Any]:
+        stmt = (
+            select(Trade)
+            .options(selectinload(Trade.journal_entry), selectinload(Trade.media))
+            .where(Trade.id == trade_id, Trade.user_id == user.id)
+        )
+        trade = (await db.execute(stmt)).scalar_one_or_none()
+        if trade is None:
+            raise AppError(
+                code="TRADE_NOT_FOUND",
+                message="Trade not found",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+        sorted_media = sorted(trade.media, key=lambda m: 0 if "OPEN_ENTRY" in m.media_type else (1 if "HTF" in m.media_type else 2))
+        image_parts: list[dict[str, Any]] = []
+        for m in sorted_media[:2]:
+            img_bytes = await self.storage.download_bytes(m.storage_path)
+            if img_bytes:
+                image_parts.append(
+                    {
+                        "inline_data": {
+                            "mime_type": "image/png",
+                            "data": base64.b64encode(img_bytes).decode("ascii"),
+                        }
+                    }
+                )
+
+        if not image_parts:
+            raise AppError(
+                code="NO_SCREENSHOT_FOUND",
+                message="No chart screenshot found in storage for this trade",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        pb_rules = "No specific playbook rules linked."
+        if trade.journal_entry and trade.journal_entry.setup_id:
+            pb = await db.get(Playbook, trade.journal_entry.setup_id)
+            if pb:
+                pb_rules = (
+                    f"Playbook: {pb.name} | Entry Rules: {pb.entry_rules} | "
+                    f"Exit Rules: {pb.exit_rules} | Invalidation: {pb.invalidation_rules}"
+                )
+
+        schema = {
+            "type": "OBJECT",
+            "properties": {
+                "alignment_score": {"type": "INTEGER"},
+                "verdict": {"type": "STRING", "enum": ["ALIGNED", "PARTIAL", "CONTRADICTS"]},
+                "visual_observations": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "rule_violations": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "coaching_note_fa": {"type": "STRING"},
+                "coaching_note_en": {"type": "STRING"},
+            },
+            "required": ["alignment_score", "verdict", "coaching_note_fa", "coaching_note_en"],
+        }
+
+        prompt = (
+            f"Perform an objective Multimodal Vision Audit on {trade.symbol} ({trade.direction}). "
+            f"Entry={trade.actual_entry_price}, InitialSL={trade.initial_sl}, InitialTP={trade.initial_tp}. "
+            f"{pb_rules}. Detect extended candles, S/R collisions, and playbook adherence."
+        )
+        model = self.settings.GEMINI_FLASH_MODEL
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}, *image_parts]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": schema,
+                "temperature": 0.1,
+            },
+        }
+        raw_resp = await self._post_generate_content(model, payload)
+        text, _calls = self._extract_text_and_calls(raw_resp)
+        parsed = VisionAuditOutput.model_validate(_extract_json_block(text))
+        result_dict = parsed.model_dump()
+
+        journal = trade.journal_entry
+        if journal is None:
+            journal = TradeJournalEntry(trade_id=trade.id)
+            db.add(journal)
+            await db.flush()
+        journal.ai_vision_audit = result_dict
+        journal.updated_at = datetime.now(timezone.utc)
+        await db.flush()
+
+        disc = await evaluate_and_apply_trade_gamification(db, trade.id)
+        result_dict["discipline_score"] = disc["discipline_score"] if disc else trade.discipline_score
+
+        await self._log_interaction(
+            db=db,
+            user_id=user.id,
+            trade_id=trade.id,
+            interaction_type="VISION_AUDIT",
+            channel=channel,
+            prompt_summary=prompt,
+            structured_response=result_dict,
+            model_used=model,
+            tokens_used=self._extract_tokens(raw_resp),
+        )
+        await db.commit()
+        return result_dict
+
+    async def run_pre_trade_flight_check(
+        self,
+        db: AsyncSession,
+        user: User,
+        symbol: str,
+        direction: Literal["BUY", "SELL"],
+        setup_id: UUID | None = None,
+        entry_price: float | None = None,
+        sl_price: float | None = None,
+        tp_price: float | None = None,
+        risk_pct: float | None = None,
+        idea_text: str | None = None,
+        chart_image_bytes: bytes | None = None,
+        image_mime_type: str = "image/png",
+        channel: str = "WEB",
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        sym = symbol.strip().upper()
+
+        account = (
+            await db.execute(
+                select(TradingAccount)
+                .where(TradingAccount.user_id == user.id)
+                .order_by(TradingAccount.created_at.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+        risk_snapshot: dict[str, Any] = {}
+        max_risk_pct = 1.0
+        news_restriction_mins = 2
+        if account is not None:
+            risk_snapshot = await evaluate_account_risk_and_tilt(db, account.id, emit_alerts=False)
+            rp = (
+                await db.execute(
+                    select(RiskAndPropProfile).where(RiskAndPropProfile.account_id == account.id)
+                )
+            ).scalar_one_or_none()
+            if rp is not None:
+                max_risk_pct = float(rp.max_risk_per_trade_pct)
+                news_restriction_mins = int(rp.news_restriction_mins)
+
+        news_prox = await evaluate_trade_news_proximity(
+            db=db, symbol=sym, open_time=now, window_minutes=max(30, news_restriction_mins)
+        )
+        nearest_abs = to_float(news_prox.get("abs_minutes_to_event"))
+        high_news_blocked = bool(
+            risk_snapshot.get("in_news_blackout")
+            or (
+                nearest_abs is not None
+                and news_prox.get("nearest_event_impact") == "HIGH"
+                and nearest_abs <= news_restriction_mins
+            )
+        )
+        hard_locked = bool(account and account.is_hard_locked)
+        risk_exceeded = bool(risk_pct is not None and risk_pct > max_risk_pct)
+
+        pb_info = "No setup selected."
+        if setup_id is not None:
+            pb = await db.get(Playbook, setup_id)
+            if pb and pb.user_id == user.id:
+                pb_info = f"Setup={pb.name}, EntryRules={pb.entry_rules}, PreferredSessions={pb.preferred_sessions}"
+
+        schema = {
+            "type": "OBJECT",
+            "properties": {
+                "verdict": {"type": "STRING", "enum": ["GREEN", "YELLOW", "RED"]},
+                "readiness_score": {"type": "INTEGER"},
+                "risk_check_ok": {"type": "BOOLEAN"},
+                "news_check_ok": {"type": "BOOLEAN"},
+                "playbook_check_ok": {"type": "BOOLEAN"},
+                "warnings": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "summary_fa": {"type": "STRING"},
+                "summary_en": {"type": "STRING"},
+            },
+            "required": ["verdict", "readiness_score", "summary_fa", "summary_en"],
+        }
+
+        prompt = (
+            f"Pre-Trade 5s Flight Check for {sym} {direction} | Entry={entry_price} SL={sl_price} TP={tp_price} "
+            f"PlannedRiskPct={risk_pct}% (MaxAllowed={max_risk_pct}%). "
+            f"HardLocked={hard_locked}, HighNewsBlackout={high_news_blocked}, NearestNews={news_prox.get('nearest_event_title')}, "
+            f"DailyHP={risk_snapshot.get('daily_hp_remaining_pct', 100)}%, Tilt={risk_snapshot.get('tilt_meter_score', 0)}. "
+            f"{pb_info}. Trader Idea: {idea_text or 'N/A'}."
+        )
+        parts: list[dict[str, Any]] = [{"text": prompt}]
+        if chart_image_bytes:
+            parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": image_mime_type,
+                        "data": base64.b64encode(chart_image_bytes).decode("ascii"),
+                    }
+                }
+            )
+
+        model = self.settings.GEMINI_FLASH_MODEL
+        payload = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": schema,
+                "temperature": 0.1,
+            },
+        }
+        raw_resp = await self._post_generate_content(model, payload)
+        text, _calls = self._extract_text_and_calls(raw_resp)
+        fc = FlightCheckOutput.model_validate(_extract_json_block(text))
+
+        # Hard deterministic safety override: NEVER trust optimistic AI under hard risk/news/lock breach
+        warnings = list(fc.warnings)
+        forced_red_reasons: list[str] = []
+        if hard_locked:
+            fc.risk_check_ok = False
+            forced_red_reasons.append("HARD_LOCK_ACTIVE")
+            warnings.append("Account Hard Lock is active; trading is blocked.")
+        if high_news_blocked:
+            fc.news_check_ok = False
+            forced_red_reasons.append("HIGH_NEWS_BLACKOUT")
+            warnings.append(
+                f"Within {news_restriction_mins}m HIGH news restriction window ({news_prox.get('nearest_event_title')})."
+            )
+        if risk_exceeded:
+            fc.risk_check_ok = False
+            forced_red_reasons.append("RISK_LIMIT_EXCEEDED")
+            warnings.append(f"Planned risk {risk_pct}% exceeds account max {max_risk_pct}%.")
+
+        if forced_red_reasons:
+            fc.verdict = "RED"
+            fc.readiness_score = min(fc.readiness_score, 20)
+
+        out = {
+            **fc.model_dump(),
+            "warnings": warnings,
+            "forced_guardrails": forced_red_reasons,
+            "news_proximity": news_prox,
+            "risk_snapshot": {
+                "daily_hp_remaining_pct": risk_snapshot.get("daily_hp_remaining_pct", 100.0),
+                "tilt_meter_score": risk_snapshot.get("tilt_meter_score", 0),
+                "is_hard_locked": hard_locked,
+            },
+        }
+        await self._log_interaction(
+            db=db,
+            user_id=user.id,
+            interaction_type="FLIGHT_CHECK",
+            channel=channel,
+            prompt_summary=prompt,
+            structured_response=out,
+            model_used=model,
+            tokens_used=self._extract_tokens(raw_resp),
+        )
+        await db.commit()
+        return out
+
+    async def generate_debrief(
+        self,
+        db: AsyncSession,
+        user: User,
+        period_days: int = 7,
+        channel: str = "WEB",
+    ) -> dict[str, Any]:
+        period_type = "DAILY" if period_days <= 1 else "WEEKLY"
+        since = datetime.now(timezone.utc) - timedelta(days=max(1, period_days))
+
+        stmt = (
+            select(Trade)
+            .options(selectinload(Trade.journal_entry), selectinload(Trade.candles))
+            .where(
+                Trade.user_id == user.id,
+                Trade.status.in_(list(CLOSED_TRADE_STATUSES)),
+                Trade.close_time >= since,
+            )
+        )
+        trades = list((await db.execute(stmt)).scalars().all())
+        bt = compute_backtest_stats(trades)
+        saf = simulate_what_if(trades, {"set_and_forget": True})
+        no_tilt = simulate_what_if(trades, {"exclude_revenge_tilt": True})
+
+        error_counts: dict[str, int] = {}
+        disc_scores: list[int] = []
+        for tr in trades:
+            if tr.discipline_score is not None:
+                disc_scores.append(tr.discipline_score)
+            if tr.journal_entry and tr.journal_entry.error_tags:
+                for tag in tr.journal_entry.error_tags:
+                    error_counts[tag] = error_counts.get(tag, 0) + 1
+
+        avg_disc = round(sum(disc_scores) / len(disc_scores), 1) if disc_scores else 0.0
+        top_tags = sorted(error_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+
+        schema = {
+            "type": "OBJECT",
+            "properties": {
+                "period_type": {"type": "STRING"},
+                "biggest_strength_fa": {"type": "STRING"},
+                "biggest_strength_en": {"type": "STRING"},
+                "biggest_leak_title": {"type": "STRING"},
+                "biggest_leak_usd": {"type": "NUMBER"},
+                "biggest_leak_r": {"type": "NUMBER"},
+                "prescription_rules": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "suggested_quest": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "code": {"type": "STRING"},
+                        "title_fa": {"type": "STRING"},
+                        "title_en": {"type": "STRING"},
+                        "criteria_type": {"type": "STRING"},
+                        "target_count": {"type": "INTEGER"},
+                        "xp_reward": {"type": "INTEGER"},
+                    },
+                    "required": ["code", "title_fa", "title_en", "criteria_type", "target_count", "xp_reward"],
+                },
+            },
+            "required": [
+                "biggest_strength_fa",
+                "biggest_strength_en",
+                "biggest_leak_title",
+                "prescription_rules",
+                "suggested_quest",
+            ],
+        }
+
+        prompt = (
+            f"Generate an executive {period_type} trading debrief from exact telemetry: "
+            f"Trades={bt['total_trades']}, WinRate={bt['win_rate_pct']}%, TotalR={bt['total_r']}, "
+            f"NetPnL=${bt['net_pnl_usd']}, AvgDiscipline={avg_disc}/100, "
+            f"SetAndForgetDeltaPnL=${saf['delta']['net_pnl_usd']}, TiltExclusionDeltaPnL=${no_tilt['delta']['net_pnl_usd']}, "
+            f"TopErrorTags={top_tags}. Provide STRICTLY 1 to 2 actionable prescription rules and one dynamic quest."
+        )
+        model = self.settings.GEMINI_FLASH_MODEL
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": schema,
+                "temperature": 0.2,
+            },
+        }
+        raw_resp = await self._post_generate_content(model, payload)
+        text, _calls = self._extract_text_and_calls(raw_resp)
+        debrief = DebriefOutput.model_validate(_extract_json_block(text))
+        debrief.prescription_rules = debrief.prescription_rules[:2] or [
+            "Honor initial SL/TP without widening stops."
+        ]
+
+        # Create/activate suggested AI Boss-Fight Quest if not already active
+        q_code = debrief.suggested_quest.code.upper()[:64]
+        existing_q = (
+            await db.execute(
+                select(GamificationQuestBadge).where(
+                    GamificationQuestBadge.user_id == user.id,
+                    GamificationQuestBadge.item_type == "QUEST",
+                    GamificationQuestBadge.code == q_code,
+                    GamificationQuestBadge.status == "ACTIVE",
+                )
+            )
+        ).scalar_one_or_none()
+        created_quest_id: str | None = str(existing_q.id) if existing_q else None
+        if existing_q is None:
+            q_row = GamificationQuestBadge(
+                user_id=user.id,
+                item_type="QUEST",
+                code=q_code,
+                title=debrief.suggested_quest.title_en[:160],
+                description=debrief.suggested_quest.title_fa,
+                criteria_json={"criteria_type": debrief.suggested_quest.criteria_type},
+                progress_current=0,
+                progress_target=debrief.suggested_quest.target_count,
+                status="ACTIVE",
+                xp_reward=debrief.suggested_quest.xp_reward,
+                expires_at=datetime.now(timezone.utc) + timedelta(days=7),
+            )
+            db.add(q_row)
+            await db.flush()
+            created_quest_id = str(q_row.id)
+
+        out = {
+            **debrief.model_dump(),
+            "period_type": period_type,
+            "telemetry": {
+                "total_trades": bt["total_trades"],
+                "win_rate_pct": bt["win_rate_pct"],
+                "total_r": bt["total_r"],
+                "net_pnl_usd": bt["net_pnl_usd"],
+                "avg_discipline_score": avg_disc,
+                "set_and_forget_delta": saf["delta"],
+                "tilt_exclusion_delta": no_tilt["delta"],
+            },
+            "created_quest_id": created_quest_id,
+        }
+        await self._log_interaction(
+            db=db,
+            user_id=user.id,
+            interaction_type=f"{period_type}_DEBRIEF",
+            channel=channel,
+            prompt_summary=prompt,
+            structured_response=out,
+            model_used=model,
+            tokens_used=self._extract_tokens(raw_resp),
+        )
+        await db.commit()
+        return out
+
+    async def _execute_edge_tool(
+        self,
+        db: AsyncSession,
+        user_id: UUID,
+        name: str,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Strictly user_id-scoped deterministic Python analytics tools (zero raw LLM SQL)."""
+        base_trades = list(
+            (
+                await db.execute(
+                    select(Trade)
+                    .options(
+                        selectinload(Trade.journal_entry),
+                        selectinload(Trade.interventions),
+                        selectinload(Trade.candles),
+                    )
+                    .where(Trade.user_id == user_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        if name == "get_filtered_performance":
+            filtered = base_trades
+            days = args.get("days")
+            if isinstance(days, (int, float)) and days > 0:
+                cutoff = datetime.now(timezone.utc) - timedelta(days=int(days))
+                filtered = [
+                    t for t in filtered if (ensure_utc(t.close_time) or ensure_utc(t.open_time) or cutoff) >= cutoff
+                ]
+            if args.get("symbol"):
+                sym = str(args["symbol"]).strip().upper()
+                filtered = [t for t in filtered if t.symbol == sym]
+            if args.get("session"):
+                sess = str(args["session"]).strip().upper()
+                filtered = [t for t in filtered if (t.session or "").upper() == sess]
+            if args.get("direction"):
+                d = str(args["direction"]).strip().upper()
+                filtered = [t for t in filtered if t.direction == d]
+            if args.get("prev_trade_outcome"):
+                po = str(args["prev_trade_outcome"]).strip().upper()
+                filtered = [t for t in filtered if (t.prev_trade_outcome or "").upper() == po]
+            if args.get("regime"):
+                reg = str(args["regime"]).strip().upper()
+                filtered = [
+                    t for t in filtered
+                    if str((t.market_regime or {}).get("regime", "")).upper() == reg
+                ]
+            if args.get("is_news_trade") is not None:
+                flag = bool(args["is_news_trade"])
+                filtered = [
+                    t for t in filtered
+                    if bool((t.news_proximity or {}).get("is_news_trade")) == flag
+                ]
+            if args.get("setup_name"):
+                sname = str(args["setup_name"]).strip().lower()
+                pbs = (
+                    await db.execute(select(Playbook).where(Playbook.user_id == user_id))
+                ).scalars().all()
+                matched_ids = {p.id for p in pbs if p.name.strip().lower() == sname}
+                filtered = [
+                    t for t in filtered if t.journal_entry and t.journal_entry.setup_id in matched_ids
+                ]
+            bt = compute_backtest_stats(filtered)
+            return {
+                "total_trades": bt["total_trades"],
+                "win_rate_pct": bt["win_rate_pct"],
+                "expectancy_r": bt["expectancy_r"],
+                "profit_factor": bt["profit_factor"],
+                "total_r": bt["total_r"],
+                "net_pnl_usd": bt["net_pnl_usd"],
+                "session_breakdown": bt["session_breakdown"],
+            }
+
+        if name == "get_mfe_mae_and_stop_hunt_stats":
+            sym = str(args["symbol"]).upper() if args.get("symbol") else None
+            subset = [t for t in base_trades if (sym is None or t.symbol == sym)]
+            mm = compute_mfe_mae_analytics(subset)
+            pe_rows = (
+                await db.execute(
+                    select(PostExitAnalysis)
+                    .join(Trade, PostExitAnalysis.trade_id == Trade.id)
+                    .where(Trade.user_id == user_id)
+                )
+            ).scalars().all()
+            nm_rows = (
+                await db.execute(
+                    select(PendingNearMiss)
+                    .join(Trade, PendingNearMiss.trade_id == Trade.id)
+                    .where(Trade.user_id == user_id)
+                )
+            ).scalars().all()
+            return {
+                "optimal_sl_80th_r": mm["optimal_sl_80th_r"],
+                "optimal_tp_75th_r": mm["optimal_tp_75th_r"],
+                "sl_expectancy_uplift_pct": mm["sl_expectancy_uplift_pct"],
+                "stop_hunts_detected": sum(1 for p in pe_rows if p.hit_tp_after_sl),
+                "post_exit_count": len(pe_rows),
+                "near_miss_count": len(nm_rows),
+            }
+
+        if name == "get_what_if_delta":
+            sym = str(args["symbol"]).upper() if args.get("symbol") else None
+            subset = [t for t in base_trades if (sym is None or t.symbol == sym)]
+            res = simulate_what_if(
+                subset,
+                {
+                    "set_and_forget": bool(args.get("set_and_forget", False)),
+                    "exclude_revenge_tilt": bool(args.get("exclude_revenge_tilt", False)),
+                    "exclude_news_trades": bool(args.get("exclude_news_trades", False)),
+                },
+            )
+            return {"delta": res["delta"], "excluded": res["excluded_trade_count"], "modified": res["modified_trade_count"]}
+
+        if name == "get_playbook_comparison":
+            pbs = (
+                await db.execute(select(Playbook).where(Playbook.user_id == user_id, Playbook.is_active.is_(True)))
+            ).scalars().all()
+            out = []
+            for pb in pbs:
+                pb_trades = [t for t in base_trades if t.journal_entry and t.journal_entry.setup_id == pb.id]
+                bt = compute_backtest_stats(pb_trades)
+                out.append(
+                    {
+                        "name": pb.name,
+                        "trades": bt["total_trades"],
+                        "win_rate_pct": bt["win_rate_pct"],
+                        "expectancy_r": bt["expectancy_r"],
+                        "total_r": bt["total_r"],
+                    }
+                )
+            return {"playbooks": out}
+
+        if name == "get_discipline_and_tilt_profile":
+            gp = (
+                await db.execute(select(GamificationProfile).where(GamificationProfile.user_id == user_id))
+            ).scalar_one_or_none()
+            scores = [t.discipline_score for t in base_trades if t.discipline_score is not None]
+            return {
+                "total_xp": gp.total_xp if gp else 0,
+                "level_rank": gp.level_rank if gp else "Rookie",
+                "tilt_meter_score": gp.tilt_meter_score if gp else 0,
+                "daily_hp_remaining_pct": float(gp.daily_hp_remaining_pct) if gp else 100.0,
+                "avg_discipline_score": clean_float(sum(scores) / len(scores), 1) if scores else None,
+            }
+
+        if name == "get_ghost_trade_hesitation_cost":
+            from app.models.trading import GhostTrade
+
+            ghosts = (
+                await db.execute(select(GhostTrade).where(GhostTrade.user_id == user_id))
+            ).scalars().all()
+            return {
+                "total_ghost_trades": len(ghosts),
+                "won_count": sum(1 for g in ghosts if g.status == "WON"),
+                "lost_count": sum(1 for g in ghosts if g.status == "LOST"),
+                "total_cost_of_hesitation_usd": round(sum(max(0.0, to_float(g.cost_of_hesitation_usd) or 0.0) for g in ghosts), 2),
+                "total_hypothetical_r": round(sum(to_float(g.hypothetical_r) or 0.0 for g in ghosts if g.hypothetical_r is not None), 2),
+            }
+
+        return {"error": f"Unknown tool {name}"}
+
+    async def chat_with_your_edge(
+        self,
+        db: AsyncSession,
+        user: User,
+        question: str,
+        channel: str = "WEB",
+    ) -> dict[str, Any]:
+        tool_declarations = [
+            {
+                "name": "get_filtered_performance",
+                "description": "Compute win rate, expectancy, profit factor, and R breakdown for filtered closed trades belonging strictly to this user.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "symbol": {"type": "STRING"},
+                        "session": {"type": "STRING"},
+                        "direction": {"type": "STRING"},
+                        "prev_trade_outcome": {"type": "STRING"},
+                        "regime": {"type": "STRING"},
+                        "is_news_trade": {"type": "BOOLEAN"},
+                        "setup_name": {"type": "STRING"},
+                        "days": {"type": "INTEGER"},
+                    },
+                },
+            },
+            {
+                "name": "get_mfe_mae_and_stop_hunt_stats",
+                "description": "Inspect optimal MFE/MAE R percentiles, stop-hunts, and near-miss counts.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"symbol": {"type": "STRING"}},
+                },
+            },
+            {
+                "name": "get_what_if_delta",
+                "description": "Compare real PnL/R vs simulated Set-and-Forget, no-tilt, or no-news execution.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "set_and_forget": {"type": "BOOLEAN"},
+                        "exclude_revenge_tilt": {"type": "BOOLEAN"},
+                        "exclude_news_trades": {"type": "BOOLEAN"},
+                        "symbol": {"type": "STRING"},
+                    },
+                },
+            },
+            {
+                "name": "get_playbook_comparison",
+                "description": "Compare quantitative stats across the user's Living Playbooks.",
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
+                "name": "get_discipline_and_tilt_profile",
+                "description": "Return trader XP, Rank, Daily HP, Tilt Meter score, and Avg Discipline Score.",
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
+                "name": "get_ghost_trade_hesitation_cost",
+                "description": "Return Ghost Trade count and Cost of Hesitation in USD & R.",
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+        ]
+
+        system_inst = (
+            "You are EdgePulse Institutional Quant Co-Pilot. NEVER guess statistics — ALWAYS invoke one or more "
+            "deterministic Python tools first to retrieve real telemetry for this trader. Respond with a valid JSON "
+            'object containing {"answer_markdown": "<concise Persian or English answer matching user language>", '
+            '"chart_spec": {"type": "bar"|"line", "title": "...", "labels": [...], "values": [...]} | null}.'
+        )
+        contents: list[dict[str, Any]] = [
+            {"role": "user", "parts": [{"text": f"{system_inst}\n\nQuestion: {question}"}]}
+        ]
+        model = self.settings.GEMINI_PRO_MODEL
+        tool_data_used: list[dict[str, Any]] = []
+        total_tokens = 0
+        final_text = ""
+
+        for _round in range(4):
+            raw_resp = await self._post_generate_content(
+                model,
+                {
+                    "contents": contents,
+                    "tools": [{"functionDeclarations": tool_declarations}],
+                    "generationConfig": {"temperature": 0.1},
+                },
+            )
+            tokens = self._extract_tokens(raw_resp)
+            if tokens:
+                total_tokens += tokens
+            text, calls = self._extract_text_and_calls(raw_resp)
+            if calls:
+                contents.append(
+                    {
+                        "role": "model",
+                        "parts": [{"functionCall": c} for c in calls],
+                    }
+                )
+                fn_responses = []
+                for call in calls:
+                    fn_name = str(call.get("name", ""))
+                    fn_args = call.get("args") or {}
+                    tool_result = await self._execute_edge_tool(db, user.id, fn_name, fn_args)
+                    tool_data_used.append({"tool": fn_name, "args": fn_args, "result": tool_result})
+                    fn_responses.append(
+                        {
+                            "functionResponse": {
+                                "name": fn_name,
+                                "response": tool_result,
+                            }
+                        }
+                    )
+                contents.append({"role": "user", "parts": fn_responses})
+                continue
+
+            final_text = text
+            break
+
+        parsed = _extract_json_block(final_text)
+        answer_md = str(parsed.get("answer_markdown") or final_text or "No response generated.")
+        chart_spec = parsed.get("chart_spec") if isinstance(parsed.get("chart_spec"), dict) else None
+
+        result = {
+            "question": question,
+            "answer_markdown": answer_md,
+            "tool_data_used": tool_data_used,
+            "chart_spec": chart_spec,
+        }
+        await self._log_interaction(
+            db=db,
+            user_id=user.id,
+            interaction_type="EDGE_CHAT",
+            channel=channel,
+            prompt_summary=question[:1000],
+            structured_response=result,
+            model_used=model,
+            tokens_used=total_tokens or None,
+        )
+        await db.commit()
+        return result
+
+===== FILE: backend/app/services/notification_hub.py =====
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import Settings, get_settings
+from app.core.redis import RedisManager
+from app.models.user import NotificationPreference, User
+
+logger = logging.getLogger(__name__)
+
+
+async def send_fcm_push(
+    device_tokens: list[dict[str, Any]],
+    title: str,
+    body: str,
+    data_payload: dict[str, Any] | None = None,
+    *,
+    settings: Settings | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Send lightweight async push notifications via Firebase Cloud Messaging HTTP API."""
+    cfg = settings or get_settings()
+    tokens = [
+        str(item.get("token")).strip()
+        for item in (device_tokens or [])
+        if isinstance(item, dict) and item.get("token")
+    ]
+    if not tokens:
+        return {"sent": 0, "skipped": "no_tokens"}
+    if not cfg.FCM_SERVER_KEY and http_client is None:
+        return {"sent": 0, "skipped": "fcm_unconfigured"}
+
+    payload = {
+        "registration_ids": tokens,
+        "notification": {"title": title, "body": body},
+        "data": {k: str(v) for k, v in (data_payload or {}).items()},
+    }
+    headers = {
+        "Authorization": f"key={cfg.FCM_SERVER_KEY or 'mock-fcm-key'}",
+        "Content-Type": "application/json",
+    }
+
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=8.0, trust_env=False)
+    try:
+        resp = await client.post(
+            "https://fcm.googleapis.com/fcm/send",
+            json=payload,
+            headers=headers,
+        )
+        ok = 200 <= resp.status_code < 300
+        return {"sent": len(tokens) if ok else 0, "status_code": resp.status_code}
+    except Exception as exc:
+        logger.warning("FCM push failed: %s", exc)
+        return {"sent": 0, "error": str(exc)}
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+class NotificationDispatcher:
+    """Omnichannel notification router with Smart Scalper Throttling & FCM adapter."""
+
+    def __init__(
+        self,
+        redis_mgr: RedisManager,
+        fcm_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.redis_mgr = redis_mgr
+        self.fcm_client = fcm_client
+
+    async def should_throttle_scalper(
+        self,
+        user_id: UUID,
+        prefs: NotificationPreference | None,
+        event_type: str = "trade.opened",
+    ) -> bool:
+        if prefs is not None and not prefs.scalper_throttle_enabled:
+            return False
+        window_mins = prefs.throttle_window_mins if prefs else 15
+        max_trades = prefs.throttle_max_trades if prefs else 3
+        key = f"throttle:trades:{user_id}"
+        try:
+            if event_type == "trade.opened":
+                count = await self.redis_mgr.client.incr(key)
+                if count == 1:
+                    await self.redis_mgr.client.expire(key, window_mins * 60)
+                return int(count) > max_trades
+            raw_count = await self.redis_mgr.client.get(key)
+            return int(raw_count or 0) > max_trades
+        except Exception:
+            return False
+
+    async def dispatch_trade_event(
+        self,
+        db: AsyncSession,
+        user_id: UUID,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        stmt = select(NotificationPreference).where(NotificationPreference.user_id == user_id)
+        prefs = (await db.execute(stmt)).scalar_one_or_none()
+        channels = prefs.trade_qna_channels if prefs else ["TELEGRAM", "WEB"]
+
+        throttled = False
+        if event_type in ("trade.opened", "trade.closed"):
+            throttled = await self.should_throttle_scalper(
+                user_id, prefs, event_type=event_type
+            )
+
+        delivered_channels: list[str] = []
+        if "WEB" in channels:
+            await self.redis_mgr.publish_user_event(str(user_id), event_type, payload)
+            delivered_channels.append("WEB")
+
+        if "TELEGRAM" in channels:
+            tg_id = (
+                await db.execute(select(User.telegram_id).where(User.id == user_id))
+            ).scalar_one_or_none()
+            tg_payload = {
+                **payload,
+                "user_id": str(user_id),
+                "telegram_id": tg_id,
+                "throttled": throttled,
+            }
+            await self.redis_mgr.publish_telegram_outbound(event_type, tg_payload)
+            delivered_channels.append("TELEGRAM")
+
+        if "FCM" in channels and prefs and prefs.fcm_device_tokens:
+            push_res = await send_fcm_push(
+                prefs.fcm_device_tokens,
+                title=f"EdgePulse • {payload.get('symbol', 'Trade')}",
+                body=f"{event_type}: {payload.get('direction', '')}",
+                data_payload={"event_type": event_type, **payload},
+                http_client=self.fcm_client,
+            )
+            delivered_channels.append("FCM_SENT" if push_res.get("sent", 0) > 0 else "FCM_QUEUED")
+
+        return {
+            "event_type": event_type,
+            "throttled": throttled,
+            "channels": delivered_channels,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+
+    async def dispatch_risk_event(
+        self,
+        db: AsyncSession,
+        user_id: UUID,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        stmt = select(NotificationPreference).where(NotificationPreference.user_id == user_id)
+        prefs = (await db.execute(stmt)).scalar_one_or_none()
+        channels = prefs.risk_alerts_channels if prefs else ["TELEGRAM", "WEB", "MT_PANEL"]
+
+        delivered_channels: list[str] = []
+        if "WEB" in channels:
+            await self.redis_mgr.publish_user_event(str(user_id), event_type, payload)
+            delivered_channels.append("WEB")
+
+        if "TELEGRAM" in channels:
+            tg_id = (
+                await db.execute(select(User.telegram_id).where(User.id == user_id))
+            ).scalar_one_or_none()
+            await self.redis_mgr.publish_telegram_outbound(
+                event_type,
+                {**payload, "user_id": str(user_id), "telegram_id": tg_id},
+            )
+            delivered_channels.append("TELEGRAM")
+
+        if "FCM" in channels and prefs and prefs.fcm_device_tokens:
+            push_res = await send_fcm_push(
+                prefs.fcm_device_tokens,
+                title="EdgePulse Risk Guardian",
+                body=f"{event_type} (HP: {payload.get('daily_hp_remaining_pct', '-')}%)",
+                data_payload={"event_type": event_type, **payload},
+                http_client=self.fcm_client,
+            )
+            delivered_channels.append("FCM_SENT" if push_res.get("sent", 0) > 0 else "FCM_QUEUED")
+
+        return {
+            "event_type": event_type,
+            "channels": delivered_channels,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+
+===== FILE: backend/app/services/risk_prop_guardian.py =====
+from __future__ import annotations
+
+import statistics
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.core.redis import RedisManager
+from app.models.ai_gamification import GamificationProfile, RiskAndPropProfile
+from app.models.analytics import EconomicEvent
+from app.models.ea import EaCommandQueue
+from app.models.trading import Trade, TradingAccount
+from app.services.economic_calendar import extract_symbol_currencies
+from app.services.notification_hub import NotificationDispatcher
+from app.services.quant_engine import CLOSED_TRADE_STATUSES, clean_float, ensure_utc, to_float
+
+
+def _resolve_tz(tz_name: str | None) -> timezone | ZoneInfo:
+    if not tz_name:
+        return timezone.utc
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        return timezone.utc
+
+
+async def activate_hard_lock(
+    db: AsyncSession,
+    account: TradingAccount,
+    duration_minutes: int = 30,
+    reason: str = "MANUAL_COOLDOWN",
+    redis_mgr: RedisManager | None = None,
+) -> EaCommandQueue:
+    now = datetime.now(timezone.utc)
+    until_dt = now + timedelta(minutes=max(1, duration_minutes))
+    account.is_hard_locked = True
+    account.hard_lock_until = until_dt
+    account.hard_lock_reason = reason
+
+    cmd = EaCommandQueue(
+        account_id=account.id,
+        command_type="HARD_LOCK_CLOSE_ALL",
+        payload={
+            "reason": reason,
+            "duration_minutes": duration_minutes,
+            "hard_lock_until": until_dt.isoformat(),
+        },
+        status="PENDING",
+    )
+    db.add(cmd)
+    await db.flush()
+
+    if redis_mgr is not None:
+        dispatcher = NotificationDispatcher(redis_mgr)
+        await dispatcher.dispatch_risk_event(
+            db=db,
+            user_id=account.user_id,
+            event_type="risk.hard_locked",
+            payload={
+                "account_id": str(account.id),
+                "command_id": str(cmd.id),
+                "reason": reason,
+                "duration_minutes": duration_minutes,
+                "hard_lock_until": until_dt.isoformat(),
+            },
+        )
+    return cmd
+
+
+async def disable_hard_lock(
+    db: AsyncSession,
+    account: TradingAccount,
+    redis_mgr: RedisManager | None = None,
+) -> EaCommandQueue:
+    account.is_hard_locked = False
+    account.hard_lock_until = None
+    account.hard_lock_reason = None
+
+    cmd = EaCommandQueue(
+        account_id=account.id,
+        command_type="DISABLE_LOCK",
+        payload={"unlocked_at": datetime.now(timezone.utc).isoformat()},
+        status="PENDING",
+    )
+    db.add(cmd)
+    await db.flush()
+
+    if redis_mgr is not None:
+        dispatcher = NotificationDispatcher(redis_mgr)
+        await dispatcher.dispatch_risk_event(
+            db=db,
+            user_id=account.user_id,
+            event_type="risk.unlocked",
+            payload={
+                "account_id": str(account.id),
+                "command_id": str(cmd.id),
+            },
+        )
+    return cmd
+
+
+async def evaluate_account_risk_and_tilt(
+    db: AsyncSession,
+    account_id: UUID,
+    floating_pnl: float | None = None,
+    redis_mgr: RedisManager | None = None,
+    emit_alerts: bool = True,
+) -> dict[str, Any]:
+    account = await db.get(TradingAccount, account_id)
+    if account is None:
+        return {}
+
+    now = datetime.now(timezone.utc)
+
+    # Auto-unlock expired Hard Lock cleanly on heartbeat/eval
+    if account.is_hard_locked and account.hard_lock_until is not None:
+        if ensure_utc(account.hard_lock_until) <= now:
+            await disable_hard_lock(db, account, redis_mgr=redis_mgr)
+
+    profile = (
+        await db.execute(
+            select(RiskAndPropProfile).where(RiskAndPropProfile.account_id == account.id)
+        )
+    ).scalar_one_or_none()
+    if profile is None:
+        profile = RiskAndPropProfile(account_id=account.id)
+        db.add(profile)
+        await db.flush()
+
+    gp = (
+        await db.execute(
+            select(GamificationProfile).where(GamificationProfile.user_id == account.user_id)
+        )
+    ).scalar_one_or_none()
+    if gp is None:
+        gp = GamificationProfile(user_id=account.user_id)
+        db.add(gp)
+        await db.flush()
+
+    trades = list(
+        (
+            await db.execute(
+                select(Trade)
+                .options(selectinload(Trade.interventions))
+                .where(Trade.account_id == account.id)
+                .order_by(Trade.open_time.asc().nulls_last(), Trade.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    reset_tz = _resolve_tz(profile.reset_timezone)
+    today_local = now.astimezone(reset_tz).date()
+
+    init_bal = float(account.initial_balance or 0)
+    cur_bal = float(account.current_balance or init_bal or 0)
+    cur_eq = float(account.current_equity or cur_bal or 0)
+    if init_bal <= 0:
+        init_bal = max(cur_bal, cur_eq, 10000.0)
+    if cur_bal <= 0 and cur_eq <= 0:
+        cur_bal = init_bal
+        cur_eq = init_bal
+
+    basis = (profile.dd_calculation_basis or "higher_of_both").lower()
+    closed_trades = [t for t in trades if t.status in CLOSED_TRADE_STATUSES]
+
+    today_realized_pnl = 0.0
+    prior_realized_pnl = 0.0
+    daily_pnl_map: dict[Any, float] = {}
+    for tr in closed_trades:
+        ref_dt = ensure_utc(tr.close_time) or ensure_utc(tr.open_time) or ensure_utc(tr.created_at)
+        pnl = to_float(tr.net_pnl) or 0.0
+        if ref_dt is not None:
+            d_local = ref_dt.astimezone(reset_tz).date()
+            daily_pnl_map[d_local] = daily_pnl_map.get(d_local, 0.0) + pnl
+            if d_local == today_local:
+                today_realized_pnl += pnl
+            elif d_local < today_local:
+                prior_realized_pnl += pnl
+
+    day_start_bal = max(init_bal + prior_realized_pnl, cur_bal - today_realized_pnl, 1.0)
+    effective_floating = floating_pnl if floating_pnl is not None else (cur_eq - cur_bal)
+
+    if basis == "balance":
+        day_base = max(day_start_bal, 1.0)
+        day_pnl = today_realized_pnl
+        total_ref = init_bal
+        total_curr = cur_bal
+    elif basis == "equity":
+        day_base = max(day_start_bal, 1.0)
+        day_pnl = today_realized_pnl + effective_floating
+        total_ref = init_bal
+        total_curr = cur_eq
+    elif basis == "trailing_eod":
+        running_eod = init_bal
+        peak_eod = init_bal
+        for d_key in sorted(k for k in daily_pnl_map if k < today_local):
+            running_eod += daily_pnl_map[d_key]
+            peak_eod = max(peak_eod, running_eod)
+        day_base = max(peak_eod, day_start_bal, 1.0)
+        day_pnl = today_realized_pnl + min(0.0, effective_floating)
+        total_ref = peak_eod
+        total_curr = min(cur_bal, cur_eq) if effective_floating < 0 else cur_bal
+    else:  # higher_of_both
+        day_base = max(day_start_bal, init_bal, 1.0)
+        day_pnl = min(today_realized_pnl, today_realized_pnl + effective_floating)
+        total_ref = max(init_bal, cur_bal)
+        total_curr = min(cur_bal, cur_eq)
+
+    daily_dd_pct = max(0.0, (-day_pnl / day_base) * 100.0) if day_pnl < 0 else 0.0
+    daily_limit_pct = max(0.1, float(profile.daily_loss_limit_pct or Decimal("5.00")))
+    daily_dd_used_ratio = daily_dd_pct / daily_limit_pct
+    daily_hp_remaining_pct = max(0.0, min(100.0, (1.0 - daily_dd_used_ratio) * 100.0))
+
+    total_dd_pct = max(0.0, ((total_ref - total_curr) / max(total_ref, 1.0)) * 100.0)
+    max_total_limit = max(0.1, float(profile.max_total_dd_pct or Decimal("10.00")))
+    total_dd_used_ratio = total_dd_pct / max_total_limit
+
+    phase_target = to_float(profile.phase_target_pct)
+    net_gain_pct = ((cur_eq - init_bal) / max(init_bal, 1.0)) * 100.0
+    phase_progress_pct = (
+        max(0.0, min(100.0, (net_gain_pct / phase_target) * 100.0))
+        if phase_target and phase_target > 0
+        else None
+    )
+
+    # Prop consistency rule check (max single winning day / total positive net profit)
+    total_pos_profit = sum(v for v in daily_pnl_map.values() if v > 0)
+    max_day_profit = max((v for v in daily_pnl_map.values() if v > 0), default=0.0)
+    net_overall = sum(daily_pnl_map.values())
+    consistency_share_pct = (
+        clean_float((max_day_profit / max(total_pos_profit, 1e-6)) * 100.0, 2)
+        if net_overall > 0 and total_pos_profit > 0
+        else 0.0
+    )
+    cons_rule = to_float(profile.consistency_rule_pct)
+    consistency_ok = True
+    if cons_rule is not None and cons_rule > 0 and consistency_share_pct is not None:
+        consistency_ok = consistency_share_pct <= cons_rule
+
+    # News Blackout check
+    active_currencies: set[str] = {"USD", "EUR"}
+    for tr in trades[-20:]:
+        active_currencies.update(extract_symbol_currencies(tr.symbol))
+
+    blackout_mins = int(profile.news_restriction_mins or 2)
+    upcoming_news = (
+        await db.execute(
+            select(EconomicEvent)
+            .where(
+                EconomicEvent.currency.in_(sorted(active_currencies)),
+                EconomicEvent.impact == "HIGH",
+                EconomicEvent.event_time >= now - timedelta(minutes=blackout_mins),
+                EconomicEvent.event_time <= now + timedelta(hours=6),
+            )
+            .order_by(EconomicEvent.event_time.asc())
+        )
+    ).scalars().all()
+
+    in_news_blackout = False
+    next_high_news_mins: float | None = None
+    next_high_news_title: str | None = None
+    for ev in upcoming_news:
+        ev_dt = ensure_utc(ev.event_time)
+        if ev_dt is None:
+            continue
+        delta_m = (ev_dt - now).total_seconds() / 60.0
+        if next_high_news_mins is None:
+            next_high_news_mins = clean_float(delta_m, 1)
+            next_high_news_title = ev.title
+        if abs(delta_m) <= blackout_mins:
+            in_news_blackout = True
+
+    # 4-signal Real-Time Tilt Detector
+    tilt_signals: list[dict[str, Any]] = []
+    tilt_score = 0
+
+    all_recent = sorted(
+        trades,
+        key=lambda t: ensure_utc(t.open_time) or ensure_utc(t.created_at) or datetime(1970, 1, 1, tzinfo=timezone.utc),
+    )
+    volumes = [float(t.volume_lots) for t in all_recent[:-1] if t.volume_lots and float(t.volume_lots) > 0]
+    avg_vol = statistics.mean(volumes) if volumes else None
+
+    if len(all_recent) >= 2:
+        latest = all_recent[-1]
+        prev = all_recent[-2]
+        prev_pnl = to_float(prev.net_pnl)
+        prev_close = ensure_utc(prev.close_time)
+        latest_open = ensure_utc(latest.open_time)
+        if prev_pnl is not None and prev_pnl < 0 and prev_close and latest_open:
+            gap_s = (latest_open - prev_close).total_seconds()
+            if 0 <= gap_s < 300:
+                tilt_score += 30
+                tilt_signals.append(
+                    {
+                        "code": "FAST_REENTRY_AFTER_LOSS",
+                        "severity": "HIGH",
+                        "points": 30,
+                        "gap_seconds": int(gap_s),
+                        "detail": f"Re-entered {int(gap_s)}s (<5m) after closed loss",
+                    }
+                )
+
+        latest_vol = float(latest.volume_lots) if latest.volume_lots else 0.0
+        if avg_vol and avg_vol > 0 and latest_vol >= 1.5 * avg_vol:
+            ratio = round(latest_vol / avg_vol, 2)
+            tilt_score += 30
+            tilt_signals.append(
+                {
+                    "code": "VOLUME_SPIKE_MARTINGALE",
+                    "severity": "HIGH",
+                    "points": 30,
+                    "ratio": ratio,
+                    "detail": f"Lot size {ratio}x rolling average ({latest_vol:.2f} lots)",
+                }
+            )
+
+    if all_recent and profile.allowed_trading_hours:
+        latest_open = ensure_utc(all_recent[-1].open_time)
+        sh = profile.allowed_trading_hours.get("start_hour")
+        eh = profile.allowed_trading_hours.get("end_hour")
+        if latest_open is not None and sh is not None and eh is not None:
+            hr = latest_open.hour
+            outside = (hr < int(sh) or hr >= int(eh)) if int(sh) <= int(eh) else (int(eh) <= hr < int(sh))
+            if outside:
+                tilt_score += 20
+                tilt_signals.append(
+                    {
+                        "code": "OUTSIDE_ALLOWED_HOURS",
+                        "severity": "MEDIUM",
+                        "points": 20,
+                        "hour_utc": hr,
+                        "detail": f"Opened at {hr:02d}:00 UTC outside {int(sh):02d}:00-{int(eh):02d}:00",
+                    }
+                )
+
+    widened_today = 0
+    for tr in trades:
+        for iv in tr.interventions or []:
+            iv_dt = ensure_utc(iv.event_time)
+            if iv.intervention_type == "SL_WIDENED" and iv_dt and iv_dt.astimezone(reset_tz).date() == today_local:
+                widened_today += 1
+    if widened_today > 0:
+        pts = min(50, widened_today * 25)
+        tilt_score += pts
+        tilt_signals.append(
+            {
+                "code": "SL_WIDENED_TODAY",
+                "severity": "HIGH",
+                "points": pts,
+                "count": widened_today,
+                "detail": f"Stop-loss widened {widened_today} time(s) today",
+            }
+        )
+
+    consec_losses = 0
+    for tr in reversed(closed_trades):
+        if (to_float(tr.net_pnl) or 0.0) < 0:
+            consec_losses += 1
+        else:
+            break
+    if consec_losses >= 3:
+        tilt_score += 20
+        tilt_signals.append(
+            {
+                "code": "CONSECUTIVE_LOSSES",
+                "severity": "MEDIUM",
+                "points": 20,
+                "count": consec_losses,
+                "detail": f"{consec_losses} consecutive losing trades",
+            }
+        )
+
+    tilt_score = max(0, min(100, tilt_score))
+
+    gp.daily_hp_remaining_pct = Decimal(str(round(daily_hp_remaining_pct, 2)))
+    gp.tilt_meter_score = tilt_score
+
+    auto_triggered_lock = False
+    if (daily_dd_used_ratio >= 0.90 or total_dd_used_ratio >= 0.90) and not account.is_hard_locked:
+        if (profile.enforcement_mode or "SOFT_ALERT").upper() == "HARD_LOCK":
+            await activate_hard_lock(
+                db=db,
+                account=account,
+                duration_minutes=int(profile.cooldown_minutes_default or 30),
+                reason="PROP_GUARD_90_PCT_DD_BREACH",
+                redis_mgr=redis_mgr if emit_alerts else None,
+            )
+            auto_triggered_lock = True
+        elif emit_alerts and redis_mgr is not None:
+            dispatcher = NotificationDispatcher(redis_mgr)
+            await dispatcher.dispatch_risk_event(
+                db=db,
+                user_id=account.user_id,
+                event_type="risk.alert",
+                payload={
+                    "account_id": str(account.id),
+                    "daily_dd_pct": clean_float(daily_dd_pct, 2),
+                    "daily_hp_remaining_pct": clean_float(daily_hp_remaining_pct, 2),
+                    "total_dd_pct": clean_float(total_dd_pct, 2),
+                    "tilt_score": tilt_score,
+                    "cooldown_minutes": int(profile.cooldown_minutes_default or 30),
+                    "severity": "CRITICAL",
+                },
+            )
+    elif emit_alerts and redis_mgr is not None and (daily_dd_used_ratio >= 0.70 or tilt_score >= 65):
+        dispatcher = NotificationDispatcher(redis_mgr)
+        ev_name = "tilt.alert" if tilt_score >= 65 else "risk.alert"
+        await dispatcher.dispatch_risk_event(
+            db=db,
+            user_id=account.user_id,
+            event_type=ev_name,
+            payload={
+                "account_id": str(account.id),
+                "daily_dd_pct": clean_float(daily_dd_pct, 2),
+                "daily_hp_remaining_pct": clean_float(daily_hp_remaining_pct, 2),
+                "total_dd_pct": clean_float(total_dd_pct, 2),
+                "tilt_score": tilt_score,
+                "tilt_signals": tilt_signals,
+                "cooldown_minutes": int(profile.cooldown_minutes_default or 30),
+                "severity": "WARNING",
+            },
+        )
+
+    await db.flush()
+    return {
+        "account_id": str(account.id),
+        "dd_calculation_basis": basis,
+        "daily_dd_pct": clean_float(daily_dd_pct, 2),
+        "daily_loss_limit_pct": clean_float(daily_limit_pct, 2),
+        "daily_hp_remaining_pct": clean_float(daily_hp_remaining_pct, 2),
+        "total_dd_pct": clean_float(total_dd_pct, 2),
+        "max_total_dd_pct": clean_float(max_total_limit, 2),
+        "phase_progress_pct": clean_float(phase_progress_pct, 2),
+        "consistency_max_day_share_pct": consistency_share_pct,
+        "consistency_ok": consistency_ok,
+        "in_news_blackout": in_news_blackout,
+        "next_high_news_mins": next_high_news_mins,
+        "next_high_news_title": next_high_news_title,
+        "tilt_meter_score": tilt_score,
+        "tilt_signals": tilt_signals,
+        "consecutive_losses": consec_losses,
+        "enforcement_mode": profile.enforcement_mode,
+        "is_hard_locked": account.is_hard_locked,
+        "hard_lock_until": ensure_utc(account.hard_lock_until).isoformat() if account.hard_lock_until else None,
+        "hard_lock_reason": account.hard_lock_reason,
+        "auto_triggered_lock": auto_triggered_lock,
+    }
+
+===== FILE: backend/app/services/storage.py =====
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import httpx
+
+from app.core.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
+
+
+class SupabaseStorageClient:
+    """Lightweight async httpx client for Supabase Storage REST API (no heavy SDK)."""
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(
+            self.settings.SUPABASE_URL
+            and self.settings.SUPABASE_SERVICE_ROLE_KEY
+            and self.settings.SUPABASE_STORAGE_BUCKET
+        )
+
+    def _headers(self, content_type: str | None = None) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self.settings.SUPABASE_SERVICE_ROLE_KEY}",
+            "apikey": self.settings.SUPABASE_SERVICE_ROLE_KEY,
+        }
+        if content_type:
+            headers["Content-Type"] = content_type
+        return headers
+
+    def _base_url(self) -> str:
+        return self.settings.SUPABASE_URL.rstrip("/")
+
+    async def upload_bytes(
+        self,
+        object_path: str,
+        data: bytes,
+        content_type: str = "image/png",
+        upsert: bool = True,
+    ) -> dict[str, Any]:
+        if not self.is_configured:
+            raise RuntimeError("Supabase Storage is not configured")
+
+        clean_path = object_path.lstrip("/")
+        bucket = self.settings.SUPABASE_STORAGE_BUCKET
+        url = f"{self._base_url()}/storage/v1/object/{bucket}/{clean_path}"
+        headers = self._headers(content_type=content_type)
+        headers["x-upsert"] = "true" if upsert else "false"
+
+        async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
+            resp = await client.post(url, content=data, headers=headers)
+            if resp.status_code not in (200, 201):
+                logger.error(
+                    "Supabase upload failed (%s) for %s: %s",
+                    resp.status_code,
+                    clean_path,
+                    resp.text[:300],
+                )
+                raise RuntimeError(f"Supabase upload failed with status {resp.status_code}")
+            return resp.json()
+
+    async def create_signed_url(
+        self,
+        object_path: str,
+        expires_in: int | None = None,
+    ) -> str | None:
+        if not self.is_configured:
+            return None
+
+        clean_path = object_path.lstrip("/")
+        bucket = self.settings.SUPABASE_STORAGE_BUCKET
+        ttl = expires_in or self.settings.SIGNED_URL_TTL_SECONDS
+        url = f"{self._base_url()}/storage/v1/object/sign/{bucket}/{clean_path}"
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+                resp = await client.post(
+                    url,
+                    json={"expiresIn": ttl},
+                    headers=self._headers(content_type="application/json"),
+                )
+                if resp.status_code != 200:
+                    logger.warning(
+                        "Failed to sign URL for %s: %s %s",
+                        clean_path,
+                        resp.status_code,
+                        resp.text[:200],
+                    )
+                    return None
+                payload = resp.json()
+                signed_part = payload.get("signedURL") or payload.get("signedUrl")
+                if not signed_part:
+                    return None
+                if signed_part.startswith("http"):
+                    return signed_part
+                if signed_part.startswith("/storage/v1"):
+                    return f"{self._base_url()}{signed_part}"
+                return f"{self._base_url()}/storage/v1{signed_part}"
+        except Exception as exc:
+            logger.warning("Signed URL generation error for %s: %s", clean_path, exc)
+            return None
+
+    async def download_bytes(self, object_path: str) -> bytes | None:
+        if not self.is_configured:
+            return None
+        clean_path = object_path.lstrip("/")
+        bucket = self.settings.SUPABASE_STORAGE_BUCKET
+        url = f"{self._base_url()}/storage/v1/object/{bucket}/{clean_path}"
+        try:
+            async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+                resp = await client.get(url, headers=self._headers())
+                if resp.status_code != 200:
+                    logger.warning("Storage download failed (%s) for %s", resp.status_code, clean_path)
+                    return None
+                return resp.content
+        except Exception as exc:
+            logger.warning("Storage download error for %s: %s", clean_path, exc)
+            return None
+
+    async def delete_object(self, object_path: str) -> bool:
+        if not self.is_configured:
+            return False
+        clean_path = object_path.lstrip("/")
+        bucket = self.settings.SUPABASE_STORAGE_BUCKET
+        url = f"{self._base_url()}/storage/v1/object/{bucket}"
+        try:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+                resp = await client.request(
+                    "DELETE",
+                    url,
+                    json={"prefixes": [clean_path]},
+                    headers=self._headers(content_type="application/json"),
+                )
+                return resp.status_code in (200, 204)
+        except Exception as exc:
+            logger.warning("Delete object failed for %s: %s", clean_path, exc)
+            return False
+
+
+storage_client = SupabaseStorageClient()
+
+===== FILE: backend/app/services/verified_cards.py =====
+from __future__ import annotations
+
+import html
+import io
+import statistics
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.models.ai_gamification import GamificationProfile
+from app.models.trading import Trade
+from app.models.user import User
+from app.services.quant_engine import CLOSED_TRADE_STATUSES, clean_float, compute_backtest_stats
+
+try:
+    from PIL import Image, ImageDraw
+except ImportError:  # pragma: no cover
+    Image = None
+    ImageDraw = None
+
+
+async def build_balance_free_metrics(db: AsyncSession, user: User) -> dict[str, Any]:
+    """Build R-normalized, zero-USD-balance trader metrics for cards & mentor sharing."""
+    gp = (
+        await db.execute(select(GamificationProfile).where(GamificationProfile.user_id == user.id))
+    ).scalar_one_or_none()
+    trades = list(
+        (
+            await db.execute(
+                select(Trade)
+                .options(selectinload(Trade.journal_entry))
+                .where(
+                    Trade.user_id == user.id,
+                    Trade.status.in_(list(CLOSED_TRADE_STATUSES)),
+                )
+                .order_by(Trade.close_time.desc().nulls_last(), Trade.open_time.desc().nulls_last())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    bt = compute_backtest_stats(trades)
+    disc_vals = [float(t.discipline_score) for t in trades if t.discipline_score is not None]
+
+    return {
+        "username": user.username,
+        "level_rank": gp.level_rank if gp else "Rookie",
+        "league_tier": gp.league_tier if gp else "Bronze",
+        "total_xp": gp.total_xp if gp else 0,
+        "current_discipline_streak": gp.current_discipline_streak if gp else 0,
+        "closed_trades": bt["total_trades"],
+        "win_rate_pct": bt["win_rate_pct"],
+        "expectancy_r": bt["expectancy_r"],
+        "profit_factor": bt["profit_factor"],
+        "total_r": bt["total_r"],
+        "avg_discipline_score": clean_float(statistics.mean(disc_vals), 1) if disc_vals else None,
+        "recent_trades": trades,
+    }
+
+
+def render_verified_card_svg(metrics: dict[str, Any]) -> str:
+    """Render crisp balance-free Verified Performance Card in pure SVG."""
+    username = html.escape(str(metrics.get("username") or "Trader"))
+    level_rank = html.escape(str(metrics.get("level_rank") or "Rookie"))
+    league_tier = html.escape(str(metrics.get("league_tier") or "Bronze"))
+    disc = metrics.get("avg_discipline_score")
+    disc_str = f"{disc:.1f}/100" if disc is not None else "—"
+    wr = metrics.get("win_rate_pct")
+    wr_str = f"{wr:.1f}%" if wr is not None else "—"
+    exp = metrics.get("expectancy_r")
+    exp_str = f"{exp:+.2f}R" if exp is not None else "—"
+    pf = metrics.get("profit_factor")
+    pf_str = f"{pf:.2f}" if pf is not None else "∞"
+    tot_r = metrics.get("total_r")
+    tot_r_str = f"{tot_r:+.2f}R" if tot_r is not None else "0.00R"
+    streak = int(metrics.get("current_discipline_streak") or 0)
+    trades_count = int(metrics.get("closed_trades") or 0)
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="800" height="440" viewBox="0 0 800 440">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090D16"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="440" rx="24" fill="url(#bg)" stroke="#1E293B" stroke-width="2"/>
+  <rect x="0" y="0" width="800" height="6" fill="url(#accent)"/>
+  <text x="40" y="56" fill="#06B6D4" font-family="Inter, Arial, sans-serif" font-size="14" font-weight="700" letter-spacing="2">EDGEPULSE AI • VERIFIED TELEMETRY CARD</text>
+  <text x="40" y="96" fill="#F8FAFC" font-family="Inter, Arial, sans-serif" font-size="30" font-weight="700">{username}</text>
+  <rect x="570" y="54" width="190" height="38" rx="19" fill="#10B981" fill-opacity="0.16" stroke="#10B981"/>
+  <text x="665" y="79" text-anchor="middle" fill="#34D399" font-family="Inter, Arial, sans-serif" font-size="14" font-weight="700">{level_rank} • {league_tier}</text>
+
+  <rect x="40" y="132" width="228" height="118" rx="16" fill="#111827" stroke="#1E293B"/>
+  <text x="60" y="164" fill="#94A3B8" font-family="Inter, Arial, sans-serif" font-size="13">DISCIPLINE SCORE</text>
+  <text x="60" y="216" fill="#10B981" font-family="JetBrains Mono, monospace" font-size="32" font-weight="700">{disc_str}</text>
+
+  <rect x="286" y="132" width="228" height="118" rx="16" fill="#111827" stroke="#1E293B"/>
+  <text x="306" y="164" fill="#94A3B8" font-family="Inter, Arial, sans-serif" font-size="13">CUMULATIVE R-MULTIPLE</text>
+  <text x="306" y="216" fill="#06B6D4" font-family="JetBrains Mono, monospace" font-size="32" font-weight="700">{tot_r_str}</text>
+
+  <rect x="532" y="132" width="228" height="118" rx="16" fill="#111827" stroke="#1E293B"/>
+  <text x="552" y="164" fill="#94A3B8" font-family="Inter, Arial, sans-serif" font-size="13">EXPECTANCY / TRADE</text>
+  <text x="552" y="216" fill="#F8FAFC" font-family="JetBrains Mono, monospace" font-size="32" font-weight="700">{exp_str}</text>
+
+  <rect x="40" y="270" width="170" height="96" rx="14" fill="#111827" stroke="#1E293B"/>
+  <text x="56" y="298" fill="#94A3B8" font-family="Inter, Arial, sans-serif" font-size="12">WIN RATE</text>
+  <text x="56" y="340" fill="#F8FAFC" font-family="JetBrains Mono, monospace" font-size="24" font-weight="700">{wr_str}</text>
+
+  <rect x="223" y="270" width="170" height="96" rx="14" fill="#111827" stroke="#1E293B"/>
+  <text x="239" y="298" fill="#94A3B8" font-family="Inter, Arial, sans-serif" font-size="12">PROFIT FACTOR</text>
+  <text x="239" y="340" fill="#F8FAFC" font-family="JetBrains Mono, monospace" font-size="24" font-weight="700">{pf_str}</text>
+
+  <rect x="406" y="270" width="170" height="96" rx="14" fill="#111827" stroke="#1E293B"/>
+  <text x="422" y="298" fill="#94A3B8" font-family="Inter, Arial, sans-serif" font-size="12">DISCIPLINE STREAK</text>
+  <text x="422" y="340" fill="#F59E0B" font-family="JetBrains Mono, monospace" font-size="24" font-weight="700">{streak}</text>
+
+  <rect x="589" y="270" width="171" height="96" rx="14" fill="#111827" stroke="#1E293B"/>
+  <text x="605" y="298" fill="#94A3B8" font-family="Inter, Arial, sans-serif" font-size="12">VERIFIED TRADES</text>
+  <text x="605" y="340" fill="#F8FAFC" font-family="JetBrains Mono, monospace" font-size="24" font-weight="700">{trades_count}</text>
+
+  <text x="40" y="408" fill="#64748B" font-family="Inter, Arial, sans-serif" font-size="12">BALANCE-FREE BROKER EXECUTION AUDIT • {ts}</text>
+  <text x="760" y="408" text-anchor="end" fill="#10B981" font-family="JetBrains Mono, monospace" font-size="12">journal.samogroup.company</text>
+</svg>"""
+
+
+def render_verified_card_png(metrics: dict[str, Any]) -> bytes:
+    """Render institutional dark-mode PNG card using lightweight Pillow (zero heavy libs)."""
+    if Image is None or ImageDraw is None:
+        return render_verified_card_svg(metrics).encode("utf-8")
+
+    img = Image.new("RGB", (800, 440), color=(9, 13, 22))
+    draw = ImageDraw.Draw(img)
+
+    draw.rectangle([(0, 0), (800, 6)], fill=(16, 185, 129))
+    draw.rounded_rectangle([(12, 12), (788, 428)], radius=20, outline=(30, 41, 59), width=2)
+
+    username = str(metrics.get("username") or "Trader")
+    level_rank = str(metrics.get("level_rank") or "Rookie")
+    league_tier = str(metrics.get("league_tier") or "Bronze")
+    disc = metrics.get("avg_discipline_score")
+    disc_str = f"{disc:.1f}/100" if disc is not None else "-"
+    tot_r = metrics.get("total_r") or 0.0
+    exp = metrics.get("expectancy_r")
+    exp_str = f"{exp:+.2f}R" if exp is not None else "-"
+    wr = metrics.get("win_rate_pct")
+    wr_str = f"{wr:.1f}%" if wr is not None else "-"
+    pf = metrics.get("profit_factor")
+    pf_str = f"{pf:.2f}" if pf is not None else "INF"
+    streak = int(metrics.get("current_discipline_streak") or 0)
+    trades_count = int(metrics.get("closed_trades") or 0)
+
+    draw.text((40, 36), "EDGEPULSE AI - VERIFIED PERFORMANCE CARD", fill=(6, 182, 212))
+    draw.text((40, 68), f"{username}   [{level_rank} | {league_tier}]", fill=(248, 250, 252))
+
+    cards = [
+        (40, 125, 268, 240, "DISCIPLINE SCORE", disc_str, (16, 185, 129)),
+        (286, 125, 514, 240, "TOTAL R-MULTIPLE", f"{tot_r:+.2f}R", (6, 182, 212)),
+        (532, 125, 760, 240, "EXPECTANCY", exp_str, (248, 250, 252)),
+        (40, 260, 210, 360, "WIN RATE", wr_str, (248, 250, 252)),
+        (223, 260, 393, 360, "PROFIT FACTOR", pf_str, (248, 250, 252)),
+        (406, 260, 576, 360, "STREAK", str(streak), (245, 158, 11)),
+        (589, 260, 760, 360, "TRADES", str(trades_count), (248, 250, 252)),
+    ]
+    for x1, y1, x2, y2, lbl, val, clr in cards:
+        draw.rounded_rectangle([(x1, y1), (x2, y2)], radius=14, fill=(17, 24, 39), outline=(30, 41, 59))
+        draw.text((x1 + 16, y1 + 18), lbl, fill=(148, 163, 184))
+        draw.text((x1 + 16, y1 + 52), val, fill=clr)
+
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    draw.text((40, 396), f"BALANCE-FREE BROKER EXECUTION AUDIT | {ts}", fill=(100, 116, 139))
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+===== FILE: backend/app/workers/arq_worker.py =====
+from __future__ import annotations
+
+import gc
+import logging
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+from arq import cron
+from sqlalchemy import func, select
+
+from app.core.config import get_settings
+from app.core.db import AsyncSessionLocal
+from app.core.redis import build_arq_redis_settings, redis_manager
+from app.models import (
+    EaCommandQueue,
+    NotificationPreference,
+    Trade,
+    TradeCandle,
+    TradeMedia,
+    User,
+)
+from app.services.cold_start import refresh_dna_calibration_stage
+from app.services.economic_calendar import evaluate_trade_news_proximity, sync_economic_calendar
+from app.services.gamification import evaluate_and_apply_trade_gamification
+from app.services.gemini_ai import GeminiService
+from app.services.quant_engine import analyze_pre_entry_candles, ensure_utc
+from app.services.storage import storage_client
+
+logger = logging.getLogger(__name__)
+
+
+async def startup(ctx: dict[str, Any]) -> None:
+    await redis_manager.connect()
+    ctx["redis_manager"] = redis_manager
+    logger.info("ARQ Worker started (Low-RAM VPS Profile)")
+
+
+async def shutdown(ctx: dict[str, Any]) -> None:
+    await redis_manager.close()
+    logger.info("ARQ Worker stopped")
+
+
+async def process_trade_opened(ctx: dict[str, Any], trade_id_str: str) -> dict[str, Any]:
+    """Post-ingest enrichment for opened trades and omnichannel fanout."""
+    trade_id = UUID(trade_id_str)
+    async with AsyncSessionLocal() as db:
+        trade = await db.get(Trade, trade_id)
+        if not trade:
+            return {"status": "not_found", "trade_id": trade_id_str}
+
+        updated = False
+        if trade.market_regime is None:
+            candles = (
+                await db.execute(
+                    select(TradeCandle)
+                    .where(
+                        TradeCandle.trade_id == trade.id,
+                        TradeCandle.bar_phase == "PRE_ENTRY",
+                    )
+                    .order_by(TradeCandle.bar_time.asc())
+                )
+            ).scalars().all()
+            if candles:
+                pre_quant = analyze_pre_entry_candles(
+                    candles=candles,
+                    entry_price=trade.actual_entry_price,
+                    initial_sl=trade.initial_sl,
+                    open_time=ensure_utc(trade.open_time),
+                )
+                if trade.atr_entry is None and pre_quant["atr_entry"] is not None:
+                    from decimal import Decimal
+
+                    trade.atr_entry = Decimal(str(pre_quant["atr_entry"]))
+                if pre_quant["atr_avg"] is not None:
+                    from decimal import Decimal
+
+                    trade.atr_avg = Decimal(str(pre_quant["atr_avg"]))
+                if pre_quant["volatility_percentile"] is not None:
+                    from decimal import Decimal
+
+                    trade.volatility_percentile = Decimal(str(pre_quant["volatility_percentile"]))
+                if trade.stop_to_atr_ratio is None and pre_quant["stop_to_atr_ratio"] is not None:
+                    from decimal import Decimal
+
+                    trade.stop_to_atr_ratio = Decimal(str(pre_quant["stop_to_atr_ratio"]))
+                trade.market_regime = pre_quant["market_regime"]
+                updated = True
+
+        if trade.news_proximity is None:
+            trade.news_proximity = await evaluate_trade_news_proximity(
+                db=db,
+                symbol=trade.symbol,
+                open_time=ensure_utc(trade.open_time),
+                close_time=ensure_utc(trade.close_time),
+            )
+            updated = True
+
+        if updated:
+            await db.commit()
+
+        pref_stmt = select(NotificationPreference).where(
+            NotificationPreference.user_id == trade.user_id
+        )
+        pref = (await db.execute(pref_stmt)).scalar_one_or_none()
+        channels = pref.trade_qna_channels if pref else ["TELEGRAM", "WEB"]
+
+    await redis_manager.publish_user_event(
+        str(trade.user_id),
+        "trade.enriched",
+        {
+            "trade_id": str(trade.id),
+            "symbol": trade.symbol,
+            "direction": trade.direction,
+            "status": trade.status,
+            "market_regime": trade.market_regime,
+            "news_proximity": trade.news_proximity,
+            "channels": channels,
+        },
+    )
+    return {"status": "ok", "trade_id": trade_id_str}
+
+
+async def process_trade_closed(ctx: dict[str, Any], trade_id_str: str) -> dict[str, Any]:
+    """Recalculate DNA stage and Process Discipline Score on closed trade."""
+    trade_id = UUID(trade_id_str)
+    async with AsyncSessionLocal() as db:
+        trade = await db.get(Trade, trade_id)
+        if not trade:
+            return {"status": "not_found", "trade_id": trade_id_str}
+
+        await evaluate_and_apply_trade_gamification(db, trade.id)
+        dna_snap = await refresh_dna_calibration_stage(db, trade.user_id)
+        closed_count = int(dna_snap.get("total_tracked_trades") or 0)
+        await db.commit()
+
+    await redis_manager.publish_user_event(
+        str(trade.user_id),
+        "trade.closed_processed",
+        {
+            "trade_id": str(trade.id),
+            "closed_count": closed_count,
+            "rr_realized": float(trade.rr_realized) if trade.rr_realized is not None else None,
+            "discipline_score": trade.discipline_score,
+        },
+    )
+    gc.collect()
+    return {"status": "ok", "trade_id": trade_id_str, "closed_count": closed_count}
+
+
+async def request_post_exit_bars(
+    ctx: dict[str, Any],
+    trade_id_str: str,
+    window_type: str = "FIXED_30M",
+) -> dict[str, Any]:
+    """Queue a FETCH_POST_EXIT_BARS command into ea_command_queue for the EA Bridge."""
+    trade_id = UUID(trade_id_str)
+    normalized_window = window_type.strip().upper()[:24]
+    async with AsyncSessionLocal() as db:
+        trade = await db.get(Trade, trade_id)
+        if not trade:
+            return {"status": "not_found", "trade_id": trade_id_str}
+
+        bars_count = 15 if normalized_window == "FIXED_30M" else 25
+        timeframe = trade.entry_tf or "M15"
+        close_dt = ensure_utc(trade.close_time) or datetime.now(timezone.utc)
+
+        cmd = EaCommandQueue(
+            account_id=trade.account_id,
+            command_type="FETCH_POST_EXIT_BARS",
+            payload={
+                "trade_id": str(trade.id),
+                "broker_ticket": trade.broker_ticket,
+                "symbol": trade.symbol,
+                "timeframe": timeframe,
+                "window_type": normalized_window,
+                "bars_count": bars_count,
+                "close_time_iso": close_dt.isoformat(),
+            },
+            status="PENDING",
+        )
+        db.add(cmd)
+        await db.commit()
+        await db.refresh(cmd)
+
+    await redis_manager.publish_user_event(
+        str(trade.user_id),
+        "command.queued",
+        {
+            "command_id": str(cmd.id),
+            "command_type": "FETCH_POST_EXIT_BARS",
+            "trade_id": str(trade.id),
+            "window_type": normalized_window,
+        },
+    )
+    return {"status": "queued", "command_id": str(cmd.id), "window_type": normalized_window}
+
+
+async def sync_economic_calendar_job(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Scheduled 6-hour ForexFactory economic calendar sync."""
+    async with AsyncSessionLocal() as db:
+        result = await sync_economic_calendar(db)
+        await db.commit()
+    gc.collect()
+    return result
+
+
+async def run_daily_debrief_cron(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Generate automated end-of-day AI debriefs when GEMINI_API_KEY is configured."""
+    cfg = get_settings()
+    if not cfg.GEMINI_API_KEY:
+        return {"skipped": "gemini_unconfigured"}
+
+    gemini = GeminiService(settings=cfg)
+    generated = 0
+    async with AsyncSessionLocal() as db:
+        users = (await db.execute(select(User).where(User.is_active.is_(True)))).scalars().all()
+        for user in users:
+            try:
+                await gemini.generate_debrief(db, user, period_days=1, channel="WORKER")
+                generated += 1
+            except Exception as exc:
+                logger.warning("Daily debrief failed for user %s: %s", user.id, exc)
+    gc.collect()
+    return {"period": "DAILY", "generated": generated}
+
+
+async def run_weekly_debrief_cron(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Generate automated weekly AI debriefs & boss-fight quests."""
+    cfg = get_settings()
+    if not cfg.GEMINI_API_KEY:
+        return {"skipped": "gemini_unconfigured"}
+
+    gemini = GeminiService(settings=cfg)
+    generated = 0
+    async with AsyncSessionLocal() as db:
+        users = (await db.execute(select(User).where(User.is_active.is_(True)))).scalars().all()
+        for user in users:
+            try:
+                await gemini.generate_debrief(db, user, period_days=7, channel="WORKER")
+                generated += 1
+            except Exception as exc:
+                logger.warning("Weekly debrief failed for user %s: %s", user.id, exc)
+    gc.collect()
+    return {"period": "WEEKLY", "generated": generated}
+
+
+async def index_trade_media(ctx: dict[str, Any], media_id_str: str) -> dict[str, Any]:
+    """Generate fresh signed URL metadata for uploaded EA screenshot/voice media."""
+    media_id = UUID(media_id_str)
+    async with AsyncSessionLocal() as db:
+        media = await db.get(TradeMedia, media_id)
+        if not media:
+            return {"status": "not_found", "media_id": media_id_str}
+
+        signed_url = await storage_client.create_signed_url(media.storage_path)
+        media.public_signed_meta = {
+            "bucket": get_settings().SUPABASE_STORAGE_BUCKET,
+            "indexed_at": datetime.now(timezone.utc).isoformat(),
+            "has_signed_url": bool(signed_url),
+        }
+        await db.commit()
+
+    gc.collect()
+    return {"status": "ok", "media_id": media_id_str, "signed": bool(signed_url)}
+
+
+class WorkerSettings:
+    functions = [
+        process_trade_opened,
+        process_trade_closed,
+        request_post_exit_bars,
+        sync_economic_calendar_job,
+        run_daily_debrief_cron,
+        run_weekly_debrief_cron,
+        index_trade_media,
+    ]
+    cron_jobs = [
+        cron(sync_economic_calendar_job, hour={0, 6, 12, 18}, minute=5),
+        cron(run_daily_debrief_cron, hour={21}, minute=15),
+        cron(run_weekly_debrief_cron, weekday={6}, hour={19}, minute=0),
+    ]
+    on_startup = startup
+    on_shutdown = shutdown
+    redis_settings = build_arq_redis_settings(get_settings().REDIS_URL)
+    max_jobs = 5
+    keep_result = 60
+    poll_delay = 1.0
+    job_timeout = 120
