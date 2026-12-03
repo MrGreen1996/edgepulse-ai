@@ -1,0 +1,3870 @@
+===== FILE: backend/app/api/v1/admin.py =====
+from __future__ import annotations
+
+import csv
+import io
+import json
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query, Request, Response, status
+from pydantic import BaseModel, Field
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_db, get_redis, require_admin_user
+from app.core.redis import RedisManager
+from app.core.responses import AppError, api_success
+from app.models.admin import (
+    AdminAuditLog,
+    AdminBroadcast,
+    SubscriptionPlan,
+    UserNotification,
+    UserSubscription,
+)
+from app.models.ai_gamification import AiInteractionAndDebrief
+from app.models.trading import Trade, TradingAccount
+from app.models.user import AuthToken, User
+from app.services.admin_broadcast import AdminBroadcastService
+from app.services.quant_engine import ensure_utc
+from app.services.subscription import (
+    ensure_default_plans_seeded,
+    serialize_plan,
+)
+
+router = APIRouter(prefix="/admin", tags=["Admin Enterprise"])
+
+
+def get_admin_broadcast_service() -> AdminBroadcastService:
+    return AdminBroadcastService()
+
+
+class BlockUserRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class UpdateUserRoleRequest(BaseModel):
+    role: Literal["trader", "admin"]
+
+
+class AdminUserPatchRequest(BaseModel):
+    full_name: str | None = Field(default=None, max_length=160)
+    locale: Literal["fa", "en"] | None = None
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    role: Literal["trader", "admin"] | None = None
+    is_active: bool | None = None
+
+
+class AssignSubscriptionRequest(BaseModel):
+    plan_code: str = Field(..., min_length=2, max_length=64)
+    expires_days: int | None = Field(default=30, ge=1, le=3650)
+    admin_notes: str | None = Field(default=None, max_length=1000)
+    reset_quota: bool = True
+
+
+class AdminPlanCreateRequest(BaseModel):
+    code: str = Field(..., min_length=2, max_length=64)
+    name_fa: str = Field(..., min_length=1, max_length=120)
+    name_en: str = Field(..., min_length=1, max_length=120)
+    description_fa: str | None = Field(default=None, max_length=2000)
+    description_en: str | None = Field(default=None, max_length=2000)
+    price_usd: Decimal = Field(default=Decimal("0.00"), ge=0)
+    price_irr: int | None = Field(default=None, ge=0)
+    billing_cycle: Literal["MONTHLY", "YEARLY", "LIFETIME"] = "MONTHLY"
+    max_trading_accounts: int = Field(default=1, ge=-1, le=1000)
+    monthly_ai_requests: int = Field(default=30, ge=-1, le=1000000)
+    features_json: dict[str, Any] = Field(default_factory=dict)
+    sort_order: int = Field(default=10, ge=0, le=999)
+    is_active: bool = True
+
+
+class AdminPlanPatchRequest(BaseModel):
+    name_fa: str | None = Field(default=None, min_length=1, max_length=120)
+    name_en: str | None = Field(default=None, min_length=1, max_length=120)
+    description_fa: str | None = Field(default=None, max_length=2000)
+    description_en: str | None = Field(default=None, max_length=2000)
+    price_usd: Decimal | None = Field(default=None, ge=0)
+    price_irr: int | None = Field(default=None, ge=0)
+    billing_cycle: Literal["MONTHLY", "YEARLY", "LIFETIME"] | None = None
+    max_trading_accounts: int | None = Field(default=None, ge=-1, le=1000)
+    monthly_ai_requests: int | None = Field(default=None, ge=-1, le=1000000)
+    features_json: dict[str, Any] | None = None
+    sort_order: int | None = Field(default=None, ge=0, le=999)
+    is_active: bool | None = None
+
+
+class AdminBroadcastJsonRequest(BaseModel):
+    audience_type: Literal["ALL", "PLAN", "USER", "ACTIVE_ONLY", "EA_CONNECTED"] = "ALL"
+    target_user_id: UUID | None = None
+    target_plan_code: str | None = Field(default=None, max_length=64)
+    media_type: Literal["TEXT", "PHOTO", "VIDEO", "VOICE", "DOCUMENT"] = "TEXT"
+    title: str = Field(..., min_length=1, max_length=200)
+    body_text: str = Field(..., min_length=1, max_length=4000)
+    channels: list[Literal["IN_APP", "TELEGRAM"]] = Field(default_factory=lambda: ["IN_APP", "TELEGRAM"])
+
+
+def _record_audit_log(
+    db: AsyncSession,
+    *,
+    admin_user_id: UUID,
+    action: str,
+    target_type: str,
+    target_id: str,
+    details: dict[str, Any] | None = None,
+) -> None:
+    db.add(
+        AdminAuditLog(
+            admin_user_id=admin_user_id,
+            action=action[:64],
+            target_type=target_type[:64],
+            target_id=target_id[:128],
+            details_json=details,
+        )
+    )
+
+
+async def _active_plan_map(db: AsyncSession, user_ids: list[UUID]) -> dict[UUID, dict[str, Any]]:
+    plans = await ensure_default_plans_seeded(db)
+    plan_by_id = {p.id: p for p in plans}
+    free_plan = next((p for p in plans if p.code.upper() == "FREE"), plans[0])
+    if not user_ids:
+        return {}
+
+    subs = (
+        await db.execute(
+            select(UserSubscription)
+            .where(
+                UserSubscription.user_id.in_(user_ids),
+                UserSubscription.status == "ACTIVE",
+            )
+            .order_by(UserSubscription.created_at.desc())
+        )
+    ).scalars().all()
+
+    now = datetime.now(timezone.utc)
+    result: dict[UUID, dict[str, Any]] = {}
+    for sub in subs:
+        if sub.user_id in result:
+            continue
+        if sub.expires_at is not None:
+            exp = ensure_utc(sub.expires_at)
+            if exp is not None and exp <= now:
+                continue
+        plan = plan_by_id.get(sub.plan_id, free_plan)
+        result[sub.user_id] = {
+            "plan_code": plan.code,
+            "plan_name_en": plan.name_en,
+            "plan_name_fa": plan.name_fa,
+            "subscription_status": sub.status,
+            "ai_requests_used_this_month": sub.ai_requests_used_this_month,
+            "monthly_ai_requests": plan.monthly_ai_requests,
+            "max_trading_accounts": plan.max_trading_accounts,
+            "expires_at": ensure_utc(sub.expires_at).isoformat() if sub.expires_at else None,
+        }
+
+    for uid in user_ids:
+        if uid not in result:
+            result[uid] = {
+                "plan_code": free_plan.code,
+                "plan_name_en": free_plan.name_en,
+                "plan_name_fa": free_plan.name_fa,
+                "subscription_status": "ACTIVE",
+                "ai_requests_used_this_month": 0,
+                "monthly_ai_requests": free_plan.monthly_ai_requests,
+                "max_trading_accounts": free_plan.max_trading_accounts,
+                "expires_at": None,
+            }
+    return result
+
+
+@router.get("/overview")
+async def get_admin_overview(
+    _admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await ensure_default_plans_seeded(db)
+    now = datetime.now(timezone.utc)
+    since_30d = now - timedelta(days=30)
+    since_14d = now - timedelta(days=13)
+
+    total_users = int((await db.execute(select(func.count(User.id)))).scalar() or 0)
+    active_users = int(
+        (await db.execute(select(func.count(User.id)).where(User.is_active.is_(True)))).scalar() or 0
+    )
+    blocked_users = total_users - active_users
+
+    total_accounts = int((await db.execute(select(func.count(TradingAccount.id)))).scalar() or 0)
+    connected_accounts_now = int(
+        (
+            await db.execute(
+                select(func.count(TradingAccount.id)).where(
+                    TradingAccount.last_heartbeat_at >= (now - timedelta(seconds=90))
+                )
+            )
+        ).scalar()
+        or 0
+    )
+
+    total_trades = int((await db.execute(select(func.count(Trade.id)))).scalar() or 0)
+    history_trades = int(
+        (await db.execute(select(func.count(Trade.id)).where(Trade.is_imported_history.is_(True)))).scalar() or 0
+    )
+    live_trades = total_trades - history_trades
+
+    ai_rows_30d = (
+        await db.execute(
+            select(
+                AiInteractionAndDebrief.created_at,
+                AiInteractionAndDebrief.tokens_used,
+            ).where(AiInteractionAndDebrief.created_at >= since_30d)
+        )
+    ).all()
+    ai_calls_30d = len(ai_rows_30d)
+    tokens_used_30d = sum(int(row[1] or 0) for row in ai_rows_30d)
+
+    daily_map: dict[str, dict[str, Any]] = {}
+    for offset in range(14):
+        day_str = (since_14d + timedelta(days=offset)).date().isoformat()
+        daily_map[day_str] = {"date": day_str, "ai_calls": 0, "tokens": 0}
+    for created_at, tokens_used in ai_rows_30d:
+        dt = ensure_utc(created_at)
+        if dt is None:
+            continue
+        key = dt.date().isoformat()
+        if key in daily_map:
+            daily_map[key]["ai_calls"] += 1
+            daily_map[key]["tokens"] += int(tokens_used or 0)
+
+    all_user_ids = list((await db.execute(select(User.id))).scalars().all())
+    plan_map = await _active_plan_map(db, all_user_ids)
+    plan_counts: dict[str, int] = {}
+    for pinfo in plan_map.values():
+        code = pinfo["plan_code"]
+        plan_counts[code] = plan_counts.get(code, 0) + 1
+
+    total_broadcasts = int((await db.execute(select(func.count(AdminBroadcast.id)))).scalar() or 0)
+    await db.commit()
+
+    return api_success(
+        {
+            "total_users": total_users,
+            "active_users": active_users,
+            "blocked_users": blocked_users,
+            "total_accounts": total_accounts,
+            "connected_accounts_now": connected_accounts_now,
+            "total_trades": total_trades,
+            "live_trades_count": live_trades,
+            "history_trades_count": history_trades,
+            "ai_calls_30d": ai_calls_30d,
+            "tokens_used_30d": tokens_used_30d,
+            "daily_ai_usage": list(daily_map.values()),
+            "plan_breakdown": [{"plan_code": k, "users_count": v} for k, v in sorted(plan_counts.items())],
+            "total_broadcasts": total_broadcasts,
+        }
+    )
+
+
+@router.get("/users")
+async def list_admin_users(
+    q: str | None = Query(default=None),
+    role: str | None = Query(default=None),
+    is_active: bool | None = Query(default=None),
+    plan_code: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    _admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(User).order_by(User.created_at.desc())
+    if q and q.strip():
+        needle = f"%{q.strip()}%"
+        filters = [
+            User.username.ilike(needle),
+            User.full_name.ilike(needle),
+            User.phone_number.ilike(needle),
+        ]
+        if q.strip().isdigit():
+            filters.append(User.telegram_id == int(q.strip()))
+        stmt = stmt.where(or_(*filters))
+    if role and role.strip().lower() in {"trader", "admin"}:
+        stmt = stmt.where(User.role == role.strip().lower())
+    if is_active is not None:
+        stmt = stmt.where(User.is_active.is_(is_active))
+
+    all_matching = list((await db.execute(stmt)).scalars().all())
+    plan_map = await _active_plan_map(db, [u.id for u in all_matching])
+    if plan_code and plan_code.strip() and plan_code.upper() != "ALL":
+        desired_code = plan_code.strip().upper()
+        all_matching = [u for u in all_matching if plan_map[u.id]["plan_code"].upper() == desired_code]
+
+    total = len(all_matching)
+    offset = (page - 1) * page_size
+    page_users = all_matching[offset : offset + page_size]
+    page_ids = [u.id for u in page_users]
+
+    acct_counts: dict[UUID, int] = {}
+    trade_counts: dict[UUID, int] = {}
+    ai_counts: dict[UUID, int] = {}
+    if page_ids:
+        for uid, cnt in (
+            await db.execute(
+                select(TradingAccount.user_id, func.count(TradingAccount.id))
+                .where(TradingAccount.user_id.in_(page_ids))
+                .group_by(TradingAccount.user_id)
+            )
+        ).all():
+            acct_counts[uid] = int(cnt or 0)
+        for uid, cnt in (
+            await db.execute(
+                select(Trade.user_id, func.count(Trade.id))
+                .where(Trade.user_id.in_(page_ids))
+                .group_by(Trade.user_id)
+            )
+        ).all():
+            trade_counts[uid] = int(cnt or 0)
+        for uid, cnt in (
+            await db.execute(
+                select(AiInteractionAndDebrief.user_id, func.count(AiInteractionAndDebrief.id))
+                .where(AiInteractionAndDebrief.user_id.in_(page_ids))
+                .group_by(AiInteractionAndDebrief.user_id)
+            )
+        ).all():
+            ai_counts[uid] = int(cnt or 0)
+
+    items = []
+    for u in page_users:
+        pinfo = plan_map[u.id]
+        items.append(
+            {
+                "id": str(u.id),
+                "username": u.username,
+                "full_name": u.full_name,
+                "phone_number": u.phone_number,
+                "telegram_id": u.telegram_id,
+                "locale": u.locale,
+                "role": u.role,
+                "is_active": bool(u.is_active),
+                "blocked_reason": u.blocked_reason,
+                "onboarding_completed": bool(u.onboarding_completed),
+                "history_import_consent": u.history_import_consent,
+                "last_active_at": ensure_utc(u.last_active_at).isoformat() if u.last_active_at else None,
+                "created_at": ensure_utc(u.created_at).isoformat() if u.created_at else None,
+                "accounts_count": acct_counts.get(u.id, 0),
+                "trades_count": trade_counts.get(u.id, 0),
+                "ai_calls_total": ai_counts.get(u.id, 0),
+                **pinfo,
+            }
+        )
+
+    await db.commit()
+    return api_success(
+        {
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
+    )
+
+
+@router.get("/users/{user_id}")
+async def get_admin_user_detail(
+    user_id: UUID,
+    _admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await db.get(User, user_id)
+    if user is None:
+        raise AppError(
+            code="USER_NOT_FOUND",
+            message="User not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    plan_map = await _active_plan_map(db, [user.id])
+    accounts = (
+        await db.execute(select(TradingAccount).where(TradingAccount.user_id == user.id))
+    ).scalars().all()
+    trades_count = int(
+        (await db.execute(select(func.count(Trade.id)).where(Trade.user_id == user.id))).scalar() or 0
+    )
+    ai_calls = int(
+        (
+            await db.execute(
+                select(func.count(AiInteractionAndDebrief.id)).where(
+                    AiInteractionAndDebrief.user_id == user.id
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    logs = (
+        await db.execute(
+            select(AdminAuditLog)
+            .where(AdminAuditLog.target_id == str(user.id))
+            .order_by(AdminAuditLog.created_at.desc())
+            .limit(20)
+        )
+    ).scalars().all()
+
+    return api_success(
+        {
+            "user": {
+                "id": str(user.id),
+                "username": user.username,
+                "full_name": user.full_name,
+                "phone_number": user.phone_number,
+                "telegram_id": user.telegram_id,
+                "locale": user.locale,
+                "timezone": user.timezone,
+                "role": user.role,
+                "is_active": bool(user.is_active),
+                "blocked_reason": user.blocked_reason,
+                "onboarding_completed": bool(user.onboarding_completed),
+                "tour_completed": bool(user.tour_completed),
+                "history_import_consent": user.history_import_consent,
+                "last_active_at": ensure_utc(user.last_active_at).isoformat() if user.last_active_at else None,
+                "created_at": ensure_utc(user.created_at).isoformat() if user.created_at else None,
+            },
+            "subscription": plan_map[user.id],
+            "accounts": [
+                {
+                    "id": str(a.id),
+                    "broker_name": a.broker_name,
+                    "account_number": a.account_number,
+                    "platform": a.platform,
+                    "account_type": a.account_type,
+                    "current_balance": float(a.current_balance or 0),
+                    "current_equity": float(a.current_equity or 0),
+                    "last_heartbeat_at": ensure_utc(a.last_heartbeat_at).isoformat() if a.last_heartbeat_at else None,
+                }
+                for a in accounts
+            ],
+            "trades_count": trades_count,
+            "ai_calls_total": ai_calls,
+            "recent_audit_logs": [
+                {
+                    "id": str(log.id),
+                    "action": log.action,
+                    "details_json": log.details_json,
+                    "created_at": ensure_utc(log.created_at).isoformat() if log.created_at else None,
+                }
+                for log in logs
+            ],
+        }
+    )
+
+
+@router.post("/users/{user_id}/block")
+async def block_user(
+    user_id: UUID,
+    body: BlockUserRequest,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    if user_id == admin.id:
+        raise AppError(
+            code="CANNOT_BLOCK_SELF",
+            message="Administrators cannot block their own account",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    user = await db.get(User, user_id)
+    if user is None:
+        raise AppError(code="USER_NOT_FOUND", message="User not found", status_code=status.HTTP_404_NOT_FOUND)
+
+    now = datetime.now(timezone.utc)
+    user.is_active = False
+    user.blocked_reason = (body.reason or "Blocked by platform administrator").strip()
+    await db.execute(
+        update(AuthToken)
+        .where(AuthToken.user_id == user.id, AuthToken.used_at.is_(None))
+        .values(used_at=now)
+    )
+    _record_audit_log(
+        db,
+        admin_user_id=admin.id,
+        action="USER_BLOCKED",
+        target_type="USER",
+        target_id=str(user.id),
+        details={"username": user.username, "reason": user.blocked_reason},
+    )
+    await db.commit()
+    await redis_mgr.publish_user_event(
+        str(user.id),
+        "account.blocked",
+        {"reason": user.blocked_reason},
+    )
+    return api_success({"user_id": str(user.id), "is_active": False, "blocked_reason": user.blocked_reason})
+
+
+@router.post("/users/{user_id}/unblock")
+async def unblock_user(
+    user_id: UUID,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await db.get(User, user_id)
+    if user is None:
+        raise AppError(code="USER_NOT_FOUND", message="User not found", status_code=status.HTTP_404_NOT_FOUND)
+
+    user.is_active = True
+    user.blocked_reason = None
+    _record_audit_log(
+        db,
+        admin_user_id=admin.id,
+        action="USER_UNBLOCKED",
+        target_type="USER",
+        target_id=str(user.id),
+        details={"username": user.username},
+    )
+    await db.commit()
+    return api_success({"user_id": str(user.id), "is_active": True})
+
+
+@router.patch("/users/{user_id}/role")
+async def update_user_role(
+    user_id: UUID,
+    body: UpdateUserRoleRequest,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if user_id == admin.id and body.role != "admin":
+        raise AppError(
+            code="CANNOT_DEMOTE_SELF",
+            message="Administrators cannot demote their own role",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    user = await db.get(User, user_id)
+    if user is None:
+        raise AppError(code="USER_NOT_FOUND", message="User not found", status_code=status.HTTP_404_NOT_FOUND)
+
+    prev_role = user.role
+    user.role = body.role
+    _record_audit_log(
+        db,
+        admin_user_id=admin.id,
+        action="USER_ROLE_UPDATED",
+        target_type="USER",
+        target_id=str(user.id),
+        details={"previous_role": prev_role, "new_role": body.role},
+    )
+    await db.commit()
+    return api_success({"user_id": str(user.id), "role": user.role})
+
+
+@router.patch("/users/{user_id}")
+async def admin_patch_user(
+    user_id: UUID,
+    body: AdminUserPatchRequest,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await db.get(User, user_id)
+    if user is None:
+        raise AppError(code="USER_NOT_FOUND", message="User not found", status_code=status.HTTP_404_NOT_FOUND)
+
+    if user_id == admin.id:
+        if body.role is not None and body.role != "admin":
+            raise AppError(
+                code="CANNOT_DEMOTE_SELF",
+                message="Administrators cannot demote their own role",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+        if body.is_active is False:
+            raise AppError(
+                code="CANNOT_BLOCK_SELF",
+                message="Administrators cannot deactivate their own account",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+    changed: dict[str, Any] = {}
+    if body.full_name is not None:
+        user.full_name = body.full_name.strip() or None
+        changed["full_name"] = user.full_name
+    if body.locale is not None:
+        user.locale = body.locale
+        changed["locale"] = user.locale
+    if body.timezone is not None:
+        user.timezone = body.timezone.strip()[:64]
+        changed["timezone"] = user.timezone
+    if body.role is not None:
+        user.role = body.role
+        changed["role"] = user.role
+    if body.is_active is not None:
+        user.is_active = body.is_active
+        changed["is_active"] = bool(user.is_active)
+
+    _record_audit_log(
+        db,
+        admin_user_id=admin.id,
+        action="USER_PROFILE_UPDATED",
+        target_type="USER",
+        target_id=str(user.id),
+        details=changed,
+    )
+    await db.commit()
+    await db.refresh(user)
+    return api_success(
+        {
+            "id": str(user.id),
+            "full_name": user.full_name,
+            "locale": user.locale,
+            "timezone": user.timezone,
+            "role": user.role,
+            "is_active": bool(user.is_active),
+        }
+    )
+
+
+@router.post("/users/{user_id}/subscription")
+async def assign_user_subscription(
+    user_id: UUID,
+    body: AssignSubscriptionRequest,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    user = await db.get(User, user_id)
+    if user is None:
+        raise AppError(code="USER_NOT_FOUND", message="User not found", status_code=status.HTTP_404_NOT_FOUND)
+
+    await ensure_default_plans_seeded(db)
+    desired_code = body.plan_code.strip().upper()
+    plan = (
+        await db.execute(select(SubscriptionPlan).where(SubscriptionPlan.code == desired_code))
+    ).scalar_one_or_none()
+    if plan is None:
+        raise AppError(
+            code="PLAN_NOT_FOUND",
+            message=f"Subscription plan '{desired_code}' not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    now = datetime.now(timezone.utc)
+    existing_active = (
+        await db.execute(
+            select(UserSubscription).where(
+                UserSubscription.user_id == user.id,
+                UserSubscription.status == "ACTIVE",
+            )
+        )
+    ).scalars().all()
+    prev_used = 0
+    for old in existing_active:
+        prev_used = max(prev_used, int(old.ai_requests_used_this_month or 0))
+        old.status = "SUPERSEDED"
+
+    expires_at = (now + timedelta(days=body.expires_days)) if body.expires_days is not None else None
+    new_sub = UserSubscription(
+        user_id=user.id,
+        plan_id=plan.id,
+        status="ACTIVE",
+        starts_at=now,
+        expires_at=expires_at,
+        quota_reset_at=now + timedelta(days=30),
+        ai_requests_used_this_month=0 if body.reset_quota else prev_used,
+        assigned_by_admin_id=admin.id,
+        admin_notes=body.admin_notes,
+    )
+    db.add(new_sub)
+    notif = UserNotification(
+        user_id=user.id,
+        category="SUBSCRIPTION",
+        title=f"Subscription updated to {plan.name_en}",
+        body_text=f"Your EdgePulse AI plan is now {plan.name_en} ({plan.code}).",
+        media_type="TEXT",
+        is_read=False,
+    )
+    db.add(notif)
+    _record_audit_log(
+        db,
+        admin_user_id=admin.id,
+        action="SUBSCRIPTION_ASSIGNED",
+        target_type="USER",
+        target_id=str(user.id),
+        details={
+            "plan_code": plan.code,
+            "expires_days": body.expires_days,
+            "reset_quota": body.reset_quota,
+        },
+    )
+    await db.commit()
+    await db.refresh(new_sub)
+    await redis_mgr.publish_user_event(
+        str(user.id),
+        "notification.new",
+        {"category": "SUBSCRIPTION", "title": notif.title, "plan_code": plan.code},
+    )
+
+    return api_success(
+        {
+            "subscription_id": str(new_sub.id),
+            "user_id": str(user.id),
+            "plan_code": plan.code,
+            "status": new_sub.status,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "monthly_ai_requests": plan.monthly_ai_requests,
+            "max_trading_accounts": plan.max_trading_accounts,
+        }
+    )
+
+
+@router.delete("/users/{user_id}")
+async def delete_user_admin(
+    user_id: UUID,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if user_id == admin.id:
+        raise AppError(
+            code="CANNOT_DELETE_SELF",
+            message="Administrators cannot delete their own account",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    user = await db.get(User, user_id)
+    if user is None:
+        raise AppError(code="USER_NOT_FOUND", message="User not found", status_code=status.HTTP_404_NOT_FOUND)
+
+    _record_audit_log(
+        db,
+        admin_user_id=admin.id,
+        action="USER_DELETED",
+        target_type="USER",
+        target_id=str(user.id),
+        details={"username": user.username, "phone_number": user.phone_number},
+    )
+    await db.delete(user)
+    await db.commit()
+    return api_success({"deleted": True, "user_id": str(user_id)})
+
+
+@router.get("/plans")
+async def list_admin_plans(
+    _admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    plans = await ensure_default_plans_seeded(db)
+    await db.commit()
+    return api_success({"items": [serialize_plan(p) for p in plans]})
+
+
+@router.post("/plans", status_code=status.HTTP_201_CREATED)
+async def create_admin_plan(
+    body: AdminPlanCreateRequest,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    code = body.code.strip().upper().replace(" ", "_")
+    existing = (
+        await db.execute(select(SubscriptionPlan).where(SubscriptionPlan.code == code))
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise AppError(
+            code="PLAN_CODE_EXISTS",
+            message=f"Subscription plan '{code}' already exists",
+            status_code=status.HTTP_409_CONFLICT,
+        )
+
+    plan = SubscriptionPlan(
+        code=code,
+        name_fa=body.name_fa.strip(),
+        name_en=body.name_en.strip(),
+        description_fa=body.description_fa,
+        description_en=body.description_en,
+        price_usd=body.price_usd,
+        price_irr=body.price_irr,
+        billing_cycle=body.billing_cycle,
+        max_trading_accounts=body.max_trading_accounts,
+        monthly_ai_requests=body.monthly_ai_requests,
+        features_json=body.features_json,
+        sort_order=body.sort_order,
+        is_active=body.is_active,
+    )
+    db.add(plan)
+    await db.flush()
+    _record_audit_log(
+        db,
+        admin_user_id=admin.id,
+        action="PLAN_CREATED",
+        target_type="PLAN",
+        target_id=plan.code,
+        details={"monthly_ai_requests": plan.monthly_ai_requests, "max_trading_accounts": plan.max_trading_accounts},
+    )
+    await db.commit()
+    await db.refresh(plan)
+    return api_success(serialize_plan(plan), status_code=status.HTTP_201_CREATED)
+
+
+@router.patch("/plans/{plan_id}")
+async def update_admin_plan(
+    plan_id: UUID,
+    body: AdminPlanPatchRequest,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    plan = await db.get(SubscriptionPlan, plan_id)
+    if plan is None:
+        raise AppError(code="PLAN_NOT_FOUND", message="Plan not found", status_code=status.HTTP_404_NOT_FOUND)
+
+    for field_name, val in body.model_dump(exclude_unset=True).items():
+        setattr(plan, field_name, val)
+
+    _record_audit_log(
+        db,
+        admin_user_id=admin.id,
+        action="PLAN_UPDATED",
+        target_type="PLAN",
+        target_id=plan.code,
+        details=body.model_dump(mode="json", exclude_unset=True),
+    )
+    await db.commit()
+    await db.refresh(plan)
+    return api_success(serialize_plan(plan))
+
+
+@router.post("/broadcasts")
+async def send_admin_broadcast(
+    request: Request,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+    service: AdminBroadcastService = Depends(get_admin_broadcast_service),
+):
+    content_type = request.headers.get("content-type", "").lower()
+    media_bytes: bytes | None = None
+    media_filename: str | None = None
+    media_mime_type: str | None = None
+
+    if "application/json" in content_type:
+        body = AdminBroadcastJsonRequest.model_validate(await request.json())
+        audience_type = body.audience_type
+        target_user_id = body.target_user_id
+        target_plan_code = body.target_plan_code
+        media_type = body.media_type
+        title = body.title
+        body_text = body.body_text
+        channels = list(body.channels)
+    else:
+        form = await request.form()
+        audience_type = str(form.get("audience_type") or "ALL").upper()
+        raw_target_user = form.get("target_user_id")
+        target_user_id = UUID(str(raw_target_user)) if raw_target_user else None
+        raw_plan = form.get("target_plan_code")
+        target_plan_code = str(raw_plan) if raw_plan else None
+        media_type = str(form.get("media_type") or "TEXT").upper()
+        title = str(form.get("title") or "").strip()
+        body_text = str(form.get("body_text") or "").strip()
+        if not title or not body_text:
+            raise AppError(
+                code="INVALID_BROADCAST_PAYLOAD",
+                message="Both title and body_text are required",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_channels = form.get("channels")
+        if raw_channels:
+            raw_str = str(raw_channels).strip()
+            if raw_str.startswith("["):
+                channels = [str(c).upper() for c in json.loads(raw_str)]
+            else:
+                channels = [c.strip().upper() for c in raw_str.split(",") if c.strip()]
+        else:
+            channels = ["IN_APP", "TELEGRAM"]
+
+        uploaded = form.get("file")
+        if uploaded is not None and hasattr(uploaded, "read"):
+            media_bytes = await uploaded.read()  # type: ignore[union-attr]
+            media_filename = getattr(uploaded, "filename", None)
+            media_mime_type = getattr(uploaded, "content_type", None)
+
+    result = await service.dispatch_broadcast(
+        db=db,
+        redis_mgr=redis_mgr,
+        admin_user=admin,
+        audience_type=audience_type,
+        media_type=media_type,
+        title=title,
+        body_text=body_text,
+        channels=channels,
+        target_user_id=target_user_id,
+        target_plan_code=target_plan_code,
+        media_bytes=media_bytes,
+        media_filename=media_filename,
+        media_mime_type=media_mime_type,
+    )
+    _record_audit_log(
+        db,
+        admin_user_id=admin.id,
+        action="BROADCAST_SENT",
+        target_type="BROADCAST",
+        target_id=result["id"],
+        details={
+            "audience_type": result["audience_type"],
+            "media_type": result["media_type"],
+            "total_recipients": result["total_recipients"],
+        },
+    )
+    await db.commit()
+    return api_success(result, status_code=status.HTTP_201_CREATED)
+
+
+@router.get("/broadcasts")
+async def list_admin_broadcasts(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    _admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = (
+        await db.execute(
+            select(AdminBroadcast)
+            .order_by(AdminBroadcast.created_at.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).scalars().all()
+    total = int((await db.execute(select(func.count(AdminBroadcast.id)))).scalar() or 0)
+    return api_success(
+        {
+            "items": [
+                {
+                    "id": str(b.id),
+                    "audience_type": b.audience_type,
+                    "target_user_id": str(b.target_user_id) if b.target_user_id else None,
+                    "target_plan_code": b.target_plan_code,
+                    "media_type": b.media_type,
+                    "title": b.title,
+                    "body_text": b.body_text,
+                    "media_filename": b.media_filename,
+                    "channels": list(b.channels or []),
+                    "total_recipients": b.total_recipients,
+                    "telegram_sent_count": b.telegram_sent_count,
+                    "telegram_failed_count": b.telegram_failed_count,
+                    "created_at": ensure_utc(b.created_at).isoformat() if b.created_at else None,
+                }
+                for b in rows
+            ],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
+    )
+
+
+@router.get("/audit-logs")
+async def list_admin_audit_logs(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=30, ge=1, le=100),
+    _admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = (
+        await db.execute(
+            select(AdminAuditLog)
+            .order_by(AdminAuditLog.created_at.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).scalars().all()
+    total = int((await db.execute(select(func.count(AdminAuditLog.id)))).scalar() or 0)
+    return api_success(
+        {
+            "items": [
+                {
+                    "id": str(r.id),
+                    "admin_user_id": str(r.admin_user_id) if r.admin_user_id else None,
+                    "action": r.action,
+                    "target_type": r.target_type,
+                    "target_id": r.target_id,
+                    "details_json": r.details_json,
+                    "created_at": ensure_utc(r.created_at).isoformat() if r.created_at else None,
+                }
+                for r in rows
+            ],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
+    )
+
+
+@router.get("/exports/users.csv")
+async def export_users_csv(
+    _admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    users = (await db.execute(select(User).order_by(User.created_at.desc()))).scalars().all()
+    plan_map = await _active_plan_map(db, [u.id for u in users])
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "id",
+            "username",
+            "full_name",
+            "phone_number",
+            "telegram_id",
+            "role",
+            "is_active",
+            "plan_code",
+            "ai_used_month",
+            "onboarding_completed",
+            "history_import_consent",
+            "created_at",
+        ]
+    )
+    for u in users:
+        p = plan_map[u.id]
+        writer.writerow(
+            [
+                str(u.id),
+                u.username,
+                u.full_name or "",
+                u.phone_number,
+                u.telegram_id or "",
+                u.role,
+                u.is_active,
+                p["plan_code"],
+                p["ai_requests_used_this_month"],
+                u.onboarding_completed,
+                u.history_import_consent,
+                ensure_utc(u.created_at).isoformat() if u.created_at else "",
+            ]
+        )
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="edgepulse_users.csv"'},
+    )
+
+
+@router.get("/exports/trades.csv")
+async def export_trades_csv(
+    _admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    trades = (
+        await db.execute(select(Trade).order_by(Trade.created_at.desc()).limit(5000))
+    ).scalars().all()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "id",
+            "user_id",
+            "account_id",
+            "broker_ticket",
+            "symbol",
+            "direction",
+            "status",
+            "data_source",
+            "mfe_precision",
+            "analytics_weight",
+            "net_pnl",
+            "rr_realized",
+            "discipline_score",
+            "open_time",
+            "close_time",
+        ]
+    )
+    for t in trades:
+        writer.writerow(
+            [
+                str(t.id),
+                str(t.user_id),
+                str(t.account_id),
+                t.broker_ticket,
+                t.symbol,
+                t.direction,
+                t.status,
+                t.data_source,
+                t.mfe_precision,
+                float(t.analytics_weight or 1.0),
+                float(t.net_pnl) if t.net_pnl is not None else "",
+                float(t.rr_realized) if t.rr_realized is not None else "",
+                t.discipline_score if t.discipline_score is not None else "",
+                ensure_utc(t.open_time).isoformat() if t.open_time else "",
+                ensure_utc(t.close_time).isoformat() if t.close_time else "",
+            ]
+        )
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="edgepulse_trades.csv"'},
+    )
+
+===== FILE: backend/app/api/v1/ai.py =====
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_current_user, get_db, get_redis
+from app.core.redis import RedisManager
+from app.core.responses import AppError, api_success
+from app.models.ai_gamification import AiInteractionAndDebrief
+from app.models.ea import EaCommandQueue
+from app.models.trading import TradingAccount
+from app.models.user import User
+from app.schemas.stage3 import (
+    DailyReadinessRequest,
+    DebriefRequest,
+    EdgeChatRequest,
+    FlightCheckRequest,
+    HistoryConsentRequest,
+    OnboardingQuizRequest,
+)
+from app.services.cold_start import (
+    compute_reality_gap,
+    get_today_readiness,
+    refresh_dna_calibration_stage,
+    submit_onboarding_quiz,
+    upsert_daily_readiness,
+)
+from app.services.gemini_ai import GeminiService
+from app.services.notification_hub import NotificationDispatcher
+from app.services.quant_engine import ensure_utc
+
+router = APIRouter(prefix="/ai", tags=["AI Co-Pilot & Trader DNA"])
+
+
+def get_gemini_service() -> GeminiService:
+    return GeminiService()
+
+
+@router.post("/voice-to-journal")
+async def post_voice_to_journal(
+    file: Annotated[UploadFile, File(...)],
+    trade_id: Annotated[UUID | None, Form()] = None,
+    channel: Annotated[str, Form()] = "WEB",
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+    gemini: GeminiService = Depends(get_gemini_service),
+):
+    audio_bytes = await file.read()
+    mime_type = file.content_type or "audio/ogg"
+    result = await gemini.parse_voice_to_journal(
+        db=db,
+        user=current_user,
+        audio_bytes=audio_bytes,
+        mime_type=mime_type,
+        trade_id=trade_id,
+        channel=channel,
+        redis_mgr=redis_mgr,
+    )
+    return api_success(result)
+
+
+@router.post("/vision-audit/{trade_id}")
+async def post_vision_audit(
+    trade_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    gemini: GeminiService = Depends(get_gemini_service),
+):
+    result = await gemini.audit_trade_chart_vision(
+        db=db,
+        user=current_user,
+        trade_id=trade_id,
+        channel="WEB",
+    )
+    return api_success(result)
+
+
+@router.post("/flight-check")
+async def post_pre_trade_flight_check(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    gemini: GeminiService = Depends(get_gemini_service),
+):
+    content_type = request.headers.get("content-type", "").lower()
+    chart_bytes: bytes | None = None
+    image_mime = "image/png"
+
+    if "application/json" in content_type:
+        body = FlightCheckRequest.model_validate(await request.json())
+    else:
+        form = await request.form()
+        raw_setup = form.get("setup_id")
+        raw_entry = form.get("entry_price")
+        raw_sl = form.get("sl_price")
+        raw_tp = form.get("tp_price")
+        raw_risk = form.get("risk_pct")
+        body = FlightCheckRequest(
+            symbol=str(form.get("symbol") or ""),
+            direction=str(form.get("direction") or "BUY").upper(),  # type: ignore[arg-type]
+            setup_id=UUID(str(raw_setup)) if raw_setup else None,
+            entry_price=float(str(raw_entry)) if raw_entry else None,
+            sl_price=float(str(raw_sl)) if raw_sl else None,
+            tp_price=float(str(raw_tp)) if raw_tp else None,
+            risk_pct=float(str(raw_risk)) if raw_risk else None,
+            idea_text=str(form.get("idea_text")) if form.get("idea_text") else None,
+        )
+        uploaded = form.get("file")
+        if uploaded is not None and hasattr(uploaded, "read"):
+            chart_bytes = await uploaded.read()  # type: ignore[union-attr]
+            if getattr(uploaded, "content_type", None):
+                image_mime = str(uploaded.content_type)
+
+    result = await gemini.run_pre_trade_flight_check(
+        db=db,
+        user=current_user,
+        symbol=body.symbol,
+        direction=body.direction,
+        setup_id=body.setup_id,
+        entry_price=body.entry_price,
+        sl_price=body.sl_price,
+        tp_price=body.tp_price,
+        risk_pct=body.risk_pct,
+        idea_text=body.idea_text,
+        chart_image_bytes=chart_bytes,
+        image_mime_type=image_mime,
+        channel="WEB",
+    )
+    return api_success(result)
+
+
+@router.post("/debrief")
+async def post_generate_debrief(
+    body: DebriefRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    gemini: GeminiService = Depends(get_gemini_service),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    result = await gemini.generate_debrief(
+        db=db,
+        user=current_user,
+        period_days=body.period_days,
+        channel="WEB",
+    )
+    dispatcher = NotificationDispatcher(redis_mgr)
+    await dispatcher.dispatch_risk_event(
+        db=db,
+        user_id=current_user.id,
+        event_type="debrief.ready",
+        payload={
+            "period_type": result.get("period_type", "DAILY"),
+            "biggest_leak_title": result.get("biggest_leak_title"),
+        },
+    )
+    return api_success(result)
+
+
+@router.get("/debriefs")
+async def list_ai_debriefs(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = (
+        await db.execute(
+            select(AiInteractionAndDebrief)
+            .where(
+                AiInteractionAndDebrief.user_id == current_user.id,
+                AiInteractionAndDebrief.interaction_type.in_(["DAILY_DEBRIEF", "WEEKLY_DEBRIEF"]),
+            )
+            .order_by(AiInteractionAndDebrief.created_at.desc())
+            .limit(15)
+        )
+    ).scalars().all()
+    return api_success(
+        {
+            "items": [
+                {
+                    "id": str(r.id),
+                    "interaction_type": r.interaction_type,
+                    "channel": r.channel,
+                    "structured_response": r.structured_response,
+                    "model_used": r.model_used,
+                    "tokens_used": r.tokens_used,
+                    "created_at": ensure_utc(r.created_at).isoformat() if r.created_at else None,
+                }
+                for r in rows
+            ]
+        }
+    )
+
+
+@router.post("/chat")
+async def post_edge_chat(
+    body: EdgeChatRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    gemini: GeminiService = Depends(get_gemini_service),
+):
+    result = await gemini.chat_with_your_edge(
+        db=db,
+        user=current_user,
+        question=body.question,
+        channel="WEB",
+    )
+    return api_success(result)
+
+
+@router.get("/dna")
+async def get_trader_dna(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    snapshot = await refresh_dna_calibration_stage(db, current_user.id)
+    await db.commit()
+    return api_success(snapshot)
+
+
+@router.post("/dna/quiz")
+async def post_onboarding_quiz(
+    body: OnboardingQuizRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await submit_onboarding_quiz(db, current_user, body.model_dump())
+    if body.complete_onboarding:
+        current_user.onboarding_completed = True
+    current_user.last_active_at = datetime.now(timezone.utc)
+    await db.commit()
+    result["onboarding_completed"] = bool(current_user.onboarding_completed)
+    return api_success(result)
+
+
+@router.post("/onboarding/history-consent")
+async def post_onboarding_history_consent(
+    body: HistoryConsentRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    now = datetime.now(timezone.utc)
+    current_user.history_import_consent = body.consent
+    current_user.onboarding_completed = True
+    current_user.last_active_at = now
+
+    queued_commands: list[dict[str, Any]] = []
+    if body.consent == "ACCEPTED":
+        acct_stmt = select(TradingAccount).where(TradingAccount.user_id == current_user.id)
+        if body.account_id is not None:
+            acct_stmt = acct_stmt.where(TradingAccount.id == body.account_id)
+        accounts = (await db.execute(acct_stmt)).scalars().all()
+        if body.account_id is not None and not accounts:
+            raise AppError(
+                code="ACCOUNT_NOT_FOUND",
+                message="Trading account not found",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+        for acct in accounts:
+            existing_cmd = (
+                await db.execute(
+                    select(EaCommandQueue)
+                    .where(
+                        EaCommandQueue.account_id == acct.id,
+                        EaCommandQueue.command_type == "IMPORT_ENRICHED_HISTORY",
+                        EaCommandQueue.status == "PENDING",
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_cmd is not None:
+                queued_commands.append(
+                    {
+                        "command_id": str(existing_cmd.id),
+                        "account_id": str(acct.id),
+                        "status": existing_cmd.status,
+                        "already_queued": True,
+                    }
+                )
+            else:
+                cmd = EaCommandQueue(
+                    account_id=acct.id,
+                    command_type="IMPORT_ENRICHED_HISTORY",
+                    payload={
+                        "source": "onboarding_consent",
+                        "batch_size": 15,
+                        "lookback_days": 365,
+                        "requested_by": str(current_user.id),
+                    },
+                    status="PENDING",
+                )
+                db.add(cmd)
+                await db.flush()
+                queued_commands.append(
+                    {
+                        "command_id": str(cmd.id),
+                        "account_id": str(acct.id),
+                        "status": cmd.status,
+                        "already_queued": False,
+                    }
+                )
+
+    await db.commit()
+    return api_success(
+        {
+            "consent": current_user.history_import_consent,
+            "onboarding_completed": bool(current_user.onboarding_completed),
+            "queued_commands": queued_commands,
+        }
+    )
+
+
+@router.post("/dna/reality-gap")
+async def post_compute_reality_gap(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    report = await compute_reality_gap(db, current_user.id)
+    await db.commit()
+    return api_success(report)
+
+
+@router.post("/daily-readiness")
+async def post_daily_readiness(
+    body: DailyReadinessRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    data = await upsert_daily_readiness(
+        db=db,
+        user_id=current_user.id,
+        sleep_score=body.sleep_score,
+        stress_score=body.stress_score,
+        focus_score=body.focus_score,
+        notes=body.notes,
+        checked_in_via=body.checked_in_via,
+    )
+    await db.commit()
+    return api_success(data)
+
+
+@router.get("/daily-readiness/today")
+async def get_daily_readiness_today(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return api_success(await get_today_readiness(db, current_user.id))
+
+===== FILE: backend/app/api/v1/ea.py =====
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_current_ea_account, get_db, get_redis
+from app.core.redis import RedisManager
+from app.core.responses import AppError, api_success
+from app.models.ai_gamification import GamificationProfile, TraderDnaProfile
+from app.models.analytics import Playbook
+from app.models.ea import EaCommandQueue
+from app.models.trading import (
+    PendingNearMiss,
+    PostExitAnalysis,
+    Trade,
+    TradeIntervention,
+    TradeJournalEntry,
+    TradeMedia,
+    TradingAccount,
+)
+from app.schemas.ea import (
+    EaCommandAckRequest,
+    EaHeartbeatRequest,
+    EaHistoryImportRequest,
+    EaPendingEventRequest,
+    EaPostExitBarsRequest,
+    EaTradeClosedRequest,
+    EaTradeModifiedRequest,
+    EaTradeOpenedRequest,
+)
+from app.services.cold_start import refresh_dna_calibration_stage, should_suppress_repetitive_prompts
+from app.services.economic_calendar import evaluate_trade_news_proximity
+from app.services.gamification import evaluate_and_apply_trade_gamification
+from app.services.notification_hub import NotificationDispatcher
+from app.services.quant_engine import (
+    analyze_pre_entry_candles,
+    evaluate_pending_near_miss,
+    evaluate_post_exit_bars,
+)
+from app.services.risk_prop_guardian import evaluate_account_risk_and_tilt
+from app.services.storage import SupabaseStorageClient, storage_client
+from app.services.trade_ingest import (
+    bulk_insert_candles,
+    classify_intervention,
+    compute_close_metrics,
+    compute_r_at_price,
+    detect_session,
+    ensure_utc,
+    get_pip_size,
+)
+
+TIMEFRAME_SECONDS_MAP: dict[str, int] = {
+    "M1": 60,
+    "M5": 300,
+    "M15": 900,
+    "M30": 1800,
+    "H1": 3600,
+    "H4": 14400,
+    "D1": 86400,
+    "W1": 604800,
+}
+
+
+def _tf_to_seconds(tf: str | None) -> int:
+    if not tf:
+        return 900
+    return TIMEFRAME_SECONDS_MAP.get(tf.strip().upper(), 900)
+
+router = APIRouter(prefix="/ea", tags=["MetaTrader EA"])
+
+
+def get_storage() -> SupabaseStorageClient:
+    return storage_client
+
+
+@router.post("/heartbeat")
+async def ea_heartbeat(
+    body: EaHeartbeatRequest,
+    account: TradingAccount = Depends(get_current_ea_account),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    now = datetime.now(timezone.utc)
+    account.current_balance = body.balance
+    account.current_equity = body.equity
+    account.last_heartbeat_at = now
+    if account.initial_balance == 0 and body.balance > 0:
+        account.initial_balance = body.balance
+    if body.broker_name:
+        account.broker_name = body.broker_name
+    if body.server_name:
+        account.server_name = body.server_name
+    if body.account_number and (account.account_number == "PENDING" or body.account_number != account.account_number):
+        account.account_number = body.account_number
+    if body.platform:
+        account.platform = body.platform
+    if body.currency:
+        account.currency = body.currency.upper()
+
+    await db.flush()
+    await evaluate_account_risk_and_tilt(
+        db=db,
+        account_id=account.id,
+        floating_pnl=float(body.floating_pnl) if body.floating_pnl is not None else None,
+        redis_mgr=redis_mgr,
+        emit_alerts=True,
+    )
+
+    cmd_stmt = (
+        select(EaCommandQueue)
+        .where(
+            EaCommandQueue.account_id == account.id,
+            EaCommandQueue.status == "PENDING",
+        )
+        .order_by(EaCommandQueue.created_at.asc())
+    )
+    commands = (await db.execute(cmd_stmt)).scalars().all()
+    cmd_payloads = []
+    for cmd in commands:
+        cmd.status = "DELIVERED"
+        cmd_payloads.append(
+            {
+                "id": str(cmd.id),
+                "command_type": cmd.command_type,
+                "payload": cmd.payload or {},
+                "created_at": cmd.created_at.isoformat(),
+            }
+        )
+
+    gamif = (
+        await db.execute(
+            select(GamificationProfile).where(GamificationProfile.user_id == account.user_id)
+        )
+    ).scalar_one_or_none()
+    playbooks = (
+        await db.execute(
+            select(Playbook.id, Playbook.name).where(
+                Playbook.user_id == account.user_id,
+                Playbook.is_active.is_(True),
+            )
+        )
+    ).all()
+
+    await db.commit()
+
+    return api_success(
+        data={
+            "account_id": str(account.id),
+            "commands": cmd_payloads,
+            "daily_hp_remaining_pct": float(gamif.daily_hp_remaining_pct) if gamif else 100.0,
+            "tilt_meter_score": gamif.tilt_meter_score if gamif else 0,
+            "is_hard_locked": account.is_hard_locked,
+            "hard_lock_until": account.hard_lock_until.isoformat() if account.hard_lock_until else None,
+            "active_setups": [{"id": str(pb.id), "name": pb.name} for pb in playbooks],
+        }
+    )
+
+
+@router.post("/events/pending", status_code=status.HTTP_202_ACCEPTED)
+async def ea_event_pending(
+    body: EaPendingEventRequest,
+    account: TradingAccount = Depends(get_current_ea_account),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    status_map = {
+        "PENDING_PLACED": "PENDING",
+        "PENDING_MODIFIED": "PENDING",
+        "PENDING_CANCELLED": "CANCELLED",
+        "PENDING_EXPIRED": "EXPIRED",
+    }
+    target_status = status_map[body.event_action]
+    evt_time = ensure_utc(body.event_time)
+
+    stmt = select(Trade).where(
+        Trade.account_id == account.id,
+        Trade.broker_ticket == body.broker_ticket,
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+
+    if trade is None:
+        trade = Trade(
+            user_id=account.user_id,
+            account_id=account.id,
+            broker_ticket=body.broker_ticket,
+            symbol=body.symbol.upper(),
+            direction=body.direction,
+            order_type=body.order_type,
+            status=target_status,
+            entry_tf=body.entry_tf,
+            session=detect_session(evt_time),
+            volume_lots=body.volume_lots,
+            planned_entry_price=body.entry_price,
+            initial_sl=body.sl,
+            final_sl=body.sl,
+            initial_tp=body.tp,
+            final_tp=body.tp,
+            spread_at_entry=body.spread_at_event,
+            atr_entry=body.atr_entry,
+        )
+        db.add(trade)
+        await db.flush()
+    else:
+        trade.status = target_status
+        trade.planned_entry_price = body.entry_price
+        trade.final_sl = body.sl
+        trade.final_tp = body.tp
+        trade.volume_lots = body.volume_lots
+        if body.atr_entry is not None:
+            trade.atr_entry = body.atr_entry
+
+    if target_status in ("CANCELLED", "EXPIRED") and body.closest_market_price is not None:
+        pip_size = get_pip_size(trade.symbol)
+        nm = evaluate_pending_near_miss(
+            direction=trade.direction,
+            requested_entry=body.entry_price,
+            planned_sl=trade.initial_sl,
+            planned_tp=trade.initial_tp,
+            closest_market_price=body.closest_market_price,
+            spread_at_closest=body.spread_at_event,
+            atr_at_event=body.atr_entry,
+            pip_size=pip_size,
+        )
+        dist_pts = (
+            Decimal(str(nm["distance_points"])) if nm["distance_points"] is not None else None
+        )
+        dist_atr = (
+            Decimal(str(nm["distance_to_atr_ratio"]))
+            if nm["distance_to_atr_ratio"] is not None
+            else None
+        )
+        hyp_rr = (
+            Decimal(str(nm["hypothetical_rr"])) if nm["hypothetical_rr"] is not None else None
+        )
+        near_miss = (
+            await db.execute(
+                select(PendingNearMiss).where(PendingNearMiss.trade_id == trade.id)
+            )
+        ).scalar_one_or_none()
+        if near_miss is None:
+            near_miss = PendingNearMiss(
+                trade_id=trade.id,
+                symbol=trade.symbol,
+                direction=trade.direction,
+                requested_entry=body.entry_price,
+                closest_market_price=body.closest_market_price,
+                distance_points=dist_pts,
+                distance_to_atr_ratio=dist_atr,
+                spread_at_closest=body.spread_at_event,
+                would_have_hit_tp=nm["would_have_hit_tp"],
+                hypothetical_rr=hyp_rr,
+                tag=nm["tag"],
+                evaluated_at=evt_time,
+            )
+            db.add(near_miss)
+        else:
+            near_miss.closest_market_price = body.closest_market_price
+            near_miss.distance_points = dist_pts
+            near_miss.distance_to_atr_ratio = dist_atr
+            near_miss.spread_at_closest = body.spread_at_event
+            near_miss.would_have_hit_tp = nm["would_have_hit_tp"]
+            near_miss.hypothetical_rr = hyp_rr
+            near_miss.tag = nm["tag"]
+            near_miss.evaluated_at = evt_time
+
+    await db.commit()
+    await redis_mgr.publish_user_event(
+        str(account.user_id),
+        "pending.updated",
+        {
+            "trade_id": str(trade.id),
+            "broker_ticket": trade.broker_ticket,
+            "symbol": trade.symbol,
+            "action": body.event_action,
+            "status": trade.status,
+        },
+    )
+    return api_success(
+        data={"trade_id": str(trade.id), "status": trade.status},
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+
+
+@router.post("/events/trade-opened", status_code=status.HTTP_202_ACCEPTED)
+async def ea_event_trade_opened(
+    body: EaTradeOpenedRequest,
+    account: TradingAccount = Depends(get_current_ea_account),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    open_dt = ensure_utc(body.open_time)
+    rr_planned: Decimal | None = None
+    stop_to_atr: Decimal | None = None
+    if body.initial_sl and body.initial_sl != 0 and body.actual_entry_price != body.initial_sl:
+        risk_dist = abs(body.actual_entry_price - body.initial_sl)
+        if body.initial_tp and body.initial_tp != 0:
+            rr_planned = (abs(body.initial_tp - body.actual_entry_price) / risk_dist).quantize(
+                Decimal("0.0001")
+            )
+        if body.atr_entry and body.atr_entry > 0:
+            stop_to_atr = (risk_dist / body.atr_entry).quantize(Decimal("0.0001"))
+
+    prev_stmt = (
+        select(Trade.net_pnl)
+        .where(
+            Trade.account_id == account.id,
+            Trade.status == "CLOSED",
+            Trade.broker_ticket != body.broker_ticket,
+        )
+        .order_by(Trade.close_time.desc().nulls_last(), Trade.created_at.desc())
+        .limit(1)
+    )
+    prev_pnl = (await db.execute(prev_stmt)).scalar_one_or_none()
+    prev_trade_outcome: str | None = None
+    if prev_pnl is not None:
+        if prev_pnl > 0:
+            prev_trade_outcome = "WIN"
+        elif prev_pnl < 0:
+            prev_trade_outcome = "LOSS"
+        else:
+            prev_trade_outcome = "BE"
+
+    stmt = select(Trade).where(
+        Trade.account_id == account.id,
+        Trade.broker_ticket == body.broker_ticket,
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+    if trade is None:
+        trade = Trade(
+            user_id=account.user_id,
+            account_id=account.id,
+            broker_ticket=body.broker_ticket,
+            symbol=body.symbol.upper(),
+            direction=body.direction,
+            order_type=body.order_type,
+            status="OPEN",
+            entry_tf=body.entry_tf,
+            analysis_tf=body.analysis_tf,
+            open_time=open_dt,
+            session=detect_session(open_dt),
+            volume_lots=body.volume_lots,
+            planned_entry_price=body.planned_entry_price or body.actual_entry_price,
+            actual_entry_price=body.actual_entry_price,
+            initial_sl=body.initial_sl,
+            final_sl=body.initial_sl,
+            initial_tp=body.initial_tp,
+            final_tp=body.initial_tp,
+            slippage_points=body.slippage_points,
+            spread_at_entry=body.spread_at_entry,
+            atr_entry=body.atr_entry,
+            risk_amount_usd=body.risk_amount_usd,
+            risk_percent=body.risk_percent,
+            rr_planned=rr_planned,
+            stop_to_atr_ratio=stop_to_atr,
+            prev_trade_outcome=prev_trade_outcome,
+        )
+        db.add(trade)
+        await db.flush()
+    else:
+        trade.status = "OPEN"
+        trade.order_type = body.order_type
+        trade.entry_tf = body.entry_tf or trade.entry_tf
+        trade.analysis_tf = body.analysis_tf or trade.analysis_tf
+        trade.open_time = open_dt
+        trade.session = detect_session(open_dt)
+        trade.volume_lots = body.volume_lots
+        trade.planned_entry_price = body.planned_entry_price or trade.planned_entry_price or body.actual_entry_price
+        trade.actual_entry_price = body.actual_entry_price
+        trade.initial_sl = body.initial_sl if body.initial_sl is not None else trade.initial_sl
+        trade.final_sl = body.initial_sl if body.initial_sl is not None else trade.final_sl
+        trade.initial_tp = body.initial_tp if body.initial_tp is not None else trade.initial_tp
+        trade.final_tp = body.initial_tp if body.initial_tp is not None else trade.final_tp
+        trade.slippage_points = body.slippage_points
+        trade.spread_at_entry = body.spread_at_entry
+        trade.atr_entry = body.atr_entry
+        trade.risk_amount_usd = body.risk_amount_usd
+        trade.risk_percent = body.risk_percent
+        trade.rr_planned = rr_planned or trade.rr_planned
+        trade.stop_to_atr_ratio = stop_to_atr
+        trade.prev_trade_outcome = prev_trade_outcome
+
+    journal = (
+        await db.execute(select(TradeJournalEntry).where(TradeJournalEntry.trade_id == trade.id))
+    ).scalar_one_or_none()
+    if journal is None:
+        db.add(TradeJournalEntry(trade_id=trade.id))
+
+    candles_inserted = await bulk_insert_candles(
+        db=db,
+        trade_id=trade.id,
+        bar_phase="PRE_ENTRY",
+        bars=body.pre_entry_candles,
+    )
+
+    if body.pre_entry_candles:
+        pre_quant = analyze_pre_entry_candles(
+            candles=body.pre_entry_candles,
+            entry_price=body.actual_entry_price,
+            initial_sl=trade.initial_sl,
+            open_time=open_dt,
+        )
+        if trade.atr_entry is None and pre_quant["atr_entry"] is not None:
+            trade.atr_entry = Decimal(str(pre_quant["atr_entry"]))
+        if pre_quant["atr_avg"] is not None:
+            trade.atr_avg = Decimal(str(pre_quant["atr_avg"]))
+        if pre_quant["volatility_percentile"] is not None:
+            trade.volatility_percentile = Decimal(str(pre_quant["volatility_percentile"]))
+        if trade.stop_to_atr_ratio is None and pre_quant["stop_to_atr_ratio"] is not None:
+            trade.stop_to_atr_ratio = Decimal(str(pre_quant["stop_to_atr_ratio"]))
+        trade.market_regime = pre_quant["market_regime"]
+
+    trade.news_proximity = await evaluate_trade_news_proximity(
+        db=db,
+        symbol=trade.symbol,
+        open_time=open_dt,
+    )
+
+    risk_state = await evaluate_account_risk_and_tilt(
+        db=db,
+        account_id=account.id,
+        redis_mgr=redis_mgr,
+        emit_alerts=True,
+    )
+    dna_row = (
+        await db.execute(select(TraderDnaProfile).where(TraderDnaProfile.user_id == account.user_id))
+    ).scalar_one_or_none()
+    suppress_qna = should_suppress_repetitive_prompts(
+        dna=dna_row,
+        discipline_score=None,
+        tilt_score=int(risk_state.get("tilt_meter_score") or 0),
+        has_bad_intervention=False,
+    )
+
+    await db.commit()
+
+    await redis_mgr.enqueue_job("process_trade_opened", str(trade.id))
+    dispatcher = NotificationDispatcher(redis_mgr)
+    await dispatcher.dispatch_trade_event(
+        db=db,
+        user_id=account.user_id,
+        event_type="trade.opened",
+        payload={
+            "trade_id": str(trade.id),
+            "account_id": str(account.id),
+            "broker_ticket": trade.broker_ticket,
+            "symbol": trade.symbol,
+            "direction": trade.direction,
+            "volume_lots": float(trade.volume_lots),
+            "actual_entry_price": float(trade.actual_entry_price) if trade.actual_entry_price else None,
+            "initial_sl": float(trade.initial_sl) if trade.initial_sl else None,
+            "initial_tp": float(trade.initial_tp) if trade.initial_tp else None,
+            "rr_planned": float(trade.rr_planned) if trade.rr_planned else None,
+            "session": trade.session,
+            "suppress_repetitive_qna": suppress_qna,
+        },
+    )
+
+    return api_success(
+        data={
+            "trade_id": str(trade.id),
+            "status": trade.status,
+            "candles_received": candles_inserted,
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+
+
+@router.post("/events/trade-modified", status_code=status.HTTP_202_ACCEPTED)
+async def ea_event_trade_modified(
+    body: EaTradeModifiedRequest,
+    account: TradingAccount = Depends(get_current_ea_account),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    stmt = select(Trade).where(
+        Trade.account_id == account.id,
+        Trade.broker_ticket == body.broker_ticket,
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+    if trade is None:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message=f"Trade ticket {body.broker_ticket} not found for this account",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    old_sl = body.old_sl if "old_sl" in body.model_fields_set else (trade.final_sl if trade.final_sl is not None else trade.initial_sl)
+    old_tp = body.old_tp if "old_tp" in body.model_fields_set else (trade.final_tp if trade.final_tp is not None else trade.initial_tp)
+    new_sl = body.new_sl if "new_sl" in body.model_fields_set else old_sl
+    new_tp = body.new_tp if "new_tp" in body.model_fields_set else old_tp
+
+    intervention_type = classify_intervention(
+        direction=trade.direction,
+        actual_entry=trade.actual_entry_price,
+        old_sl=old_sl,
+        new_sl=new_sl,
+        old_tp=old_tp,
+        new_tp=new_tp,
+        closed_volume=body.closed_volume,
+        hint=body.intervention_hint,
+    )
+    r_at_event = compute_r_at_price(
+        direction=trade.direction,
+        entry_price=trade.actual_entry_price,
+        initial_sl=trade.initial_sl,
+        current_price=body.price_at_event,
+    )
+
+    intervention = TradeIntervention(
+        trade_id=trade.id,
+        event_time=ensure_utc(body.event_time),
+        intervention_type=intervention_type,
+        old_sl=old_sl,
+        new_sl=new_sl,
+        old_tp=old_tp,
+        new_tp=new_tp,
+        closed_volume=body.closed_volume,
+        price_at_event=body.price_at_event,
+        r_at_event=r_at_event,
+        ai_alert_sent=False,
+    )
+    db.add(intervention)
+    trade.final_sl = new_sl
+    trade.final_tp = new_tp
+    trade.updated_at = datetime.now(timezone.utc)
+    await db.flush()
+    await evaluate_account_risk_and_tilt(
+        db=db,
+        account_id=account.id,
+        redis_mgr=redis_mgr,
+        emit_alerts=True,
+    )
+    await db.commit()
+
+    dispatcher = NotificationDispatcher(redis_mgr)
+    await dispatcher.dispatch_trade_event(
+        db=db,
+        user_id=account.user_id,
+        event_type="trade.modified",
+        payload={
+            "trade_id": str(trade.id),
+            "intervention_id": str(intervention.id),
+            "intervention_type": intervention_type,
+            "symbol": trade.symbol,
+            "direction": trade.direction,
+            "old_sl": float(old_sl) if old_sl is not None else None,
+            "new_sl": float(new_sl) if new_sl is not None else None,
+            "old_tp": float(old_tp) if old_tp is not None else None,
+            "new_tp": float(new_tp) if new_tp is not None else None,
+            "closed_volume": float(body.closed_volume) if body.closed_volume is not None else None,
+            "r_at_event": float(r_at_event) if r_at_event is not None else None,
+        },
+    )
+
+    return api_success(
+        data={
+            "trade_id": str(trade.id),
+            "intervention_id": str(intervention.id),
+            "intervention_type": intervention_type,
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+
+
+@router.post("/events/trade-closed", status_code=status.HTTP_202_ACCEPTED)
+async def ea_event_trade_closed(
+    body: EaTradeClosedRequest,
+    account: TradingAccount = Depends(get_current_ea_account),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    close_dt = ensure_utc(body.close_time)
+    stmt = select(Trade).where(
+        Trade.account_id == account.id,
+        Trade.broker_ticket == body.broker_ticket,
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+    if trade is None:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message=f"Trade ticket {body.broker_ticket} not found for this account",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    trade.status = "CLOSED"
+    trade.close_time = close_dt
+    trade.exit_price = body.exit_price
+    trade.gross_pnl = body.gross_pnl
+    trade.net_pnl = body.net_pnl
+    trade.commission = body.commission
+    trade.swap = body.swap
+    trade.atr_exit = body.atr_exit
+    if body.final_sl is not None:
+        trade.final_sl = body.final_sl
+    if body.final_tp is not None:
+        trade.final_tp = body.final_tp
+
+    if trade.open_time is not None:
+        trade.holding_seconds = max(0, int((close_dt - ensure_utc(trade.open_time)).total_seconds()))
+
+    metrics = compute_close_metrics(
+        trade=trade,
+        exit_price=body.exit_price,
+        net_pnl=body.net_pnl,
+        mfe_pips=body.mfe_pips,
+        mae_pips=body.mae_pips,
+        mfe_price_distance=body.mfe_price_distance,
+        mae_price_distance=body.mae_price_distance,
+        account_balance=account.current_balance,
+    )
+    for field_name, val in metrics.items():
+        if val is not None:
+            setattr(trade, field_name, val)
+
+    trade.updated_at = datetime.now(timezone.utc)
+    if body.close_reason:
+        regime_meta = dict(trade.market_regime or {})
+        regime_meta["close_reason"] = body.close_reason
+        trade.market_regime = regime_meta
+
+    trade.news_proximity = await evaluate_trade_news_proximity(
+        db=db,
+        symbol=trade.symbol,
+        open_time=ensure_utc(trade.open_time) if trade.open_time else None,
+        close_time=close_dt,
+    )
+
+    candles_inserted = await bulk_insert_candles(
+        db=db,
+        trade_id=trade.id,
+        bar_phase="IN_TRADE",
+        bars=body.in_trade_candles,
+    )
+    await db.flush()
+    await evaluate_and_apply_trade_gamification(db, trade.id)
+    await refresh_dna_calibration_stage(db, account.user_id)
+    await evaluate_account_risk_and_tilt(
+        db=db,
+        account_id=account.id,
+        redis_mgr=redis_mgr,
+        emit_alerts=True,
+    )
+    await db.commit()
+
+    await redis_mgr.enqueue_job("process_trade_closed", str(trade.id))
+    adaptive_delay_sec = min(25 * _tf_to_seconds(trade.entry_tf), 72 * 3600)
+    await redis_mgr.enqueue_job(
+        "request_post_exit_bars",
+        str(trade.id),
+        "FIXED_30M",
+        _defer_by=timedelta(seconds=1800),
+    )
+    await redis_mgr.enqueue_job(
+        "request_post_exit_bars",
+        str(trade.id),
+        "ADAPTIVE_BARS",
+        _defer_by=timedelta(seconds=adaptive_delay_sec),
+    )
+    dispatcher = NotificationDispatcher(redis_mgr)
+    await dispatcher.dispatch_trade_event(
+        db=db,
+        user_id=account.user_id,
+        event_type="trade.closed",
+        payload={
+            "trade_id": str(trade.id),
+            "broker_ticket": trade.broker_ticket,
+            "symbol": trade.symbol,
+            "direction": trade.direction,
+            "net_pnl": float(trade.net_pnl) if trade.net_pnl is not None else 0.0,
+            "rr_realized": float(trade.rr_realized) if trade.rr_realized is not None else None,
+            "rr_planned": float(trade.rr_planned) if trade.rr_planned is not None else None,
+            "rr_max_potential": float(trade.rr_max_potential) if trade.rr_max_potential is not None else None,
+            "mfe_pips": float(trade.mfe_pips) if trade.mfe_pips is not None else None,
+            "mae_pips": float(trade.mae_pips) if trade.mae_pips is not None else None,
+        },
+    )
+
+    return api_success(
+        data={
+            "trade_id": str(trade.id),
+            "status": trade.status,
+            "rr_realized": float(trade.rr_realized) if trade.rr_realized is not None else None,
+            "rr_max_potential": float(trade.rr_max_potential) if trade.rr_max_potential is not None else None,
+            "candles_received": candles_inserted,
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+
+
+@router.post("/media/upload", status_code=status.HTTP_202_ACCEPTED)
+async def ea_media_upload(
+    file: Annotated[UploadFile, File(...)],
+    broker_ticket: Annotated[int, Form(...)],
+    media_type: Annotated[str, Form(...)],
+    timeframe: Annotated[str | None, Form()] = None,
+    captured_at: Annotated[str | None, Form()] = None,
+    account: TradingAccount = Depends(get_current_ea_account),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+    storage: SupabaseStorageClient = Depends(get_storage),
+):
+    stmt = select(Trade).where(
+        Trade.account_id == account.id,
+        Trade.broker_ticket == broker_ticket,
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+    if trade is None:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message=f"Trade ticket {broker_ticket} not found for media upload",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    ts = datetime.now(timezone.utc)
+    if captured_at:
+        try:
+            ts = ensure_utc(datetime.fromisoformat(captured_at.replace("Z", "+00:00")))
+        except ValueError:
+            pass
+
+    content = await file.read()
+    if not content:
+        raise AppError(
+            code="EMPTY_MEDIA",
+            message="Uploaded media file is empty",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    safe_media_type = media_type.strip().upper()[:32]
+    storage_path = f"{account.user_id}/{trade.id}/{safe_media_type}_{int(ts.timestamp())}.png"
+    await storage.upload_bytes(
+        object_path=storage_path,
+        data=content,
+        content_type=file.content_type or "image/png",
+    )
+
+    media = TradeMedia(
+        trade_id=trade.id,
+        media_type=safe_media_type,
+        timeframe=timeframe,
+        storage_path=storage_path,
+        captured_at=ts,
+    )
+    db.add(media)
+    await db.commit()
+    await db.refresh(media)
+
+    await redis_mgr.enqueue_job("index_trade_media", str(media.id))
+    await redis_mgr.publish_user_event(
+        str(account.user_id),
+        "trade.media_added",
+        {
+            "trade_id": str(trade.id),
+            "media_id": str(media.id),
+            "media_type": media.media_type,
+            "timeframe": media.timeframe,
+        },
+    )
+
+    return api_success(
+        data={
+            "media_id": str(media.id),
+            "trade_id": str(trade.id),
+            "storage_path": media.storage_path,
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+
+
+async def _upsert_post_exit_analysis(
+    db: AsyncSession,
+    trade: Trade,
+    window_type: str,
+    bars_to_save: list[Any],
+    close_dt: datetime | None,
+) -> dict[str, Any]:
+    close_reason_hint = (
+        str((trade.market_regime or {}).get("close_reason", ""))
+        if isinstance(trade.market_regime, dict)
+        else ""
+    )
+    evaluation = evaluate_post_exit_bars(
+        direction=trade.direction,
+        status=trade.status,
+        actual_entry_price=trade.actual_entry_price,
+        initial_sl=trade.initial_sl,
+        initial_tp=trade.initial_tp,
+        exit_price=trade.exit_price,
+        atr_entry=trade.atr_entry,
+        post_exit_bars=bars_to_save,
+        stop_to_atr_ratio=trade.stop_to_atr_ratio,
+        final_sl=trade.final_sl,
+        net_pnl=trade.net_pnl,
+        pip_size=get_pip_size(trade.symbol),
+        close_reason=close_reason_hint or None,
+        close_time=close_dt,
+    )
+
+    now = datetime.now(timezone.utc)
+    row_values = {
+        "id": uuid.uuid4(),
+        "trade_id": trade.id,
+        "window_type": window_type,
+        "evaluated_at": now,
+        "bars_evaluated": evaluation["bars_evaluated"],
+        "hit_tp_after_sl": evaluation["hit_tp_after_sl"],
+        "max_favorable_after_exit_r": (
+            Decimal(str(evaluation["max_favorable_after_exit_r"]))
+            if evaluation["max_favorable_after_exit_r"] is not None
+            else None
+        ),
+        "left_on_table_r": (
+            Decimal(str(evaluation["left_on_table_r"]))
+            if evaluation["left_on_table_r"] is not None
+            else None
+        ),
+        "stop_hunt_distance_atr": (
+            Decimal(str(evaluation["stop_hunt_distance_atr"]))
+            if evaluation["stop_hunt_distance_atr"] is not None
+            else None
+        ),
+        "ai_micro_report": evaluation["ai_micro_report"],
+    }
+    update_fields = {k: v for k, v in row_values.items() if k not in {"id", "trade_id", "window_type"}}
+
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else "postgresql"
+    if dialect_name == "postgresql":
+        upsert_stmt = (
+            pg_insert(PostExitAnalysis)
+            .values(row_values)
+            .on_conflict_do_update(
+                index_elements=["trade_id", "window_type"],
+                set_=update_fields,
+            )
+        )
+    else:
+        upsert_stmt = (
+            sqlite_insert(PostExitAnalysis)
+            .values(row_values)
+            .on_conflict_do_update(
+                index_elements=["trade_id", "window_type"],
+                set_=update_fields,
+            )
+        )
+    await db.execute(upsert_stmt)
+    return evaluation
+
+
+@router.post("/history-import", status_code=status.HTTP_202_ACCEPTED)
+async def ea_history_import(
+    body: EaHistoryImportRequest,
+    account: TradingAccount = Depends(get_current_ea_account),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    tickets = [t.broker_ticket for t in body.trades]
+    existing_rows = (
+        await db.execute(
+            select(Trade).where(
+                Trade.account_id == account.id,
+                Trade.broker_ticket.in_(tickets),
+            )
+        )
+    ).scalars().all()
+    existing_by_ticket = {row.broker_ticket: row for row in existing_rows}
+
+    imported_count = 0
+    updated_count = 0
+    enriched_count = 0
+    post_exit_evaluated_count = 0
+    fallback_balance = account.current_balance or account.initial_balance
+
+    for item in body.trades:
+        open_dt = ensure_utc(item.open_time)
+        close_dt = ensure_utc(item.close_time)
+        holding_secs = max(0, int((close_dt - open_dt).total_seconds()))
+
+        has_excursions = any(
+            v is not None
+            for v in (
+                item.mfe_price_distance,
+                item.mae_price_distance,
+                item.mfe_pips,
+                item.mae_pips,
+            )
+        )
+        has_ohlc_enrichment = bool(
+            has_excursions
+            or item.pre_entry_bars
+            or item.in_trade_bars
+            or item.post_exit_bars
+            or item.atr_entry
+        )
+        resolved_entry_tf = (
+            item.entry_tf
+            or (item.in_trade_bars[0].timeframe if item.in_trade_bars else None)
+            or (item.pre_entry_bars[0].timeframe if item.pre_entry_bars else None)
+            or (item.post_exit_bars[0].timeframe if item.post_exit_bars else None)
+            or "M15"
+        ).strip().upper()[:10]
+
+        existing = existing_by_ticket.get(item.broker_ticket)
+        if existing is not None:
+            preserve_live = (existing.data_source or "LIVE_EA") == "LIVE_EA" and not existing.is_imported_history
+            existing.status = "CLOSED"
+            existing.exit_price = item.exit_price
+            existing.gross_pnl = item.gross_pnl
+            existing.net_pnl = item.net_pnl
+            existing.commission = item.commission
+            existing.swap = item.swap
+            existing.close_time = close_dt
+            existing.holding_seconds = holding_secs
+            if existing.entry_tf is None or not preserve_live:
+                existing.entry_tf = resolved_entry_tf
+            if existing.initial_sl is None and item.initial_sl is not None:
+                existing.initial_sl = item.initial_sl
+                existing.final_sl = existing.final_sl or item.initial_sl
+            if existing.initial_tp is None and item.initial_tp is not None:
+                existing.initial_tp = item.initial_tp
+                existing.final_tp = existing.final_tp or item.initial_tp
+
+            if not preserve_live:
+                existing.is_imported_history = True
+                existing.data_source = item.data_source or (
+                    "MT_HISTORY_ENRICHED" if has_ohlc_enrichment else "MT_HISTORY_BASIC"
+                )
+                existing.mfe_precision = item.mfe_precision or ("BAR_OHLC" if has_excursions else "NONE")
+                existing.analytics_weight = Decimal("0.3500")
+            trade = existing
+            updated_count += 1
+        else:
+            data_src = item.data_source or ("MT_HISTORY_ENRICHED" if has_ohlc_enrichment else "MT_HISTORY_BASIC")
+            mfe_prec = item.mfe_precision or ("BAR_OHLC" if has_excursions else "NONE")
+            trade = Trade(
+                user_id=account.user_id,
+                account_id=account.id,
+                broker_ticket=item.broker_ticket,
+                symbol=item.symbol.upper(),
+                direction=item.direction,
+                order_type=item.order_type,
+                status="CLOSED",
+                entry_tf=resolved_entry_tf,
+                open_time=open_dt,
+                close_time=close_dt,
+                session=detect_session(open_dt),
+                volume_lots=item.volume_lots,
+                planned_entry_price=item.actual_entry_price,
+                actual_entry_price=item.actual_entry_price,
+                exit_price=item.exit_price,
+                initial_sl=item.initial_sl,
+                final_sl=item.initial_sl,
+                initial_tp=item.initial_tp,
+                final_tp=item.initial_tp,
+                commission=item.commission,
+                swap=item.swap,
+                gross_pnl=item.gross_pnl,
+                net_pnl=item.net_pnl,
+                holding_seconds=holding_secs,
+                is_imported_history=True,
+                data_source=data_src,
+                mfe_precision=mfe_prec,
+                analytics_weight=Decimal("0.3500"),
+            )
+            db.add(trade)
+            await db.flush()
+            db.add(TradeJournalEntry(trade_id=trade.id))
+            imported_count += 1
+
+        if trade.data_source == "MT_HISTORY_ENRICHED":
+            enriched_count += 1
+
+        if item.atr_entry is not None and item.atr_entry > 0:
+            trade.atr_entry = item.atr_entry
+            if trade.initial_sl and trade.initial_sl > 0 and trade.actual_entry_price:
+                sl_dist = abs(trade.actual_entry_price - trade.initial_sl)
+                if sl_dist > 0:
+                    trade.stop_to_atr_ratio = (sl_dist / item.atr_entry).quantize(Decimal("0.0001"))
+
+        if item.pre_entry_bars:
+            pre_quant = analyze_pre_entry_candles(
+                candles=item.pre_entry_bars,
+                entry_price=trade.actual_entry_price,
+                initial_sl=trade.initial_sl,
+                open_time=open_dt,
+            )
+            if trade.atr_entry is None and pre_quant["atr_entry"] is not None:
+                trade.atr_entry = Decimal(str(pre_quant["atr_entry"]))
+            if pre_quant["atr_avg"] is not None:
+                trade.atr_avg = Decimal(str(pre_quant["atr_avg"]))
+            if pre_quant["volatility_percentile"] is not None:
+                trade.volatility_percentile = Decimal(str(pre_quant["volatility_percentile"]))
+            if trade.stop_to_atr_ratio is None and pre_quant["stop_to_atr_ratio"] is not None:
+                trade.stop_to_atr_ratio = Decimal(str(pre_quant["stop_to_atr_ratio"]))
+            trade.market_regime = pre_quant["market_regime"]
+
+        metrics = compute_close_metrics(
+            trade=trade,
+            exit_price=item.exit_price,
+            net_pnl=item.net_pnl,
+            mfe_pips=item.mfe_pips,
+            mae_pips=item.mae_pips,
+            mfe_price_distance=item.mfe_price_distance,
+            mae_price_distance=item.mae_price_distance,
+            account_balance=fallback_balance,
+        )
+        for field_name, val in metrics.items():
+            if val is not None and (getattr(trade, field_name) is None or not (trade.data_source == "LIVE_EA" and not trade.is_imported_history)):
+                setattr(trade, field_name, val)
+
+        trade.news_proximity = await evaluate_trade_news_proximity(
+            db=db,
+            symbol=trade.symbol,
+            open_time=open_dt,
+            close_time=close_dt,
+        )
+
+        for phase_name, phase_bars in (
+            ("PRE_ENTRY", item.pre_entry_bars),
+            ("IN_TRADE", item.in_trade_bars),
+            ("POST_EXIT", item.post_exit_bars),
+        ):
+            if phase_bars:
+                await bulk_insert_candles(
+                    db=db,
+                    trade_id=trade.id,
+                    bar_phase=phase_name,
+                    bars=phase_bars,
+                )
+
+        if item.post_exit_bars:
+            await _upsert_post_exit_analysis(
+                db=db,
+                trade=trade,
+                window_type="HISTORY_OHLC",
+                bars_to_save=item.post_exit_bars,
+                close_dt=close_dt,
+            )
+            post_exit_evaluated_count += 1
+
+    await refresh_dna_calibration_stage(db, account.user_id)
+    await db.commit()
+    await redis_mgr.publish_user_event(
+        str(account.user_id),
+        "history.imported",
+        {
+            "account_id": str(account.id),
+            "imported_count": imported_count,
+            "updated_count": updated_count,
+            "enriched_count": enriched_count,
+            "post_exit_evaluated_count": post_exit_evaluated_count,
+        },
+    )
+    return api_success(
+        data={
+            "imported_count": imported_count,
+            "updated_count": updated_count,
+            "enriched_count": enriched_count,
+            "post_exit_evaluated_count": post_exit_evaluated_count,
+            "total_processed": len(body.trades),
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+
+
+@router.post("/commands/{command_id}/ack")
+async def ea_ack_command(
+    command_id: UUID,
+    body: EaCommandAckRequest,
+    account: TradingAccount = Depends(get_current_ea_account),
+    db: AsyncSession = Depends(get_db),
+):
+    cmd = await db.get(EaCommandQueue, command_id)
+    if cmd is None or cmd.account_id != account.id:
+        raise AppError(
+            code="COMMAND_NOT_FOUND",
+            message="Command not found for this account",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    cmd.status = body.status
+    cmd.acked_at = datetime.now(timezone.utc)
+    if body.result is not None:
+        merged = dict(cmd.payload or {})
+        merged["ack_result"] = body.result
+        cmd.payload = merged
+    await db.commit()
+    return api_success(data={"command_id": str(cmd.id), "status": cmd.status})
+
+
+@router.post("/events/post-exit-bars", status_code=status.HTTP_202_ACCEPTED)
+async def ea_event_post_exit_bars(
+    body: EaPostExitBarsRequest,
+    account: TradingAccount = Depends(get_current_ea_account),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    stmt = select(Trade).where(
+        Trade.account_id == account.id,
+        Trade.broker_ticket == body.broker_ticket,
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+    if trade is None:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message=f"Trade ticket {body.broker_ticket} not found for post-exit analysis",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    close_dt = ensure_utc(trade.close_time) if trade.close_time is not None else None
+    bars_to_save = [
+        b
+        for b in body.bars
+        if close_dt is None or ensure_utc(b.bar_time) >= close_dt
+    ]
+
+    bar_phase = f"POST_EXIT_{body.window_type}"[:24]
+    bars_inserted = await bulk_insert_candles(
+        db=db,
+        trade_id=trade.id,
+        bar_phase=bar_phase,
+        bars=bars_to_save,
+    )
+
+    evaluation = await _upsert_post_exit_analysis(
+        db=db,
+        trade=trade,
+        window_type=body.window_type,
+        bars_to_save=bars_to_save,
+        close_dt=close_dt,
+    )
+    now = datetime.now(timezone.utc)
+
+    if body.command_id is not None:
+        cmd = await db.get(EaCommandQueue, body.command_id)
+        if cmd is not None and cmd.account_id == account.id:
+            cmd.status = "ACKED"
+            cmd.acked_at = now
+
+    await db.commit()
+
+    await redis_mgr.publish_user_event(
+        str(account.user_id),
+        "trade.post_exit_analyzed",
+        {
+            "trade_id": str(trade.id),
+            "broker_ticket": trade.broker_ticket,
+            "symbol": trade.symbol,
+            "window_type": body.window_type,
+            "bars_evaluated": evaluation["bars_evaluated"],
+            "hit_tp_after_sl": evaluation["hit_tp_after_sl"],
+            "left_on_table_r": evaluation["left_on_table_r"],
+            "max_favorable_after_exit_r": evaluation["max_favorable_after_exit_r"],
+            "ai_micro_report": evaluation["ai_micro_report"],
+        },
+    )
+    if evaluation.get("hit_tp_after_sl"):
+        dispatcher = NotificationDispatcher(redis_mgr)
+        await dispatcher.dispatch_risk_event(
+            db=db,
+            user_id=account.user_id,
+            event_type="trade.stop_hunt",
+            payload={
+                "trade_id": str(trade.id),
+                "symbol": trade.symbol,
+                "bars_evaluated": evaluation["bars_evaluated"],
+                "left_on_table_r": evaluation["left_on_table_r"],
+                "stop_hunt_distance_atr": evaluation.get("stop_hunt_distance_atr"),
+            },
+        )
+    return api_success(
+        data={
+            "trade_id": str(trade.id),
+            "window_type": body.window_type,
+            "candles_received": bars_inserted,
+            **evaluation,
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+
+===== FILE: backend/app/api/v1/gamification.py =====
+from __future__ import annotations
+
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_current_user, get_db
+from app.core.responses import AppError, api_success
+from app.models.ai_gamification import GamificationProfile, GamificationQuestBadge
+from app.models.trading import Trade
+from app.models.user import User
+from app.services.gamification import (
+    evaluate_and_apply_trade_gamification,
+    get_anonymous_leaderboard,
+)
+from app.services.quant_engine import ensure_utc
+
+router = APIRouter(prefix="/gamification", tags=["Process Gamification"])
+
+BADGE_TRANSLATIONS: dict[str, tuple[str, str, str, str]] = {
+    "SNIPER": (
+        "ورود دقیق (اسنایپر)",
+        "Sniper Entry",
+        "میانگین دقت ورود >= ۸۵٪ در ۱۰ معامله متوالی.",
+        "Average entry efficiency >= 85% over 10 trades.",
+    ),
+    "SET_AND_FORGET_PRO": (
+        "حرفه‌ای بدون دستکاری",
+        "Set & Forget Pro",
+        "۱۰ معامله پیاپی بدون تغییر دستی حد ضرر یا حد سود.",
+        "10 consecutive trades with zero manual interventions.",
+    ),
+    "IRON_NERVES": (
+        "اعصاب فولادین",
+        "Iron Nerves",
+        "مدیریت ۳ ضرر متوالی با امتیاز انضباط بالای ۸۰ و بدون افزایش حجم.",
+        "3 consecutive losses handled with >= 80 discipline score and zero revenge sizing.",
+    ),
+    "JOURNAL_MASTER": (
+        "استاد ژورنال‌نویسی",
+        "Journal Master",
+        "تکمیل مستمر یادداشت و ثبت احساسات در ۷ معامله متوالی.",
+        "Consistent completed journaling streak across consecutive trades.",
+    ),
+}
+
+
+@router.get("/overview")
+async def get_gamification_overview(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    profile = (
+        await db.execute(
+            select(GamificationProfile).where(GamificationProfile.user_id == current_user.id)
+        )
+    ).scalar_one_or_none()
+    if profile is None:
+        profile = GamificationProfile(user_id=current_user.id)
+        db.add(profile)
+        await db.commit()
+        await db.refresh(profile)
+
+    qb_rows = (
+        await db.execute(
+            select(GamificationQuestBadge)
+            .where(GamificationQuestBadge.user_id == current_user.id)
+            .order_by(GamificationQuestBadge.earned_at.desc().nulls_last())
+        )
+    ).scalars().all()
+
+    quests = [
+        {
+            "id": str(r.id),
+            "code": r.code,
+            "title": r.title,
+            "title_fa": r.description if r.description and any("\u0600" <= ch <= "\u06ff" for ch in r.description) else r.title,
+            "title_en": r.title,
+            "description": r.description,
+            "progress_current": r.progress_current,
+            "progress_target": r.progress_target,
+            "status": r.status,
+            "xp_reward": r.xp_reward,
+            "expires_at": ensure_utc(r.expires_at).isoformat() if r.expires_at else None,
+            "earned_at": ensure_utc(r.earned_at).isoformat() if r.earned_at else None,
+        }
+        for r in qb_rows
+        if r.item_type == "QUEST"
+    ]
+    badges = [
+        {
+            "id": str(r.id),
+            "code": r.code,
+            "title": r.title,
+            "description": r.description,
+            "title_fa": BADGE_TRANSLATIONS.get(r.code.upper(), (r.title, r.title, r.description or "", r.description or ""))[0],
+            "title_en": BADGE_TRANSLATIONS.get(r.code.upper(), (r.title, r.title, r.description or "", r.description or ""))[1],
+            "description_fa": BADGE_TRANSLATIONS.get(r.code.upper(), (r.title, r.title, r.description or "", r.description or ""))[2],
+            "description_en": BADGE_TRANSLATIONS.get(r.code.upper(), (r.title, r.title, r.description or "", r.description or ""))[3],
+            "xp_reward": r.xp_reward,
+            "earned_at": ensure_utc(r.earned_at).isoformat() if r.earned_at else None,
+        }
+        for r in qb_rows
+        if r.item_type == "BADGE"
+    ]
+
+    recent_scored = (
+        await db.execute(
+            select(Trade)
+            .where(Trade.user_id == current_user.id, Trade.discipline_score.is_not(None))
+            .order_by(Trade.close_time.desc().nulls_last(), Trade.open_time.desc().nulls_last())
+            .limit(10)
+        )
+    ).scalars().all()
+
+    next_rank_xp = (
+        300 if profile.total_xp < 300 else (1000 if profile.total_xp < 1000 else (2500 if profile.total_xp < 2500 else 5000))
+    )
+
+    return api_success(
+        {
+            "profile": {
+                "total_xp": profile.total_xp,
+                "next_rank_xp": next_rank_xp,
+                "level_rank": profile.level_rank,
+                "league_tier": profile.league_tier,
+                "current_discipline_streak": profile.current_discipline_streak,
+                "longest_discipline_streak": profile.longest_discipline_streak,
+                "current_journal_streak": profile.current_journal_streak,
+                "tilt_meter_score": profile.tilt_meter_score,
+                "daily_hp_remaining_pct": float(profile.daily_hp_remaining_pct),
+            },
+            "quests": quests,
+            "badges": badges,
+            "recent_scores": [
+                {
+                    "trade_id": str(t.id),
+                    "symbol": t.symbol,
+                    "direction": t.direction,
+                    "discipline_score": t.discipline_score,
+                    "xp_awarded": t.xp_awarded,
+                    "close_time": ensure_utc(t.close_time).isoformat() if t.close_time else None,
+                }
+                for t in recent_scored
+            ],
+        }
+    )
+
+
+@router.get("/leaderboard")
+async def get_leaderboard(
+    limit: int = Query(default=25, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = await get_anonymous_leaderboard(db, current_user.id, limit=limit)
+    return api_success({"items": rows})
+
+
+@router.post("/evaluate/{trade_id}")
+async def evaluate_trade_discipline(
+    trade_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    tr = await db.get(Trade, trade_id)
+    if tr is None or tr.user_id != current_user.id:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message="Trade not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    res = await evaluate_and_apply_trade_gamification(db, trade_id)
+    await db.commit()
+    return api_success(res)
+
+===== FILE: backend/app/api/v1/trades.py =====
+from __future__ import annotations
+
+import base64
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.api.deps import get_current_user, get_db, get_journal_actor, get_redis
+from app.core.redis import RedisManager
+from app.core.responses import AppError, api_success
+from app.models.analytics import Playbook
+from app.models.ea import EaCommandQueue
+from app.models.trading import PostExitAnalysis, Trade, TradeCandle, TradeJournalEntry, TradingAccount
+from app.models.user import MentorShareAndComment, User
+from app.schemas.trades import (
+    TradeDetailOut,
+    TradeInterventionOut,
+    TradeJournalOut,
+    TradeJournalPatchRequest,
+    TradeMediaOut,
+    TradeSummaryOut,
+)
+from app.services.gamification import evaluate_and_apply_trade_gamification
+from app.services.quant_engine import compute_r_gap_diagnostics, to_float
+from app.services.storage import SupabaseStorageClient, storage_client
+from app.services.trade_ingest import ensure_utc
+
+
+def _compute_setup_grade(
+    checklist_snapshot: dict[str, Any] | None,
+    playbook_items: list[Any] | None,
+) -> str | None:
+    if not checklist_snapshot:
+        return None
+
+    checked_ids_raw = checklist_snapshot.get("checked_ids")
+    checked_id_set = (
+        {str(x) for x in checked_ids_raw}
+        if isinstance(checked_ids_raw, list)
+        else set()
+    )
+
+    if playbook_items:
+        total_weight = 0.0
+        checked_weight = 0.0
+        for idx, item in enumerate(playbook_items, start=1):
+            if isinstance(item, dict):
+                key = str(item.get("id") or item.get("key") or f"item_{idx}")
+                label = str(item.get("label") or key)
+                weight = float(to_float(item.get("weight")) or 1.0)
+            else:
+                key = f"item_{idx}"
+                label = str(item)
+                weight = 1.0
+            total_weight += weight
+            is_checked = bool(
+                checklist_snapshot.get(key)
+                or checklist_snapshot.get(label)
+                or (key in checked_id_set)
+                or (label in checked_id_set)
+            )
+            if is_checked:
+                checked_weight += weight
+        if total_weight <= 0:
+            return None
+        pct = (checked_weight / total_weight) * 100.0
+    else:
+        bool_vals = [
+            v
+            for k, v in checklist_snapshot.items()
+            if k != "checked_ids" and isinstance(v, (bool, int, float))
+        ]
+        if not bool_vals:
+            return None
+        pct = (sum(1 for v in bool_vals if bool(v)) / len(bool_vals)) * 100.0
+
+    if pct >= 90.0:
+        return "A+"
+    if pct >= 75.0:
+        return "A"
+    if pct >= 50.0:
+        return "B"
+    return "C"
+
+router = APIRouter(prefix="/trades", tags=["Trades & Journal"])
+
+
+def get_storage() -> SupabaseStorageClient:
+    return storage_client
+
+
+def _resolve_post_exit_bilingual(pe: PostExitAnalysis) -> tuple[str, str]:
+    en = pe.ai_micro_report or "No post-exit bars received yet."
+    bars = int(pe.bars_evaluated or 0)
+    lot = float(to_float(pe.left_on_table_r) or 0.0)
+    mfe = to_float(pe.max_favorable_after_exit_r)
+    if pe.hit_tp_after_sl:
+        fa = f"شکار حد ضرر تشخیص داده شد: پس از خروج با استاپ، قیمت در {bars} کندل به هدف اولیه رسید"
+        if mfe is not None:
+            fa += f" (حداکثر حرکت پس از خروج: {mfe:.2f}R)."
+        return fa, en
+    if lot >= 0.5:
+        return (
+            f"سود جاگذاشته پس از خروج: قیمت طی {bars} کندل به اندازه {lot:.2f}R در جهت سود ادامه یافت.",
+            en,
+        )
+    if bars > 0:
+        return (
+            f"تایید کیفیت خروج: حرکت پس از خروج طی {bars} کندل در محدوده {lot:.2f}R باقی ماند.",
+            en,
+        )
+    return "هنوز کندل‌های پس از خروج دریافت نشده‌اند.", en
+
+
+def _encode_cursor(sort_dt: datetime, row_id: UUID) -> str:
+    raw = f"{ensure_utc(sort_dt).isoformat()}|{row_id}"
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
+
+
+def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
+    try:
+        decoded = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
+        dt_part, id_part = decoded.split("|", 1)
+        return ensure_utc(datetime.fromisoformat(dt_part)), UUID(id_part)
+    except Exception as exc:
+        raise AppError(
+            code="INVALID_CURSOR",
+            message="Pagination cursor is invalid",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        ) from exc
+
+
+def _serialize_trade_summary(t: Trade) -> dict:
+    return TradeSummaryOut(
+        id=t.id,
+        account_id=t.account_id,
+        broker_ticket=t.broker_ticket,
+        symbol=t.symbol,
+        direction=t.direction,
+        order_type=t.order_type,
+        status=t.status,
+        entry_tf=t.entry_tf,
+        analysis_tf=t.analysis_tf,
+        session=t.session,
+        open_time=t.open_time,
+        close_time=t.close_time,
+        volume_lots=t.volume_lots,
+        actual_entry_price=t.actual_entry_price,
+        exit_price=t.exit_price,
+        initial_sl=t.initial_sl,
+        final_sl=t.final_sl,
+        initial_tp=t.initial_tp,
+        final_tp=t.final_tp,
+        net_pnl=t.net_pnl,
+        rr_planned=t.rr_planned,
+        rr_realized=t.rr_realized,
+        rr_max_potential=t.rr_max_potential,
+        mfe_pips=t.mfe_pips,
+        mae_pips=t.mae_pips,
+        mfe_r=t.mfe_r,
+        mae_r=t.mae_r,
+        discipline_score=t.discipline_score,
+        is_imported_history=t.is_imported_history,
+        journal_completed=bool(t.journal_entry.is_completed) if t.journal_entry else False,
+        updated_at=t.updated_at,
+    ).model_dump(mode="json")
+
+
+@router.get("")
+async def list_trades(
+    account_id: UUID | None = None,
+    symbol: str | None = None,
+    trade_status: str | None = Query(default=None, alias="status"),
+    direction: str | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    updated_since: datetime | None = None,
+    cursor: str | None = None,
+    limit: int = Query(default=50, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    conditions = [Trade.user_id == current_user.id]
+    if account_id is not None:
+        conditions.append(Trade.account_id == account_id)
+    if symbol:
+        conditions.append(Trade.symbol == symbol.strip().upper())
+    if trade_status:
+        conditions.append(Trade.status == trade_status.strip().upper())
+    if direction:
+        conditions.append(Trade.direction == direction.strip().upper())
+    if date_from is not None:
+        conditions.append(func.coalesce(Trade.open_time, Trade.created_at) >= ensure_utc(date_from))
+    if date_to is not None:
+        conditions.append(func.coalesce(Trade.open_time, Trade.created_at) <= ensure_utc(date_to))
+    if updated_since is not None:
+        conditions.append(Trade.updated_at >= ensure_utc(updated_since))
+
+    sort_col = Trade.updated_at if updated_since is not None else Trade.created_at
+    if cursor:
+        cursor_dt, cursor_id = _decode_cursor(cursor)
+        conditions.append(
+            or_(
+                sort_col < cursor_dt,
+                and_(sort_col == cursor_dt, Trade.id < cursor_id),
+            )
+        )
+
+    stmt = (
+        select(Trade)
+        .options(selectinload(Trade.journal_entry))
+        .where(*conditions)
+        .order_by(sort_col.desc(), Trade.id.desc())
+        .limit(limit + 1)
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+    has_more = len(rows) > limit
+    items = rows[:limit]
+    next_cursor = None
+    if has_more and items:
+        last = items[-1]
+        last_dt = last.updated_at if updated_since is not None else last.created_at
+        next_cursor = _encode_cursor(last_dt, last.id)
+
+    return api_success(
+        data=[_serialize_trade_summary(t) for t in items],
+        meta={
+            "limit": limit,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+            "delta_sync": updated_since is not None,
+        },
+    )
+
+
+@router.get("/{trade_id}")
+async def get_trade_detail(
+    trade_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    storage: SupabaseStorageClient = Depends(get_storage),
+):
+    stmt = (
+        select(Trade)
+        .options(
+            selectinload(Trade.journal_entry),
+            selectinload(Trade.interventions),
+            selectinload(Trade.media),
+        )
+        .where(Trade.id == trade_id, Trade.user_id == current_user.id)
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+    if trade is None:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message="Trade not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    candle_stmt = (
+        select(TradeCandle.bar_phase, func.count(TradeCandle.id))
+        .where(TradeCandle.trade_id == trade.id)
+        .group_by(TradeCandle.bar_phase)
+    )
+    candle_counts = {phase: int(cnt) for phase, cnt in (await db.execute(candle_stmt)).all()}
+
+    pe_rows = (
+        await db.execute(
+            select(PostExitAnalysis)
+            .where(PostExitAnalysis.trade_id == trade.id)
+            .order_by(PostExitAnalysis.evaluated_at.desc())
+        )
+    ).scalars().all()
+    post_exit_out = [
+        {
+            "id": str(pe.id),
+            "window_type": pe.window_type,
+            "bars_evaluated": pe.bars_evaluated,
+            "hit_tp_after_sl": pe.hit_tp_after_sl,
+            "max_favorable_after_exit_r": to_float(pe.max_favorable_after_exit_r),
+            "left_on_table_r": to_float(pe.left_on_table_r),
+            "stop_hunt_distance_atr": to_float(pe.stop_hunt_distance_atr),
+            "ai_micro_report": pe.ai_micro_report,
+            "ai_micro_report_fa": _resolve_post_exit_bilingual(pe)[0],
+            "ai_micro_report_en": _resolve_post_exit_bilingual(pe)[1],
+            "evaluated_at": ensure_utc(pe.evaluated_at).isoformat() if pe.evaluated_at else None,
+        }
+        for pe in pe_rows
+    ]
+
+    media_out = []
+    for m in sorted(trade.media, key=lambda x: x.captured_at):
+        signed_url = await storage.create_signed_url(m.storage_path)
+        media_out.append(
+            TradeMediaOut(
+                id=m.id,
+                media_type=m.media_type,
+                timeframe=m.timeframe,
+                storage_path=m.storage_path,
+                signed_url=signed_url,
+                captured_at=m.captured_at,
+            )
+        )
+
+    interventions_out = [
+        TradeInterventionOut(
+            id=iv.id,
+            event_time=iv.event_time,
+            intervention_type=iv.intervention_type,
+            old_sl=iv.old_sl,
+            new_sl=iv.new_sl,
+            old_tp=iv.old_tp,
+            new_tp=iv.new_tp,
+            closed_volume=iv.closed_volume,
+            price_at_event=iv.price_at_event,
+            r_at_event=iv.r_at_event,
+            user_justification=iv.user_justification,
+        )
+        for iv in sorted(trade.interventions, key=lambda x: x.event_time)
+    ]
+
+    je = trade.journal_entry
+    journal_out = (
+        TradeJournalOut(
+            id=je.id,
+            trade_id=je.trade_id,
+            setup_id=je.setup_id,
+            setup_grade=je.setup_grade,
+            htf_bias=je.htf_bias,
+            htf_aligned=je.htf_aligned,
+            sl_reason=je.sl_reason,
+            tp_reason=je.tp_reason,
+            confidence_pct=je.confidence_pct,
+            emotion_before=je.emotion_before,
+            emotion_during=je.emotion_during,
+            emotion_after=je.emotion_after,
+            error_category=je.error_category,
+            error_tags=je.error_tags,
+            notes_text=je.notes_text,
+            voice_transcript=je.voice_transcript,
+            voice_storage_path=je.voice_storage_path,
+            ai_vision_audit=je.ai_vision_audit,
+            checklist_snapshot=je.checklist_snapshot,
+            is_completed=je.is_completed,
+            completed_via=je.completed_via,
+            updated_at=je.updated_at,
+        )
+        if je
+        else None
+    )
+
+    mentor_rows = (
+        await db.execute(
+            select(MentorShareAndComment)
+            .where(
+                MentorShareAndComment.trade_id == trade.id,
+                MentorShareAndComment.comment_text.is_not(None),
+            )
+            .order_by(MentorShareAndComment.created_at.desc())
+        )
+    ).scalars().all()
+    mentor_comments_out = [
+        {
+            "id": str(m.id),
+            "mentor_name": m.mentor_name,
+            "comment_text": m.comment_text,
+            "created_at": ensure_utc(m.created_at).isoformat() if m.created_at else None,
+        }
+        for m in mentor_rows
+    ]
+
+    detail = TradeDetailOut(
+        id=trade.id,
+        account_id=trade.account_id,
+        broker_ticket=trade.broker_ticket,
+        symbol=trade.symbol,
+        direction=trade.direction,
+        order_type=trade.order_type,
+        status=trade.status,
+        entry_tf=trade.entry_tf,
+        analysis_tf=trade.analysis_tf,
+        session=trade.session,
+        open_time=trade.open_time,
+        close_time=trade.close_time,
+        volume_lots=trade.volume_lots,
+        actual_entry_price=trade.actual_entry_price,
+        exit_price=trade.exit_price,
+        initial_sl=trade.initial_sl,
+        final_sl=trade.final_sl,
+        initial_tp=trade.initial_tp,
+        final_tp=trade.final_tp,
+        net_pnl=trade.net_pnl,
+        rr_planned=trade.rr_planned,
+        rr_realized=trade.rr_realized,
+        rr_max_potential=trade.rr_max_potential,
+        mfe_pips=trade.mfe_pips,
+        mae_pips=trade.mae_pips,
+        mfe_r=trade.mfe_r,
+        mae_r=trade.mae_r,
+        discipline_score=trade.discipline_score,
+        is_imported_history=trade.is_imported_history,
+        journal_completed=bool(je.is_completed) if je else False,
+        updated_at=trade.updated_at,
+        planned_entry_price=trade.planned_entry_price,
+        slippage_points=trade.slippage_points,
+        spread_at_entry=trade.spread_at_entry,
+        commission=trade.commission,
+        swap=trade.swap,
+        gross_pnl=trade.gross_pnl,
+        risk_amount_usd=trade.risk_amount_usd,
+        risk_percent=trade.risk_percent,
+        entry_efficiency_pct=trade.entry_efficiency_pct,
+        exit_efficiency_pct=trade.exit_efficiency_pct,
+        holding_seconds=trade.holding_seconds,
+        atr_entry=trade.atr_entry,
+        atr_exit=trade.atr_exit,
+        stop_to_atr_ratio=trade.stop_to_atr_ratio,
+        market_regime=trade.market_regime,
+        news_proximity=trade.news_proximity,
+        potential_gap=compute_r_gap_diagnostics(trade),
+        post_exit_analyses=post_exit_out,
+        mentor_comments=mentor_comments_out,
+        journal_entry=journal_out,
+        interventions=interventions_out,
+        media=media_out,
+        candle_counts=candle_counts,
+    ).model_dump(mode="json")
+
+    return api_success(data=detail)
+
+
+@router.patch("/{trade_id}/journal")
+async def patch_trade_journal(
+    trade_id: UUID,
+    body: TradeJournalPatchRequest,
+    actor: User = Depends(get_journal_actor),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    stmt = (
+        select(Trade)
+        .options(selectinload(Trade.journal_entry))
+        .where(Trade.id == trade_id, Trade.user_id == actor.id)
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+    if trade is None:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message="Trade not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    journal = trade.journal_entry
+    if journal is None:
+        journal = TradeJournalEntry(trade_id=trade.id)
+        db.add(journal)
+        await db.flush()
+
+    fields_set = body.model_fields_set
+    for field in (
+        "setup_id",
+        "setup_grade",
+        "htf_bias",
+        "sl_reason",
+        "tp_reason",
+        "confidence_pct",
+        "emotion_before",
+        "emotion_during",
+        "emotion_after",
+        "error_category",
+        "error_tags",
+        "notes_text",
+        "checklist_snapshot",
+    ):
+        if field in fields_set:
+            setattr(journal, field, getattr(body, field))
+
+    if "checklist_snapshot" in fields_set and body.checklist_snapshot is not None:
+        pb: Playbook | None = None
+        if journal.setup_id is not None:
+            pb = await db.get(Playbook, journal.setup_id)
+        auto_grade = _compute_setup_grade(
+            body.checklist_snapshot,
+            pb.checklist_items if pb else None,
+        )
+        if auto_grade is not None and body.setup_grade is None:
+            journal.setup_grade = auto_grade
+
+    if journal.htf_bias is not None:
+        if journal.htf_bias == "BULLISH":
+            journal.htf_aligned = trade.direction == "BUY"
+        elif journal.htf_bias == "BEARISH":
+            journal.htf_aligned = trade.direction == "SELL"
+        else:
+            journal.htf_aligned = False
+
+    journal.completed_via = body.completed_via
+    journal.is_completed = any(
+        [
+            journal.setup_id is not None,
+            journal.htf_bias is not None,
+            journal.confidence_pct is not None,
+            bool(journal.emotion_before),
+            bool(journal.emotion_during),
+            bool(journal.emotion_after),
+            bool(journal.notes_text),
+            bool(journal.sl_reason),
+            bool(journal.tp_reason),
+            bool(journal.checklist_snapshot),
+        ]
+    )
+    now = datetime.now(timezone.utc)
+    journal.updated_at = now
+    trade.updated_at = now
+
+    await db.flush()
+    await evaluate_and_apply_trade_gamification(db, trade.id)
+    await db.commit()
+    await db.refresh(journal)
+
+    event_payload = {
+        "trade_id": str(trade.id),
+        "user_id": str(actor.id),
+        "telegram_id": actor.telegram_id,
+        "symbol": trade.symbol,
+        "direction": trade.direction,
+        "setup_id": str(journal.setup_id) if journal.setup_id else None,
+        "setup_grade": journal.setup_grade,
+        "checklist_snapshot": journal.checklist_snapshot,
+        "htf_bias": journal.htf_bias,
+        "htf_aligned": journal.htf_aligned,
+        "confidence_pct": journal.confidence_pct,
+        "emotion_before": journal.emotion_before,
+        "emotion_during": journal.emotion_during,
+        "emotion_after": journal.emotion_after,
+        "notes_text": journal.notes_text,
+        "is_completed": journal.is_completed,
+        "completed_via": journal.completed_via,
+    }
+    await redis_mgr.publish_user_event(str(actor.id), "journal.updated", event_payload)
+    await redis_mgr.publish_telegram_outbound("journal.updated", event_payload)
+
+    return api_success(
+        data=TradeJournalOut(
+            id=journal.id,
+            trade_id=journal.trade_id,
+            setup_id=journal.setup_id,
+            setup_grade=journal.setup_grade,
+            htf_bias=journal.htf_bias,
+            htf_aligned=journal.htf_aligned,
+            sl_reason=journal.sl_reason,
+            tp_reason=journal.tp_reason,
+            confidence_pct=journal.confidence_pct,
+            emotion_before=journal.emotion_before,
+            emotion_during=journal.emotion_during,
+            emotion_after=journal.emotion_after,
+            error_category=journal.error_category,
+            error_tags=journal.error_tags,
+            notes_text=journal.notes_text,
+            voice_transcript=journal.voice_transcript,
+            voice_storage_path=journal.voice_storage_path,
+            ai_vision_audit=journal.ai_vision_audit,
+            checklist_snapshot=journal.checklist_snapshot,
+            is_completed=journal.is_completed,
+            completed_via=journal.completed_via,
+            updated_at=journal.updated_at,
+        ).model_dump(mode="json")
+    )
+
+
+@router.get("/{trade_id}/replay")
+async def get_trade_replay(
+    trade_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    storage: SupabaseStorageClient = Depends(get_storage),
+):
+    stmt = (
+        select(Trade)
+        .options(
+            selectinload(Trade.journal_entry),
+            selectinload(Trade.interventions),
+            selectinload(Trade.media),
+            selectinload(Trade.candles),
+        )
+        .where(Trade.id == trade_id, Trade.user_id == current_user.id)
+    )
+    trade = (await db.execute(stmt)).scalar_one_or_none()
+    if trade is None:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message="Trade not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    pe_rows = (
+        await db.execute(
+            select(PostExitAnalysis)
+            .where(PostExitAnalysis.trade_id == trade.id)
+            .order_by(PostExitAnalysis.evaluated_at.desc())
+        )
+    ).scalars().all()
+
+    target_tf = trade.entry_tf or (trade.candles[0].timeframe if trade.candles else "M15")
+    matching_tf = [c for c in trade.candles if c.timeframe == target_tf]
+    chosen_candles = matching_tf if matching_tf else list(trade.candles)
+
+    phase_priority = {
+        "PRE_ENTRY": 1,
+        "IN_TRADE": 2,
+        "POST_EXIT": 3,
+        "POST_EXIT_FIXED_30M": 4,
+        "POST_EXIT_ADAPTIVE_BARS": 5,
+    }
+    dedup_by_ts: dict[int, TradeCandle] = {}
+    for bar in sorted(
+        chosen_candles,
+        key=lambda c: (ensure_utc(c.bar_time), phase_priority.get(c.bar_phase, 0)),
+    ):
+        ts_sec = int(ensure_utc(bar.bar_time).timestamp())
+        dedup_by_ts[ts_sec] = bar
+
+    candles_out = [
+        {
+            "bar_time": ensure_utc(c.bar_time).isoformat(),
+            "time_unix": ts_sec,
+            "open": float(c.open),
+            "high": float(c.high),
+            "low": float(c.low),
+            "close": float(c.close),
+            "tick_volume": int(c.tick_volume),
+            "bar_phase": c.bar_phase,
+            "timeframe": c.timeframe,
+        }
+        for ts_sec, c in sorted(dedup_by_ts.items(), key=lambda kv: kv[0])
+    ]
+
+    markers: list[dict[str, Any]] = []
+    if trade.open_time is not None:
+        markers.append(
+            {
+                "type": "ENTRY",
+                "time_unix": int(ensure_utc(trade.open_time).timestamp()),
+                "time_iso": ensure_utc(trade.open_time).isoformat(),
+                "price": to_float(trade.actual_entry_price),
+                "label": f"{trade.direction} ENTRY",
+                "direction": trade.direction,
+            }
+        )
+    for iv in sorted(trade.interventions, key=lambda x: ensure_utc(x.event_time)):
+        markers.append(
+            {
+                "type": iv.intervention_type,
+                "time_unix": int(ensure_utc(iv.event_time).timestamp()),
+                "time_iso": ensure_utc(iv.event_time).isoformat(),
+                "price": to_float(iv.price_at_event) or to_float(iv.new_sl) or to_float(iv.new_tp),
+                "label": iv.intervention_type,
+                "old_sl": to_float(iv.old_sl),
+                "new_sl": to_float(iv.new_sl),
+                "r_at_event": to_float(iv.r_at_event),
+            }
+        )
+    if trade.close_time is not None:
+        markers.append(
+            {
+                "type": "EXIT",
+                "time_unix": int(ensure_utc(trade.close_time).timestamp()),
+                "time_iso": ensure_utc(trade.close_time).isoformat(),
+                "price": to_float(trade.exit_price),
+                "label": f"EXIT ({to_float(trade.rr_realized) or 0:+.2f}R)",
+                "rr_realized": to_float(trade.rr_realized),
+                "net_pnl": to_float(trade.net_pnl),
+            }
+        )
+    if isinstance(trade.news_proximity, dict) and trade.news_proximity.get("is_news_trade"):
+        ev_iso = trade.news_proximity.get("nearest_event_time")
+        if ev_iso:
+            try:
+                ev_dt = ensure_utc(datetime.fromisoformat(str(ev_iso).replace("Z", "+00:00")))
+                markers.append(
+                    {
+                        "type": "NEWS",
+                        "time_unix": int(ev_dt.timestamp()),
+                        "time_iso": ev_dt.isoformat(),
+                        "price": to_float(trade.actual_entry_price),
+                        "label": f"{trade.news_proximity.get('nearest_event_currency', '')} NEWS: {trade.news_proximity.get('nearest_event_title', '')}",
+                    }
+                )
+            except ValueError:
+                pass
+
+    media_out = []
+    for m in sorted(trade.media, key=lambda x: ensure_utc(x.captured_at)):
+        signed_url = await storage.create_signed_url(m.storage_path)
+        media_out.append(
+            {
+                "id": str(m.id),
+                "media_type": m.media_type,
+                "timeframe": m.timeframe,
+                "signed_url": signed_url,
+                "captured_at": ensure_utc(m.captured_at).isoformat(),
+            }
+        )
+
+    je = trade.journal_entry
+    return api_success(
+        {
+            "trade": {
+                "id": str(trade.id),
+                "broker_ticket": trade.broker_ticket,
+                "symbol": trade.symbol,
+                "direction": trade.direction,
+                "status": trade.status,
+                "entry_tf": target_tf,
+                "analysis_tf": trade.analysis_tf,
+                "session": trade.session,
+                "open_time": ensure_utc(trade.open_time).isoformat() if trade.open_time else None,
+                "close_time": ensure_utc(trade.close_time).isoformat() if trade.close_time else None,
+                "actual_entry_price": to_float(trade.actual_entry_price),
+                "exit_price": to_float(trade.exit_price),
+                "initial_sl": to_float(trade.initial_sl),
+                "final_sl": to_float(trade.final_sl),
+                "initial_tp": to_float(trade.initial_tp),
+                "final_tp": to_float(trade.final_tp),
+                "net_pnl": to_float(trade.net_pnl),
+                "rr_planned": to_float(trade.rr_planned),
+                "rr_realized": to_float(trade.rr_realized),
+                "rr_max_potential": to_float(trade.rr_max_potential),
+                "mfe_r": to_float(trade.mfe_r),
+                "mae_r": to_float(trade.mae_r),
+                "atr_entry": to_float(trade.atr_entry),
+                "stop_to_atr_ratio": to_float(trade.stop_to_atr_ratio),
+                "market_regime": trade.market_regime,
+                "news_proximity": trade.news_proximity,
+                "potential_gap": compute_r_gap_diagnostics(trade),
+            },
+            "candles": candles_out,
+            "markers": sorted(markers, key=lambda m: m["time_unix"]),
+            "interventions": [
+                {
+                    "id": str(iv.id),
+                    "event_time": ensure_utc(iv.event_time).isoformat(),
+                    "intervention_type": iv.intervention_type,
+                    "old_sl": to_float(iv.old_sl),
+                    "new_sl": to_float(iv.new_sl),
+                    "old_tp": to_float(iv.old_tp),
+                    "new_tp": to_float(iv.new_tp),
+                    "closed_volume": to_float(iv.closed_volume),
+                    "price_at_event": to_float(iv.price_at_event),
+                    "r_at_event": to_float(iv.r_at_event),
+                }
+                for iv in sorted(trade.interventions, key=lambda x: ensure_utc(x.event_time))
+            ],
+            "post_exit_analyses": [
+                {
+                    "id": str(pe.id),
+                    "window_type": pe.window_type,
+                    "bars_evaluated": pe.bars_evaluated,
+                    "hit_tp_after_sl": pe.hit_tp_after_sl,
+                    "max_favorable_after_exit_r": to_float(pe.max_favorable_after_exit_r),
+                    "left_on_table_r": to_float(pe.left_on_table_r),
+                    "stop_hunt_distance_atr": to_float(pe.stop_hunt_distance_atr),
+                    "ai_micro_report": pe.ai_micro_report,
+                    "ai_micro_report_fa": _resolve_post_exit_bilingual(pe)[0],
+                    "ai_micro_report_en": _resolve_post_exit_bilingual(pe)[1],
+                }
+                for pe in pe_rows
+            ],
+            "media": media_out,
+            "journal": {
+                "setup_id": str(je.setup_id) if je and je.setup_id else None,
+                "setup_grade": je.setup_grade if je else None,
+                "htf_bias": je.htf_bias if je else None,
+                "htf_aligned": je.htf_aligned if je else None,
+                "notes_text": je.notes_text if je else None,
+                "ai_vision_audit": je.ai_vision_audit if je else None,
+                "checklist_snapshot": je.checklist_snapshot if je else None,
+            },
+        }
+    )
+
+
+@router.post("/{trade_id}/request-screenshot", status_code=status.HTTP_202_ACCEPTED)
+async def request_trade_screenshot(
+    trade_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    trade = (
+        await db.execute(
+            select(Trade).where(Trade.id == trade_id, Trade.user_id == current_user.id)
+        )
+    ).scalar_one_or_none()
+    if trade is None:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message="Trade not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    account = await db.get(TradingAccount, trade.account_id)
+    bal = to_float(account.current_balance if account else None) or to_float(account.initial_balance if account else None) or 10000.0
+    net_pnl = to_float(trade.net_pnl) or 0.0
+    pnl_pct = round((net_pnl / max(1.0, bal)) * 100.0, 2)
+    sl_val = to_float(trade.final_sl) or to_float(trade.initial_sl) or 0.0
+    tp_val = to_float(trade.final_tp) or to_float(trade.initial_tp) or 0.0
+
+    cmd = EaCommandQueue(
+        account_id=trade.account_id,
+        command_type="CAPTURE_TRADE_SCREENSHOT",
+        payload={
+            "trade_id": str(trade.id),
+            "broker_ticket": trade.broker_ticket,
+            "symbol": trade.symbol,
+            "direction": trade.direction,
+            "entry_tf": trade.entry_tf or "M15",
+            "open_time_unix": int(ensure_utc(trade.open_time).timestamp()) if trade.open_time else 0,
+            "close_time_unix": int(ensure_utc(trade.close_time).timestamp()) if trade.close_time else 0,
+            "entry_price": to_float(trade.actual_entry_price) or 0.0,
+            "exit_price": to_float(trade.exit_price) or 0.0,
+            "sl": sl_val,
+            "tp": tp_val,
+            "volume": to_float(trade.volume_lots) or 0.01,
+            "net_pnl": net_pnl,
+            "pnl_pct": pnl_pct,
+            "rr_realized": to_float(trade.rr_realized) or 0.0,
+        },
+        status="PENDING",
+    )
+    db.add(cmd)
+    await db.commit()
+    await db.refresh(cmd)
+
+    await redis_mgr.publish_user_event(
+        str(current_user.id),
+        "command.queued",
+        {
+            "command_id": str(cmd.id),
+            "command_type": "CAPTURE_TRADE_SCREENSHOT",
+            "trade_id": str(trade.id),
+        },
+    )
+    return api_success(
+        {
+            "command_id": str(cmd.id),
+            "command_type": "CAPTURE_TRADE_SCREENSHOT",
+            "trade_id": str(trade.id),
+            "status": cmd.status,
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+
+===== FILE: backend/app/schemas/ea.py =====
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field, field_validator
+
+
+def _zero_to_none(v: Decimal | None) -> Decimal | None:
+    if v is None or v <= 0:
+        return None
+    return v
+
+
+class CandleBarIn(BaseModel):
+    timeframe: str = Field(..., min_length=2, max_length=10)
+    bar_time: datetime
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    tick_volume: int = Field(default=0, ge=0)
+
+
+class EaHeartbeatRequest(BaseModel):
+    broker_name: str | None = Field(default=None, max_length=120)
+    server_name: str | None = Field(default=None, max_length=120)
+    account_number: str | None = Field(default=None, max_length=64)
+    platform: Literal["MT4", "MT5"] | None = None
+    currency: str | None = Field(default=None, max_length=10)
+    balance: Decimal
+    equity: Decimal
+    margin: Decimal | None = None
+    floating_pnl: Decimal | None = None
+    open_tickets: list[int] = Field(default_factory=list)
+    chart_symbol: str | None = None
+    chart_spread: Decimal | None = None
+
+
+class EaPendingEventRequest(BaseModel):
+    broker_ticket: int
+    event_action: Literal[
+        "PENDING_PLACED",
+        "PENDING_MODIFIED",
+        "PENDING_CANCELLED",
+        "PENDING_EXPIRED",
+    ]
+    symbol: str = Field(..., min_length=1, max_length=32)
+    direction: Literal["BUY", "SELL"]
+    order_type: Literal["BUY_LIMIT", "SELL_LIMIT", "BUY_STOP", "SELL_STOP"]
+    entry_price: Decimal
+    sl: Decimal | None = None
+    tp: Decimal | None = None
+    volume_lots: Decimal = Field(..., gt=0)
+    closest_market_price: Decimal | None = None
+    spread_at_event: Decimal | None = None
+    atr_entry: Decimal | None = None
+    entry_tf: str | None = Field(default=None, max_length=10)
+    event_time: datetime
+
+    @field_validator("sl", "tp", mode="after")
+    @classmethod
+    def _normalize_sl_tp(cls, v: Decimal | None) -> Decimal | None:
+        return _zero_to_none(v)
+
+
+class EaTradeOpenedRequest(BaseModel):
+    broker_ticket: int
+    symbol: str = Field(..., min_length=1, max_length=32)
+    direction: Literal["BUY", "SELL"]
+    order_type: Literal["MARKET", "BUY_LIMIT", "SELL_LIMIT", "BUY_STOP", "SELL_STOP"] = "MARKET"
+    entry_tf: str | None = Field(default="M15", max_length=10)
+    analysis_tf: str | None = Field(default="H1", max_length=10)
+    open_time: datetime
+    volume_lots: Decimal = Field(..., gt=0)
+    planned_entry_price: Decimal | None = None
+    actual_entry_price: Decimal
+    initial_sl: Decimal | None = None
+    initial_tp: Decimal | None = None
+    slippage_points: Decimal | None = None
+    spread_at_entry: Decimal | None = None
+    atr_entry: Decimal | None = None
+    risk_amount_usd: Decimal | None = None
+    risk_percent: Decimal | None = None
+    pre_entry_candles: list[CandleBarIn] = Field(default_factory=list, max_length=200)
+
+    @field_validator("initial_sl", "initial_tp", mode="after")
+    @classmethod
+    def _normalize_sl_tp(cls, v: Decimal | None) -> Decimal | None:
+        return _zero_to_none(v)
+
+
+class EaTradeModifiedRequest(BaseModel):
+    broker_ticket: int
+    event_time: datetime
+    old_sl: Decimal | None = None
+    new_sl: Decimal | None = None
+    old_tp: Decimal | None = None
+    new_tp: Decimal | None = None
+    closed_volume: Decimal | None = Field(default=None, ge=0)
+    price_at_event: Decimal | None = None
+    intervention_hint: str | None = None
+
+    @field_validator("old_sl", "new_sl", "old_tp", "new_tp", mode="after")
+    @classmethod
+    def _normalize_sl_tp(cls, v: Decimal | None) -> Decimal | None:
+        return _zero_to_none(v)
+
+
+class EaTradeClosedRequest(BaseModel):
+    broker_ticket: int
+    close_time: datetime
+    exit_price: Decimal
+    gross_pnl: Decimal
+    net_pnl: Decimal
+    commission: Decimal = Decimal("0.0000")
+    swap: Decimal = Decimal("0.0000")
+    mfe_pips: Decimal | None = None
+    mae_pips: Decimal | None = None
+    mfe_price_distance: Decimal | None = None
+    mae_price_distance: Decimal | None = None
+    atr_exit: Decimal | None = None
+    final_sl: Decimal | None = None
+    final_tp: Decimal | None = None
+    close_reason: Literal["SL", "TP", "MANUAL", "OTHER"] | None = None
+    in_trade_candles: list[CandleBarIn] = Field(default_factory=list, max_length=200)
+
+    @field_validator("final_sl", "final_tp", mode="after")
+    @classmethod
+    def _normalize_sl_tp(cls, v: Decimal | None) -> Decimal | None:
+        return _zero_to_none(v)
+
+
+class EaHistoryTradeIn(BaseModel):
+    broker_ticket: int
+    symbol: str = Field(..., min_length=1, max_length=32)
+    direction: Literal["BUY", "SELL"]
+    order_type: Literal["MARKET", "BUY_LIMIT", "SELL_LIMIT", "BUY_STOP", "SELL_STOP"] = "MARKET"
+    open_time: datetime
+    close_time: datetime
+    volume_lots: Decimal = Field(..., gt=0)
+    actual_entry_price: Decimal
+    exit_price: Decimal
+    initial_sl: Decimal | None = None
+    initial_tp: Decimal | None = None
+    commission: Decimal = Decimal("0.0000")
+    swap: Decimal = Decimal("0.0000")
+    gross_pnl: Decimal
+    net_pnl: Decimal
+    mfe_pips: Decimal | None = None
+    mae_pips: Decimal | None = None
+    mfe_price_distance: Decimal | None = None
+    mae_price_distance: Decimal | None = None
+    atr_entry: Decimal | None = None
+    data_source: Literal["LIVE_EA", "MT_HISTORY_ENRICHED", "MT_HISTORY_BASIC"] | None = None
+    mfe_precision: Literal["TICK_EXACT", "BAR_OHLC", "NONE"] | None = None
+    entry_tf: str | None = Field(default=None, max_length=10)
+    pre_entry_bars: list[CandleBarIn] = Field(default_factory=list, max_length=60)
+    in_trade_bars: list[CandleBarIn] = Field(default_factory=list, max_length=150)
+    post_exit_bars: list[CandleBarIn] = Field(default_factory=list, max_length=30)
+
+    @field_validator("initial_sl", "initial_tp", mode="after")
+    @classmethod
+    def _normalize_sl_tp(cls, v: Decimal | None) -> Decimal | None:
+        return _zero_to_none(v)
+
+
+class EaHistoryImportRequest(BaseModel):
+    trades: list[EaHistoryTradeIn] = Field(..., min_length=1, max_length=100)
+
+
+class EaCommandAckRequest(BaseModel):
+    status: Literal["ACKED", "EXPIRED"] = "ACKED"
+    result: dict[str, Any] | None = None
+
+
+class EaPostExitBarsRequest(BaseModel):
+    broker_ticket: int
+    window_type: str = Field(..., min_length=1, max_length=24)
+    command_id: UUID | None = None
+    bars: list[CandleBarIn] = Field(default_factory=list, max_length=200)
+
+    @field_validator("window_type", mode="after")
+    @classmethod
+    def _normalize_window_type(cls, v: str) -> str:
+        return v.strip().upper()[:24]

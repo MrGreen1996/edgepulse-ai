@@ -1,0 +1,3430 @@
+===== FILE: backend/app/services/admin_broadcast.py =====
+from __future__ import annotations
+
+import html
+import logging
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from uuid import UUID
+
+import httpx
+from fastapi import status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import Settings, get_settings
+from app.core.redis import RedisManager
+from app.core.responses import AppError
+from app.models.admin import AdminBroadcast, SubscriptionPlan, UserNotification, UserSubscription
+from app.models.trading import TradingAccount
+from app.models.user import User
+from app.services.storage import SupabaseStorageClient, storage_client
+from app.services.subscription import ensure_default_plans_seeded
+
+logger = logging.getLogger(__name__)
+
+VALID_AUDIENCES: frozenset[str] = frozenset({"ALL", "PLAN", "USER", "ACTIVE_ONLY", "EA_CONNECTED"})
+VALID_MEDIA_TYPES: frozenset[str] = frozenset({"TEXT", "PHOTO", "VIDEO", "VOICE", "DOCUMENT"})
+TELEGRAM_METHOD_BY_MEDIA: dict[str, tuple[str, str]] = {
+    "PHOTO": ("sendPhoto", "photo"),
+    "VIDEO": ("sendVideo", "video"),
+    "VOICE": ("sendVoice", "voice"),
+    "DOCUMENT": ("sendDocument", "document"),
+}
+
+
+def _safe_filename(name: str | None, media_type: str) -> str:
+    raw = (name or "").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._")
+    if cleaned:
+        return cleaned[:120]
+    ext_map = {
+        "PHOTO": "broadcast.jpg",
+        "VIDEO": "broadcast.mp4",
+        "VOICE": "broadcast.ogg",
+        "DOCUMENT": "broadcast.pdf",
+    }
+    return ext_map.get(media_type, "attachment.bin")
+
+
+class AdminBroadcastService:
+    def __init__(
+        self,
+        storage: SupabaseStorageClient | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        settings: Settings | None = None,
+    ) -> None:
+        self.storage = storage or storage_client
+        self._injected_client = http_client
+        self.settings = settings or get_settings()
+
+    async def resolve_recipients(
+        self,
+        db: AsyncSession,
+        audience_type: str,
+        target_user_id: UUID | None = None,
+        target_plan_code: str | None = None,
+    ) -> list[User]:
+        aud = audience_type.strip().upper()
+        if aud not in VALID_AUDIENCES:
+            raise AppError(
+                code="INVALID_AUDIENCE",
+                message=f"Unsupported audience type: {audience_type}",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if aud == "USER":
+            if target_user_id is None:
+                raise AppError(
+                    code="TARGET_USER_REQUIRED",
+                    message="target_user_id is required when audience_type is USER",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+            user = await db.get(User, target_user_id)
+            if user is None:
+                raise AppError(
+                    code="USER_NOT_FOUND",
+                    message="Target user not found",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                )
+            return [user]
+
+        if aud == "ALL":
+            return list(
+                (await db.execute(select(User).order_by(User.created_at.desc()))).scalars().all()
+            )
+
+        users = list(
+            (
+                await db.execute(
+                    select(User).where(User.is_active.is_(True)).order_by(User.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if aud == "ACTIVE_ONLY":
+            return users
+
+        if aud == "EA_CONNECTED":
+            cutoff = datetime.now(timezone.utc) - timedelta(minutes=15)
+            connected_uids = set(
+                (
+                    await db.execute(
+                        select(TradingAccount.user_id).where(
+                            TradingAccount.last_heartbeat_at >= cutoff,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [u for u in users if u.id in connected_uids]
+
+        desired_code = (target_plan_code or "").strip().upper()
+        if not desired_code:
+            raise AppError(
+                code="TARGET_PLAN_REQUIRED",
+                message="target_plan_code is required when audience_type is PLAN",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        await ensure_default_plans_seeded(db)
+        plans = (await db.execute(select(SubscriptionPlan))).scalars().all()
+        plan_code_by_id = {p.id: p.code.upper() for p in plans}
+        subs = (
+            await db.execute(
+                select(UserSubscription)
+                .where(UserSubscription.status == "ACTIVE")
+                .order_by(UserSubscription.created_at.desc())
+            )
+        ).scalars().all()
+        user_plan_code: dict[UUID, str] = {}
+        now = datetime.now(timezone.utc)
+        for sub in subs:
+            if sub.user_id in user_plan_code:
+                continue
+            if sub.expires_at is not None:
+                exp = sub.expires_at if sub.expires_at.tzinfo else sub.expires_at.replace(tzinfo=timezone.utc)
+                if exp <= now:
+                    continue
+            code = plan_code_by_id.get(sub.plan_id, "FREE")
+            user_plan_code[sub.user_id] = code
+
+        return [
+            u
+            for u in users
+            if user_plan_code.get(u.id, "FREE") == desired_code
+        ]
+
+    @staticmethod
+    def _format_telegram_html(title: str, body_text: str, limit: int = 4096) -> str:
+        safe_title = html.escape(title.strip())
+        safe_body = html.escape(body_text.strip())
+        msg = f"📣 <b>{safe_title}</b>\n\n{safe_body}" if safe_title else safe_body
+        if len(msg) > limit:
+            msg = msg[: max(0, limit - 3)] + "..."
+        return msg
+
+    async def _send_telegram_direct(
+        self,
+        client: httpx.AsyncClient,
+        bot_token: str,
+        chat_id: int,
+        media_type: str,
+        title: str,
+        body_text: str,
+        file_bytes: bytes | None,
+        filename: str | None,
+        mime_type: str | None,
+        signed_media_url: str | None,
+    ) -> bool:
+        base_url = f"https://api.telegram.org/bot{bot_token}"
+        if media_type == "TEXT":
+            resp = await client.post(
+                f"{base_url}/sendMessage",
+                json={
+                    "chat_id": chat_id,
+                    "text": self._format_telegram_html(title, body_text, limit=4096),
+                    "parse_mode": "HTML",
+                },
+            )
+            return resp.status_code < 400 and bool(resp.json().get("ok", True))
+
+        method, field_name = TELEGRAM_METHOD_BY_MEDIA[media_type]
+        caption = self._format_telegram_html(title, body_text, limit=1024)
+        url = f"{base_url}/{method}"
+
+        if file_bytes:
+            resp = await client.post(
+                url,
+                data={
+                    "chat_id": str(chat_id),
+                    "caption": caption,
+                    "parse_mode": "HTML",
+                },
+                files={
+                    field_name: (
+                        filename or "attachment",
+                        file_bytes,
+                        mime_type or "application/octet-stream",
+                    )
+                },
+            )
+            return resp.status_code < 400 and bool(resp.json().get("ok", True))
+
+        if signed_media_url:
+            resp = await client.post(
+                url,
+                json={
+                    "chat_id": chat_id,
+                    field_name: signed_media_url,
+                    "caption": caption,
+                    "parse_mode": "HTML",
+                },
+            )
+            return resp.status_code < 400 and bool(resp.json().get("ok", True))
+
+        resp = await client.post(
+            f"{base_url}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": self._format_telegram_html(title, body_text, limit=4096),
+                "parse_mode": "HTML",
+            },
+        )
+        return resp.status_code < 400 and bool(resp.json().get("ok", True))
+
+    async def dispatch_broadcast(
+        self,
+        db: AsyncSession,
+        redis_mgr: RedisManager,
+        *,
+        admin_user: User,
+        audience_type: str,
+        media_type: str,
+        title: str,
+        body_text: str,
+        channels: list[str] | None = None,
+        target_user_id: UUID | None = None,
+        target_plan_code: str | None = None,
+        media_bytes: bytes | None = None,
+        media_filename: str | None = None,
+        media_mime_type: str | None = None,
+    ) -> dict[str, Any]:
+        aud = audience_type.strip().upper()
+        mtype = media_type.strip().upper()
+        if mtype not in VALID_MEDIA_TYPES:
+            raise AppError(
+                code="INVALID_MEDIA_TYPE",
+                message=f"Unsupported media type: {media_type}",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        normalized_channels = [
+            c.strip().upper()
+            for c in (channels or ["IN_APP", "TELEGRAM"])
+            if c.strip().upper() in {"IN_APP", "TELEGRAM"}
+        ]
+        if not normalized_channels:
+            normalized_channels = ["IN_APP"]
+
+        recipients = await self.resolve_recipients(
+            db=db,
+            audience_type=aud,
+            target_user_id=target_user_id,
+            target_plan_code=target_plan_code,
+        )
+
+        broadcast_id = uuid.uuid4()
+        safe_name = _safe_filename(media_filename, mtype) if media_bytes else media_filename
+        storage_path: str | None = None
+        signed_media_url: str | None = None
+
+        if media_bytes and mtype != "TEXT":
+            storage_path = f"broadcasts/{broadcast_id}/{safe_name}"
+            try:
+                await self.storage.upload_bytes(
+                    object_path=storage_path,
+                    data=media_bytes,
+                    content_type=media_mime_type or "application/octet-stream",
+                    upsert=True,
+                )
+                if self.storage.is_configured:
+                    signed_media_url = await self.storage.create_signed_url(storage_path, expires_in=3600)
+            except Exception as exc:
+                logger.warning("Broadcast media upload warning: %s", exc)
+
+        broadcast = AdminBroadcast(
+            id=broadcast_id,
+            admin_user_id=admin_user.id,
+            audience_type=aud,
+            target_user_id=target_user_id if aud == "USER" else None,
+            target_plan_code=target_plan_code.strip().upper() if (aud == "PLAN" and target_plan_code) else None,
+            media_type=mtype,
+            title=title.strip()[:200],
+            body_text=body_text.strip(),
+            media_storage_path=storage_path,
+            media_filename=safe_name,
+            media_mime_type=media_mime_type,
+            channels=normalized_channels,
+            total_recipients=len(recipients),
+            telegram_sent_count=0,
+            telegram_failed_count=0,
+        )
+        db.add(broadcast)
+        await db.flush()
+
+        in_app_count = 0
+        if "IN_APP" in normalized_channels:
+            for recipient in recipients:
+                notif = UserNotification(
+                    user_id=recipient.id,
+                    broadcast_id=broadcast.id,
+                    category="BROADCAST",
+                    title=broadcast.title,
+                    body_text=broadcast.body_text,
+                    media_type=mtype,
+                    media_storage_path=storage_path,
+                    media_filename=safe_name,
+                    is_read=False,
+                )
+                db.add(notif)
+                in_app_count += 1
+
+        tg_sent = 0
+        tg_failed = 0
+        if "TELEGRAM" in normalized_channels:
+            tg_users = [u for u in recipients if u.telegram_id is not None]
+            token = (self.settings.TELEGRAM_BOT_TOKEN or "").strip()
+            has_usable_token = ":" in token and not token.startswith("123456:TEST")
+
+            if self._injected_client is not None or has_usable_token:
+                client_to_use = self._injected_client or httpx.AsyncClient(timeout=20.0)
+                close_after = self._injected_client is None
+                try:
+                    bot_token_eff = token or "test-token"
+                    for u in tg_users:
+                        try:
+                            ok = await self._send_telegram_direct(
+                                client=client_to_use,
+                                bot_token=bot_token_eff,
+                                chat_id=int(u.telegram_id),  # type: ignore[arg-type]
+                                media_type=mtype,
+                                title=broadcast.title,
+                                body_text=broadcast.body_text,
+                                file_bytes=media_bytes,
+                                filename=safe_name,
+                                mime_type=media_mime_type,
+                                signed_media_url=signed_media_url,
+                            )
+                            if ok:
+                                tg_sent += 1
+                            else:
+                                tg_failed += 1
+                        except Exception as exc:
+                            logger.warning("Telegram direct broadcast failed for %s: %s", u.telegram_id, exc)
+                            tg_failed += 1
+                finally:
+                    if close_after:
+                        await client_to_use.aclose()
+            else:
+                for u in tg_users:
+                    await redis_mgr.publish_telegram_outbound(
+                        "admin.broadcast",
+                        {
+                            "broadcast_id": str(broadcast.id),
+                            "telegram_id": int(u.telegram_id),  # type: ignore[arg-type]
+                            "media_type": mtype,
+                            "title": broadcast.title,
+                            "body_text": broadcast.body_text,
+                            "media_url": signed_media_url,
+                            "media_filename": safe_name,
+                        },
+                    )
+                    tg_sent += 1
+
+        broadcast.telegram_sent_count = tg_sent
+        broadcast.telegram_failed_count = tg_failed
+        await db.commit()
+        await db.refresh(broadcast)
+
+        if "IN_APP" in normalized_channels:
+            for recipient in recipients:
+                await redis_mgr.publish_user_event(
+                    str(recipient.id),
+                    "notification.new",
+                    {
+                        "broadcast_id": str(broadcast.id),
+                        "category": "BROADCAST",
+                        "title": broadcast.title,
+                        "media_type": mtype,
+                    },
+                )
+
+        return {
+            "id": str(broadcast.id),
+            "audience_type": broadcast.audience_type,
+            "target_user_id": str(broadcast.target_user_id) if broadcast.target_user_id else None,
+            "target_plan_code": broadcast.target_plan_code,
+            "media_type": broadcast.media_type,
+            "title": broadcast.title,
+            "body_text": broadcast.body_text,
+            "media_storage_path": broadcast.media_storage_path,
+            "media_filename": broadcast.media_filename,
+            "channels": broadcast.channels,
+            "total_recipients": broadcast.total_recipients,
+            "in_app_created_count": in_app_count,
+            "telegram_sent_count": broadcast.telegram_sent_count,
+            "telegram_failed_count": broadcast.telegram_failed_count,
+            "created_at": broadcast.created_at.isoformat() if broadcast.created_at else None,
+        }
+
+===== FILE: backend/app/services/notification_hub.py =====
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import Settings, get_settings
+from app.core.redis import RedisManager
+from app.models.admin import UserNotification
+from app.models.user import NotificationPreference, User
+
+logger = logging.getLogger(__name__)
+
+INBOX_PERSISTED_EVENTS: frozenset[str] = frozenset(
+    {
+        "risk.alert",
+        "tilt.alert",
+        "risk.hard_locked",
+        "mentor.commented",
+        "news.upcoming",
+        "trade.stop_hunt",
+        "debrief.ready",
+    }
+)
+
+
+def _build_bilingual_inbox_notification(
+    event_type: str,
+    payload: dict[str, Any],
+) -> tuple[str, str, str]:
+    """Build (category, title, body_text) for persistent UserNotification rows."""
+    if event_type == "risk.alert":
+        dd = payload.get("daily_dd_pct", "-")
+        hp = payload.get("daily_hp_remaining_pct", "-")
+        return (
+            "RISK",
+            "⚠️ هشدار افت سرمایه | Risk Drawdown Alert",
+            f"افت روزانه به {dd}% رسیده و جان ریسک باقی‌مانده {hp}% است. | Daily drawdown at {dd}% ({hp}% HP remaining).",
+        )
+    if event_type == "tilt.alert":
+        score = payload.get("tilt_score", 0)
+        hp = payload.get("daily_hp_remaining_pct", "-")
+        return (
+            "RISK",
+            "🧠 هشدار فشار روانی معامله‌گر | Tilt Alert",
+            f"شاخص فشار روانی به {score}/100 رسید (جان ریسک {hp}%). لطفاً پیش از معامله بعدی مکث کنید. | Tilt meter reached {score}/100.",
+        )
+    if event_type == "risk.hard_locked":
+        mins = payload.get("duration_minutes", 30)
+        reason = payload.get("reason", "PROP_GUARD")
+        return (
+            "RISK",
+            "🔒 قفل حفاظتی متاتریدر فعال شد | Hard Lock Activated",
+            f"حساب برای {mins} دقیقه به دلیل {reason} قفل شد. | Account hard-locked for {mins}m ({reason}).",
+        )
+    if event_type == "mentor.commented":
+        mentor = str(payload.get("mentor_name") or "مربی")
+        sym = str(payload.get("symbol") or "")
+        txt = str(payload.get("comment_text") or "")[:240]
+        return (
+            "MENTOR",
+            f"🎓 نظر جدید مربی {mentor} ({sym}) | Mentor Note",
+            txt,
+        )
+    if event_type == "news.upcoming":
+        ccy = str(payload.get("currency") or "USD")
+        title = str(payload.get("title") or "Economic Event")
+        mins = payload.get("minutes_away", 15)
+        forecast = payload.get("forecast") or "-"
+        previous = payload.get("previous") or "-"
+        return (
+            "NEWS",
+            f"⏰ خبر مهم {ccy} تا {mins} دقیقه دیگر | Upcoming {ccy} News",
+            f"{title} • پیش‌بینی: {forecast} | قبلی: {previous} | In {mins}m",
+        )
+    if event_type == "trade.stop_hunt":
+        sym = str(payload.get("symbol") or "")
+        lot = payload.get("left_on_table_r", 0)
+        return (
+            "SYSTEM",
+            f"🎯 تشخیص شکار استاپ روی {sym} | Stop Hunt Detected",
+            f"پس از خروج با حد ضرر، قیمت تا {lot}R به هدف اولیه رسید. | Price reached TP after SL (+{lot}R).",
+        )
+    if event_type == "debrief.ready":
+        period = str(payload.get("period_type") or "DAILY")
+        leak = str(payload.get("biggest_leak_title") or "تحلیل آماده است")
+        return (
+            "DEBRIEF",
+            f"📋 گزارش هوشمند ({period}) آماده شد | AI Debrief Ready",
+            f"نکته کلیدی: {leak}",
+        )
+    return ("SYSTEM", f"EdgePulse • {event_type}", str(payload.get("symbol") or event_type))
+
+
+async def send_fcm_push(
+    device_tokens: list[dict[str, Any]],
+    title: str,
+    body: str,
+    data_payload: dict[str, Any] | None = None,
+    *,
+    settings: Settings | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Send lightweight async push notifications via Firebase Cloud Messaging HTTP API."""
+    cfg = settings or get_settings()
+    tokens = [
+        str(item.get("token")).strip()
+        for item in (device_tokens or [])
+        if isinstance(item, dict) and item.get("token")
+    ]
+    if not tokens:
+        return {"sent": 0, "skipped": "no_tokens"}
+    if not cfg.FCM_SERVER_KEY and http_client is None:
+        return {"sent": 0, "skipped": "fcm_unconfigured"}
+
+    payload = {
+        "registration_ids": tokens,
+        "notification": {"title": title, "body": body},
+        "data": {k: str(v) for k, v in (data_payload or {}).items()},
+    }
+    headers = {
+        "Authorization": f"key={cfg.FCM_SERVER_KEY or 'mock-fcm-key'}",
+        "Content-Type": "application/json",
+    }
+
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=8.0, trust_env=False)
+    try:
+        resp = await client.post(
+            "https://fcm.googleapis.com/fcm/send",
+            json=payload,
+            headers=headers,
+        )
+        ok = 200 <= resp.status_code < 300
+        return {"sent": len(tokens) if ok else 0, "status_code": resp.status_code}
+    except Exception as exc:
+        logger.warning("FCM push failed: %s", exc)
+        return {"sent": 0, "error": str(exc)}
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+class NotificationDispatcher:
+    """Omnichannel notification router with Smart Scalper Throttling & FCM adapter."""
+
+    def __init__(
+        self,
+        redis_mgr: RedisManager,
+        fcm_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.redis_mgr = redis_mgr
+        self.fcm_client = fcm_client
+
+    async def should_throttle_scalper(
+        self,
+        user_id: UUID,
+        prefs: NotificationPreference | None,
+        event_type: str = "trade.opened",
+    ) -> bool:
+        if prefs is not None and not prefs.scalper_throttle_enabled:
+            return False
+        window_mins = prefs.throttle_window_mins if prefs else 15
+        max_trades = prefs.throttle_max_trades if prefs else 3
+        key = f"throttle:trades:{user_id}"
+        try:
+            if event_type == "trade.opened":
+                count = await self.redis_mgr.client.incr(key)
+                if count == 1:
+                    await self.redis_mgr.client.expire(key, window_mins * 60)
+                return int(count) > max_trades
+            raw_count = await self.redis_mgr.client.get(key)
+            return int(raw_count or 0) > max_trades
+        except Exception:
+            return False
+
+    async def _persist_inbox_notification(
+        self,
+        db: AsyncSession,
+        user_id: UUID,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        commit: bool = True,
+    ) -> str | None:
+        if event_type not in INBOX_PERSISTED_EVENTS:
+            return None
+        category, title, body_text = _build_bilingual_inbox_notification(event_type, payload)
+        notif = UserNotification(
+            user_id=user_id,
+            broadcast_id=None,
+            category=category,
+            title=title[:200],
+            body_text=body_text,
+            media_type="TEXT",
+            is_read=False,
+        )
+        db.add(notif)
+        await db.flush()
+        if commit:
+            await db.commit()
+        await self.redis_mgr.publish_user_event(
+            str(user_id),
+            "notification.new",
+            {
+                "id": str(notif.id),
+                "category": notif.category,
+                "title": notif.title,
+                "body_text": notif.body_text,
+                "media_type": notif.media_type,
+                "created_at": notif.created_at.isoformat() if notif.created_at else datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        return str(notif.id)
+
+    async def dispatch_trade_event(
+        self,
+        db: AsyncSession,
+        user_id: UUID,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        stmt = select(NotificationPreference).where(NotificationPreference.user_id == user_id)
+        prefs = (await db.execute(stmt)).scalar_one_or_none()
+        channels = prefs.trade_qna_channels if prefs else ["TELEGRAM", "WEB"]
+
+        throttled = False
+        if event_type in ("trade.opened", "trade.closed"):
+            throttled = await self.should_throttle_scalper(
+                user_id, prefs, event_type=event_type
+            )
+
+        delivered_channels: list[str] = []
+        if "WEB" in channels:
+            await self.redis_mgr.publish_user_event(str(user_id), event_type, payload)
+            delivered_channels.append("WEB")
+
+        if "TELEGRAM" in channels:
+            tg_id = (
+                await db.execute(select(User.telegram_id).where(User.id == user_id))
+            ).scalar_one_or_none()
+            tg_payload = {
+                **payload,
+                "user_id": str(user_id),
+                "telegram_id": tg_id,
+                "throttled": throttled,
+            }
+            await self.redis_mgr.publish_telegram_outbound(event_type, tg_payload)
+            delivered_channels.append("TELEGRAM")
+
+        if "FCM" in channels and prefs and prefs.fcm_device_tokens:
+            push_res = await send_fcm_push(
+                prefs.fcm_device_tokens,
+                title=f"EdgePulse • {payload.get('symbol', 'Trade')}",
+                body=f"{event_type}: {payload.get('direction', '')}",
+                data_payload={"event_type": event_type, **payload},
+                http_client=self.fcm_client,
+            )
+            delivered_channels.append("FCM_SENT" if push_res.get("sent", 0) > 0 else "FCM_QUEUED")
+
+        notif_id = await self._persist_inbox_notification(db, user_id, event_type, payload)
+        if notif_id and "IN_APP" not in delivered_channels:
+            delivered_channels.append("IN_APP")
+
+        return {
+            "event_type": event_type,
+            "throttled": throttled,
+            "channels": delivered_channels,
+            "notification_id": notif_id,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+
+    async def dispatch_risk_event(
+        self,
+        db: AsyncSession,
+        user_id: UUID,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        stmt = select(NotificationPreference).where(NotificationPreference.user_id == user_id)
+        prefs = (await db.execute(stmt)).scalar_one_or_none()
+        channels = prefs.risk_alerts_channels if prefs else ["TELEGRAM", "WEB", "MT_PANEL"]
+
+        delivered_channels: list[str] = []
+        if "WEB" in channels:
+            await self.redis_mgr.publish_user_event(str(user_id), event_type, payload)
+            delivered_channels.append("WEB")
+
+        if "TELEGRAM" in channels:
+            tg_id = (
+                await db.execute(select(User.telegram_id).where(User.id == user_id))
+            ).scalar_one_or_none()
+            await self.redis_mgr.publish_telegram_outbound(
+                event_type,
+                {**payload, "user_id": str(user_id), "telegram_id": tg_id},
+            )
+            delivered_channels.append("TELEGRAM")
+
+        if "FCM" in channels and prefs and prefs.fcm_device_tokens:
+            push_title = (
+                f"EdgePulse News • {payload.get('currency', '')}"
+                if event_type == "news.upcoming"
+                else "EdgePulse Risk Guardian"
+            )
+            push_body = (
+                f"{payload.get('title', 'News')} in {payload.get('minutes_away', '')}m"
+                if event_type == "news.upcoming"
+                else f"{event_type} (HP: {payload.get('daily_hp_remaining_pct', '-')}%)"
+            )
+            push_res = await send_fcm_push(
+                prefs.fcm_device_tokens,
+                title=push_title,
+                body=push_body,
+                data_payload={"event_type": event_type, **payload},
+                http_client=self.fcm_client,
+            )
+            delivered_channels.append("FCM_SENT" if push_res.get("sent", 0) > 0 else "FCM_QUEUED")
+
+        notif_id = await self._persist_inbox_notification(db, user_id, event_type, payload)
+        if notif_id and "IN_APP" not in delivered_channels:
+            delivered_channels.append("IN_APP")
+
+        return {
+            "event_type": event_type,
+            "channels": delivered_channels,
+            "notification_id": notif_id,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+
+===== FILE: backend/app/services/quant_engine.py =====
+from __future__ import annotations
+
+import math
+import statistics
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any, Mapping, Sequence
+
+
+CLOSED_TRADE_STATUSES: frozenset[str] = frozenset(
+    {"CLOSED", "CLOSED_BY_SL", "CLOSED_BY_TP", "MANUAL_CLOSE", "PARTIAL_CLOSE"}
+)
+
+SOURCE_SCOPES: frozenset[str] = frozenset(
+    {"WEIGHTED", "LIVE_ONLY", "HISTORY_ONLY", "ALL_UNWEIGHTED"}
+)
+
+DAY_NAMES: tuple[str, ...] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+SESSION_ORDER: tuple[str, ...] = ("ASIA", "LONDON", "OVERLAP", "NY")
+
+
+def compute_effective_trade_weight(trade: Any, source_scope: str = "WEIGHTED") -> float:
+    scope = str(source_scope or "WEIGHTED").strip().upper()
+    data_source = str(extract_field(trade, "data_source", "LIVE_EA") or "LIVE_EA").upper()
+    is_history = bool(extract_field(trade, "is_imported_history")) or data_source.startswith("MT_HISTORY")
+
+    if scope == "LIVE_ONLY":
+        return 0.0 if is_history else 1.0
+    if scope == "HISTORY_ONLY":
+        return 1.0 if is_history else 0.0
+    if scope == "ALL_UNWEIGHTED":
+        return 1.0
+
+    raw_weight = to_float(extract_field(trade, "analytics_weight"))
+    if raw_weight is None:
+        return 0.35 if is_history else 1.0
+    return max(0.0, min(1.0, raw_weight))
+
+
+def _weighted_mean_pairs(pairs: Sequence[tuple[float, float]]) -> float | None:
+    den = sum(w for _, w in pairs if w > 0)
+    if den <= 0:
+        return None
+    return sum(v * w for v, w in pairs if w > 0) / den
+
+
+def ensure_utc(dt: datetime | str | None) -> datetime | None:
+    if dt is None:
+        return None
+    if isinstance(dt, str):
+        text = dt.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def detect_session_utc(dt: datetime | None) -> str:
+    utc_dt = ensure_utc(dt)
+    if utc_dt is None:
+        return "LONDON"
+    hour = utc_dt.hour
+    if 7 <= hour < 12:
+        return "LONDON"
+    if 12 <= hour < 16:
+        return "OVERLAP"
+    if 16 <= hour < 21:
+        return "NY"
+    return "ASIA"
+
+
+def to_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(out):
+        return None
+    return out
+
+
+def clean_float(value: float | None, digits: int = 4) -> float | None:
+    if value is None or not math.isfinite(value):
+        return None
+    rounded = round(value, digits)
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def extract_field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    try:
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy.exc import NoInspectionAvailable
+
+        try:
+            insp = sa_inspect(obj)
+            if name in insp.unloaded:
+                return default
+        except NoInspectionAvailable:
+            pass
+    except ImportError:
+        pass
+    return getattr(obj, name, default)
+
+
+def percentile(values: Sequence[float], pct: float) -> float | None:
+    finite = sorted(v for v in values if v is not None and math.isfinite(v))
+    if not finite:
+        return None
+    if len(finite) == 1:
+        return finite[0]
+    clipped = max(0.0, min(100.0, pct))
+    pos = (len(finite) - 1) * (clipped / 100.0)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return finite[lo]
+    weight = pos - lo
+    return finite[lo] * (1.0 - weight) + finite[hi] * weight
+
+
+def percentile_rank(values: Sequence[float], target: float) -> float:
+    finite = [v for v in values if v is not None and math.isfinite(v)]
+    if not finite:
+        return 50.0
+    below_or_equal = sum(1 for v in finite if v <= target)
+    return round((below_or_equal / len(finite)) * 100.0, 2)
+
+
+def is_closed_trade(trade: Any) -> bool:
+    status = str(extract_field(trade, "status", "") or "").upper()
+    if status in {"OPEN", "PENDING", "CANCELLED", "EXPIRED"}:
+        return False
+    if status in CLOSED_TRADE_STATUSES:
+        return True
+    return to_float(extract_field(trade, "net_pnl")) is not None
+
+
+def resolve_trade_r(trade: Any) -> float | None:
+    rr = to_float(extract_field(trade, "rr_realized"))
+    if rr is not None:
+        return rr
+    net_pnl = to_float(extract_field(trade, "net_pnl"))
+    risk_usd = to_float(extract_field(trade, "risk_amount_usd"))
+    if net_pnl is not None and risk_usd is not None and risk_usd > 0:
+        return net_pnl / risk_usd
+    entry = to_float(extract_field(trade, "actual_entry_price"))
+    exit_price = to_float(extract_field(trade, "exit_price"))
+    init_sl = to_float(extract_field(trade, "initial_sl"))
+    direction = str(extract_field(trade, "direction", "BUY") or "BUY").upper()
+    if entry is not None and exit_price is not None and init_sl is not None and init_sl != 0.0:
+        risk_price = abs(entry - init_sl)
+        if risk_price > 0:
+            move = (exit_price - entry) if direction == "BUY" else (entry - exit_price)
+            return move / risk_price
+    return None
+
+
+def compute_three_level_r(
+    direction: str,
+    actual_entry_price: float | Decimal | None,
+    initial_sl: float | Decimal | None,
+    initial_tp: float | Decimal | None,
+    exit_price: float | Decimal | None = None,
+    net_pnl: float | Decimal | None = None,
+    initial_risk_usd: float | Decimal | None = None,
+    mfe_price_distance: float | Decimal | None = None,
+    mae_price_distance: float | Decimal | None = None,
+    account_balance: float | Decimal | None = None,
+    default_risk_pct: float | Decimal = 0.01,
+) -> dict[str, Any]:
+    entry = to_float(actual_entry_price)
+    sl = to_float(initial_sl)
+    if sl == 0.0:
+        sl = None
+    tp = to_float(initial_tp)
+    if tp == 0.0:
+        tp = None
+    ex = to_float(exit_price)
+    pnl = to_float(net_pnl)
+    risk_usd = to_float(initial_risk_usd)
+    mfe_dist = to_float(mfe_price_distance)
+    mae_dist = to_float(mae_price_distance)
+    balance = to_float(account_balance)
+    def_pct = to_float(default_risk_pct) or 0.01
+    side = direction.upper()
+
+    risk_price = abs(entry - sl) if (entry is not None and sl is not None) else None
+    if risk_price is not None and risk_price <= 0:
+        risk_price = None
+
+    rr_planned: float | None = None
+    if entry is not None and tp is not None and risk_price:
+        rr_planned = abs(tp - entry) / risk_price
+
+    rr_realized: float | None = None
+    if pnl is not None and risk_usd is not None and risk_usd > 0:
+        rr_realized = pnl / risk_usd
+    elif entry is not None and ex is not None and risk_price:
+        signed_move = (ex - entry) if side == "BUY" else (entry - ex)
+        rr_realized = signed_move / risk_price
+    elif pnl is not None and balance is not None and balance > 0 and def_pct > 0:
+        rr_realized = pnl / (balance * def_pct)
+
+    mfe_r: float | None = (mfe_dist / risk_price) if (mfe_dist is not None and risk_price) else None
+    mae_r: float | None = (mae_dist / risk_price) if (mae_dist is not None and risk_price) else None
+    rr_max_potential = mfe_r
+
+    gap_r: float | None = None
+    if rr_max_potential is not None and rr_realized is not None:
+        gap_r = rr_max_potential - rr_realized
+
+    early_exit_fear = bool(
+        rr_max_potential is not None
+        and rr_realized is not None
+        and rr_realized > 0
+        and gap_r is not None
+        and gap_r >= 0.5
+        and rr_realized < rr_max_potential * 0.65
+    )
+    greed_flag = bool(rr_planned is not None and rr_realized is not None and rr_planned > 3.0 and rr_realized < 0.0)
+
+    entry_eff: float | None = None
+    if mfe_dist is not None and mae_dist is not None and (mfe_dist + mae_dist) > 0:
+        entry_eff = max(0.0, min(100.0, (1.0 - (mae_dist / (mfe_dist + mae_dist))) * 100.0))
+
+    exit_eff: float | None = None
+    if entry is not None and ex is not None and mfe_dist is not None and mfe_dist > 0 and (pnl is None or pnl > 0):
+        realized_dist = (ex - entry) if side == "BUY" else (entry - ex)
+        if realized_dist > 0:
+            exit_eff = max(0.0, min(100.0, (realized_dist / mfe_dist) * 100.0))
+
+    return {
+        "rr_planned": clean_float(rr_planned, 4),
+        "rr_realized": clean_float(rr_realized, 4),
+        "rr_max_potential": clean_float(rr_max_potential, 4),
+        "mfe_r": clean_float(mfe_r, 4),
+        "mae_r": clean_float(mae_r, 4),
+        "potential_gap_r": clean_float(gap_r, 4),
+        "early_exit_fear": early_exit_fear,
+        "greed_flag": greed_flag,
+        "entry_efficiency_pct": clean_float(entry_eff, 2),
+        "exit_efficiency_pct": clean_float(exit_eff, 2),
+    }
+
+
+def compute_r_gap_diagnostics(trade: Any) -> dict[str, Any]:
+    rr_planned = to_float(extract_field(trade, "rr_planned"))
+    rr_realized = resolve_trade_r(trade)
+    rr_max_potential = to_float(extract_field(trade, "rr_max_potential"))
+    if rr_max_potential is None:
+        rr_max_potential = to_float(extract_field(trade, "mfe_r"))
+
+    gap_r: float | None = None
+    if rr_max_potential is not None and rr_realized is not None:
+        gap_r = rr_max_potential - rr_realized
+
+    early_exit_fear = bool(
+        rr_max_potential is not None
+        and rr_realized is not None
+        and rr_realized > 0
+        and gap_r is not None
+        and gap_r >= 0.5
+        and rr_realized < rr_max_potential * 0.65
+    )
+    greed_flag = bool(rr_planned is not None and rr_realized is not None and rr_planned > 3.0 and rr_realized < 0.0)
+    return {
+        "rr_planned": clean_float(rr_planned, 4),
+        "rr_realized": clean_float(rr_realized, 4),
+        "rr_max_potential": clean_float(rr_max_potential, 4),
+        "potential_gap_r": clean_float(gap_r, 4),
+        "early_exit_fear": early_exit_fear,
+        "greed_flag": greed_flag,
+    }
+
+
+def compute_mfe_mae_analytics(
+    trades: Sequence[Any],
+    source_scope: str = "WEIGHTED",
+) -> dict[str, Any]:
+    scope = str(source_scope or "WEIGHTED").strip().upper()
+    if scope not in SOURCE_SCOPES:
+        scope = "WEIGHTED"
+
+    closed_with_weights: list[tuple[Any, float]] = []
+    for t in trades:
+        if not is_closed_trade(t):
+            continue
+        w = compute_effective_trade_weight(t, scope)
+        if w > 0.0:
+            closed_with_weights.append((t, w))
+
+    scatter_points: list[dict[str, Any]] = []
+    winner_mae: list[float] = []
+    winner_mfe: list[float] = []
+    trade_r_mae_mfe: list[tuple[float, float | None, float | None, float]] = []
+    live_count = 0
+    history_count = 0
+
+    for t, w in closed_with_weights:
+        rr = resolve_trade_r(t)
+        pnl = to_float(extract_field(t, "net_pnl"))
+        mae_r = to_float(extract_field(t, "mae_r"))
+        mfe_r = to_float(extract_field(t, "mfe_r"))
+        if mfe_r is None:
+            mfe_r = to_float(extract_field(t, "rr_max_potential"))
+
+        data_source = str(extract_field(t, "data_source", "LIVE_EA") or "LIVE_EA").upper()
+        is_hist = bool(extract_field(t, "is_imported_history")) or data_source.startswith("MT_HISTORY")
+        if is_hist:
+            history_count += 1
+        else:
+            live_count += 1
+        mfe_precision = str(extract_field(t, "mfe_precision", "NONE" if is_hist else "TICK_EXACT") or "NONE").upper()
+
+        is_winner = (rr is not None and rr > 0) or (rr is None and pnl is not None and pnl > 0)
+        if is_winner:
+            if mae_r is not None:
+                winner_mae.append(abs(mae_r))
+            if mfe_r is not None:
+                winner_mfe.append(max(0.0, mfe_r))
+
+        if rr is not None:
+            trade_r_mae_mfe.append((rr, abs(mae_r) if mae_r is not None else None, mfe_r, w))
+
+        scatter_points.append(
+            {
+                "trade_id": str(extract_field(t, "id", "")),
+                "symbol": str(extract_field(t, "symbol", "")),
+                "direction": str(extract_field(t, "direction", "BUY")),
+                "status": str(extract_field(t, "status", "CLOSED")),
+                "outcome": "WIN" if is_winner else ("LOSS" if (rr or pnl or 0) < 0 else "BE"),
+                "mae_r": clean_float(abs(mae_r) if mae_r is not None else None, 4),
+                "mfe_r": clean_float(mfe_r, 4),
+                "rr_realized": clean_float(rr, 4),
+                "net_pnl": clean_float(pnl, 2),
+                "entry_efficiency_pct": clean_float(to_float(extract_field(t, "entry_efficiency_pct")), 2),
+                "exit_efficiency_pct": clean_float(to_float(extract_field(t, "exit_efficiency_pct")), 2),
+                "data_source": data_source,
+                "mfe_precision": mfe_precision,
+                "analytics_weight": clean_float(w, 4),
+            }
+        )
+
+    optimal_sl_80 = percentile(winner_mae, 80.0)
+    optimal_sl_90 = percentile(winner_mae, 90.0)
+    optimal_tp_50 = percentile(winner_mfe, 50.0)
+    optimal_tp_75 = percentile(winner_mfe, 75.0)
+
+    baseline_expectancy: float | None = None
+    simulated_sl_expectancy: float | None = None
+    sl_uplift_pct: float | None = None
+    simulated_tp_expectancy: float | None = None
+    tp_uplift_pct: float | None = None
+
+    if trade_r_mae_mfe:
+        baseline_expectancy = _weighted_mean_pairs([(rr, w) for rr, _mae, _mfe, w in trade_r_mae_mfe])
+
+        if optimal_sl_80 is not None and optimal_sl_80 > 0 and baseline_expectancy is not None:
+            sl_k = min(optimal_sl_80, 1.0)
+            sim_sl_pairs: list[tuple[float, float]] = []
+            for rr, mae_val, _mfe_val, w in trade_r_mae_mfe:
+                if rr > 0:
+                    if mae_val is not None and mae_val > sl_k:
+                        sim_sl_pairs.append((-sl_k, w))
+                    else:
+                        sim_sl_pairs.append((rr, w))
+                elif rr < 0:
+                    sim_sl_pairs.append((max(rr, -sl_k), w))
+                else:
+                    sim_sl_pairs.append((0.0, w))
+            simulated_sl_expectancy = _weighted_mean_pairs(sim_sl_pairs)
+            if simulated_sl_expectancy is not None:
+                denom = max(abs(baseline_expectancy), 0.05)
+                sl_uplift_pct = ((simulated_sl_expectancy - baseline_expectancy) / denom) * 100.0
+
+        if optimal_tp_75 is not None and optimal_tp_75 > 0 and baseline_expectancy is not None:
+            sim_tp_pairs: list[tuple[float, float]] = []
+            for rr, _mae_val, mfe_val, w in trade_r_mae_mfe:
+                if mfe_val is not None and mfe_val >= optimal_tp_75:
+                    sim_tp_pairs.append((optimal_tp_75, w))
+                else:
+                    sim_tp_pairs.append((rr, w))
+            simulated_tp_expectancy = _weighted_mean_pairs(sim_tp_pairs)
+            if simulated_tp_expectancy is not None:
+                denom = max(abs(baseline_expectancy), 0.05)
+                tp_uplift_pct = ((simulated_tp_expectancy - baseline_expectancy) / denom) * 100.0
+
+    sl_pct_text = clean_float(sl_uplift_pct, 1)
+    tp_pct_text = clean_float(tp_uplift_pct, 1)
+    sl_val_text = clean_float(optimal_sl_80, 2)
+    tp_val_text = clean_float(optimal_tp_75, 2)
+
+    sl_rec_en = (
+        f"80% of winning trades never exceeded {sl_val_text:.2f}R MAE; estimated expectancy impact: {sl_pct_text:+.1f}%."
+        if sl_val_text is not None and sl_pct_text is not None
+        else "Insufficient winning trades with MAE data for optimal stop-loss calibration."
+    )
+    sl_rec_fa = (
+        f"۸۰٪ معاملات برنده بیش از {sl_val_text:.2f}R دراودان نداشته‌اند؛ تغییر امید ریاضی با بهینه‌سازی استاپ: {sl_pct_text:+.1f}٪."
+        if sl_val_text is not None and sl_pct_text is not None
+        else "برای کالیبراسیون بهینه استاپ‌لاس، دیتای MAE کافی موجود نیست."
+    )
+    tp_rec_en = (
+        f"75th percentile winning MFE reaches {tp_val_text:.2f}R; estimated expectancy impact at {tp_val_text:.2f}R target: {tp_pct_text:+.1f}%."
+        if tp_val_text is not None and tp_pct_text is not None
+        else "Insufficient winning trades with MFE data for optimal take-profit calibration."
+    )
+    tp_rec_fa = (
+        f"صدک ۷۵ بیشترین سود لحظه‌ای (MFE) در معاملات برنده {tp_val_text:.2f}R است؛ تاثیر بر امید ریاضی: {tp_pct_text:+.1f}٪."
+        if tp_val_text is not None and tp_pct_text is not None
+        else "برای کالیبراسیون بهینه حد سود، دیتای MFE کافی موجود نیست."
+    )
+
+    return {
+        "source_scope": scope,
+        "live_trades_count": live_count,
+        "history_trades_count": history_count,
+        "trade_count": len(scatter_points),
+        "winner_count": len(winner_mae) if winner_mae else sum(1 for p in scatter_points if p["outcome"] == "WIN"),
+        "scatter_points": scatter_points,
+        "optimal_sl_80th_r": clean_float(optimal_sl_80, 4),
+        "optimal_sl_90th_r": clean_float(optimal_sl_90, 4),
+        "optimal_tp_median_r": clean_float(optimal_tp_50, 4),
+        "optimal_tp_75th_r": clean_float(optimal_tp_75, 4),
+        "baseline_expectancy_r": clean_float(baseline_expectancy, 4),
+        "simulated_sl_expectancy_r": clean_float(simulated_sl_expectancy, 4),
+        "sl_expectancy_uplift_pct": sl_pct_text,
+        "simulated_tp_expectancy_r": clean_float(simulated_tp_expectancy, 4),
+        "tp_expectancy_uplift_pct": tp_pct_text,
+        "sl_recommendation_en": sl_rec_en,
+        "sl_recommendation_fa": sl_rec_fa,
+        "tp_recommendation_en": tp_rec_en,
+        "tp_recommendation_fa": tp_rec_fa,
+    }
+
+
+def _rate_sqn(sqn: float | None) -> str:
+    if sqn is None:
+        return "INSUFFICIENT_DATA"
+    if sqn >= 3.0:
+        return "EXCELLENT"
+    if sqn >= 2.5:
+        return "GREAT"
+    if sqn >= 2.0:
+        return "GOOD"
+    if sqn >= 1.6:
+        return "AVERAGE"
+    return "BELOW_AVERAGE"
+
+
+def compute_backtest_stats(
+    trades: Sequence[Any],
+    starting_balance: float = 10000.0,
+    source_scope: str = "WEIGHTED",
+) -> dict[str, Any]:
+    scope = str(source_scope or "WEIGHTED").strip().upper()
+    if scope not in SOURCE_SCOPES:
+        scope = "WEIGHTED"
+
+    closed_with_weights: list[tuple[Any, float]] = []
+    for t in trades:
+        if not is_closed_trade(t):
+            continue
+        w = compute_effective_trade_weight(t, scope)
+        if w > 0.0:
+            closed_with_weights.append((t, w))
+
+    def _sort_key(pair: tuple[Any, float]) -> datetime:
+        item = pair[0]
+        dt = (
+            ensure_utc(extract_field(item, "close_time"))
+            or ensure_utc(extract_field(item, "open_time"))
+            or ensure_utc(extract_field(item, "created_at"))
+            or datetime(1970, 1, 1, tzinfo=timezone.utc)
+        )
+        return dt
+
+    ordered_pairs = sorted(closed_with_weights, key=_sort_key)
+
+    r_values: list[float] = []
+    r_pairs: list[tuple[float, float]] = []
+    win_rs: list[float] = []
+    win_r_pairs: list[tuple[float, float]] = []
+    loss_rs: list[float] = []
+    loss_r_pairs: list[tuple[float, float]] = []
+    planned_r_pairs: list[tuple[float, float]] = []
+    return_pairs: list[tuple[float, float]] = []
+    gross_wins = 0.0
+    gross_losses_abs = 0.0
+    w_gross_wins = 0.0
+    w_gross_losses_abs = 0.0
+    total_net_pnl = 0.0
+
+    win_count = 0
+    loss_count = 0
+    breakeven_count = 0
+    w_total = 0.0
+    w_win = 0.0
+    w_loss = 0.0
+    buy_total = 0
+    buy_wins = 0
+    w_buy_total = 0.0
+    w_buy_win = 0.0
+    sell_total = 0
+    sell_wins = 0
+    w_sell_total = 0.0
+    w_sell_win = 0.0
+    live_trades_count = 0
+    history_trades_count = 0
+
+    win_holds: list[float] = []
+    loss_holds: list[float] = []
+    entry_eff_pairs: list[tuple[float, float]] = []
+    exit_eff_pairs: list[tuple[float, float]] = []
+    early_exit_fear_count = 0
+    greed_flag_count = 0
+    choked_stop_count = 0
+
+    max_win_streak = 0
+    max_loss_streak = 0
+    cur_win_streak = 0
+    cur_loss_streak = 0
+    current_streak = 0
+
+    equity = float(starting_balance) if starting_balance and starting_balance > 0 else 10000.0
+    peak_equity = equity
+    cum_pnl = 0.0
+    cum_r = 0.0
+    peak_r = 0.0
+    max_dd_usd = 0.0
+    max_dd_pct = 0.0
+    max_dd_r = 0.0
+    equity_curve: list[dict[str, Any]] = []
+
+    hour_buckets: dict[int, dict[str, Any]] = {
+        h: {"hour": h, "trades": 0, "w_total": 0.0, "w_wins": 0.0, "total_r": 0.0, "net_pnl": 0.0}
+        for h in range(24)
+    }
+    day_buckets: dict[int, dict[str, Any]] = {
+        d: {"day_index": d, "day": DAY_NAMES[d], "trades": 0, "w_total": 0.0, "w_wins": 0.0, "total_r": 0.0, "net_pnl": 0.0}
+        for d in range(7)
+    }
+    matrix_buckets: dict[tuple[int, int], dict[str, Any]] = {
+        (d, h): {
+            "day_index": d,
+            "day": DAY_NAMES[d],
+            "hour": h,
+            "trades": 0,
+            "w_total": 0.0,
+            "w_wins": 0.0,
+            "total_r": 0.0,
+            "net_pnl": 0.0,
+        }
+        for d in range(7)
+        for h in range(24)
+    }
+    session_buckets: dict[str, dict[str, Any]] = {
+        s: {"session": s, "trades": 0, "wins": 0, "losses": 0, "w_total": 0.0, "w_wins": 0.0, "r_pairs": [], "net_pnl": 0.0}
+        for s in SESSION_ORDER
+    }
+
+    for idx, (t, w) in enumerate(ordered_pairs):
+        data_source = str(extract_field(t, "data_source", "LIVE_EA") or "LIVE_EA").upper()
+        is_hist = bool(extract_field(t, "is_imported_history")) or data_source.startswith("MT_HISTORY")
+        if is_hist:
+            history_trades_count += 1
+        else:
+            live_trades_count += 1
+
+        pnl = to_float(extract_field(t, "net_pnl")) or 0.0
+        rr = resolve_trade_r(t)
+        r_for_metrics = rr if rr is not None else 0.0
+        direction = str(extract_field(t, "direction", "BUY") or "BUY").upper()
+        close_dt = ensure_utc(extract_field(t, "close_time")) or ensure_utc(extract_field(t, "open_time"))
+        open_dt = ensure_utc(extract_field(t, "open_time")) or close_dt
+
+        planned_r = to_float(extract_field(t, "rr_planned"))
+        if planned_r is not None:
+            planned_r_pairs.append((planned_r, w))
+
+        if rr is not None:
+            r_values.append(rr)
+            r_pairs.append((rr, w))
+
+        is_win = (rr > 0) if rr is not None else (pnl > 0)
+        is_loss = (rr < 0) if rr is not None else (pnl < 0)
+
+        w_total += w
+        if is_win:
+            win_count += 1
+            w_win += w
+            if rr is not None:
+                win_rs.append(rr)
+                win_r_pairs.append((rr, w))
+            cur_win_streak += 1
+            cur_loss_streak = 0
+            current_streak = cur_win_streak
+            max_win_streak = max(max_win_streak, cur_win_streak)
+        elif is_loss:
+            loss_count += 1
+            w_loss += w
+            if rr is not None:
+                loss_rs.append(abs(rr))
+                loss_r_pairs.append((abs(rr), w))
+            cur_loss_streak += 1
+            cur_win_streak = 0
+            current_streak = -cur_loss_streak
+            max_loss_streak = max(max_loss_streak, cur_loss_streak)
+        else:
+            breakeven_count += 1
+            cur_win_streak = 0
+            cur_loss_streak = 0
+            current_streak = 0
+
+        if direction == "BUY":
+            buy_total += 1
+            w_buy_total += w
+            if is_win:
+                buy_wins += 1
+                w_buy_win += w
+        elif direction == "SELL":
+            sell_total += 1
+            w_sell_total += w
+            if is_win:
+                sell_wins += 1
+                w_sell_win += w
+
+        if pnl > 0:
+            gross_wins += pnl
+            w_gross_wins += pnl * w
+        elif pnl < 0:
+            gross_losses_abs += abs(pnl)
+            w_gross_losses_abs += abs(pnl) * w
+        total_net_pnl += pnl
+
+        ret_denom = max(equity, 1.0)
+        return_pairs.append((pnl / ret_denom, w))
+        equity += pnl
+        cum_pnl += pnl
+        cum_r += r_for_metrics
+
+        if equity > peak_equity:
+            peak_equity = equity
+        dd_usd = max(0.0, peak_equity - equity)
+        dd_pct = (dd_usd / peak_equity * 100.0) if peak_equity > 0 else 0.0
+        max_dd_usd = max(max_dd_usd, dd_usd)
+        max_dd_pct = max(max_dd_pct, dd_pct)
+
+        if cum_r > peak_r:
+            peak_r = cum_r
+        dd_r = max(0.0, peak_r - cum_r)
+        max_dd_r = max(max_dd_r, dd_r)
+
+        holding_sec = to_float(extract_field(t, "holding_seconds"))
+        if holding_sec is None and open_dt is not None and close_dt is not None:
+            holding_sec = max(0.0, (close_dt - open_dt).total_seconds())
+        if holding_sec is not None:
+            if is_win:
+                win_holds.append(holding_sec)
+            elif is_loss:
+                loss_holds.append(holding_sec)
+
+        ent_eff = to_float(extract_field(t, "entry_efficiency_pct"))
+        if ent_eff is not None:
+            entry_eff_pairs.append((ent_eff, w))
+        ext_eff = to_float(extract_field(t, "exit_efficiency_pct"))
+        if ext_eff is not None:
+            exit_eff_pairs.append((ext_eff, w))
+
+        diag = compute_r_gap_diagnostics(t)
+        if diag["early_exit_fear"]:
+            early_exit_fear_count += 1
+        if diag["greed_flag"]:
+            greed_flag_count += 1
+        stop_atr = to_float(extract_field(t, "stop_to_atr_ratio"))
+        if stop_atr is not None and stop_atr < 0.5:
+            choked_stop_count += 1
+
+        equity_curve.append(
+            {
+                "index": idx + 1,
+                "trade_id": str(extract_field(t, "id", "")),
+                "symbol": str(extract_field(t, "symbol", "")),
+                "direction": direction,
+                "close_time": close_dt.isoformat() if close_dt is not None else None,
+                "net_pnl": clean_float(pnl, 2),
+                "rr_realized": clean_float(rr, 4),
+                "cumulative_pnl": clean_float(cum_pnl, 2),
+                "cumulative_equity": clean_float(equity, 2),
+                "cumulative_r": clean_float(cum_r, 4),
+                "drawdown_usd": clean_float(dd_usd, 2),
+                "drawdown_r": clean_float(dd_r, 4),
+                "data_source": data_source,
+                "analytics_weight": clean_float(w, 4),
+            }
+        )
+
+        ref_dt = open_dt or close_dt
+        if ref_dt is not None:
+            h = ref_dt.hour
+            d = ref_dt.weekday()
+            hour_buckets[h]["trades"] += 1
+            hour_buckets[h]["w_total"] += w
+            hour_buckets[h]["w_wins"] += w if is_win else 0.0
+            hour_buckets[h]["total_r"] += r_for_metrics
+            hour_buckets[h]["net_pnl"] += pnl
+
+            day_buckets[d]["trades"] += 1
+            day_buckets[d]["w_total"] += w
+            day_buckets[d]["w_wins"] += w if is_win else 0.0
+            day_buckets[d]["total_r"] += r_for_metrics
+            day_buckets[d]["net_pnl"] += pnl
+
+            matrix_buckets[(d, h)]["trades"] += 1
+            matrix_buckets[(d, h)]["w_total"] += w
+            matrix_buckets[(d, h)]["w_wins"] += w if is_win else 0.0
+            matrix_buckets[(d, h)]["total_r"] += r_for_metrics
+            matrix_buckets[(d, h)]["net_pnl"] += pnl
+
+        sess = str(extract_field(t, "session") or detect_session_utc(ref_dt)).upper()
+        if sess not in session_buckets:
+            session_buckets[sess] = {
+                "session": sess,
+                "trades": 0,
+                "wins": 0,
+                "losses": 0,
+                "w_total": 0.0,
+                "w_wins": 0.0,
+                "r_pairs": [],
+                "net_pnl": 0.0,
+            }
+        session_buckets[sess]["trades"] += 1
+        session_buckets[sess]["wins"] += 1 if is_win else 0
+        session_buckets[sess]["losses"] += 1 if is_loss else 0
+        session_buckets[sess]["w_total"] += w
+        session_buckets[sess]["w_wins"] += w if is_win else 0.0
+        if rr is not None:
+            session_buckets[sess]["r_pairs"].append((rr, w))
+        session_buckets[sess]["net_pnl"] += pnl
+
+    total_trades = len(ordered_pairs)
+    win_rate_pct = (w_win / w_total * 100.0) if w_total > 0 else 0.0
+    raw_win_rate_pct = (win_count / total_trades * 100.0) if total_trades > 0 else 0.0
+    buy_win_rate_pct = (w_buy_win / w_buy_total * 100.0) if w_buy_total > 0 else None
+    sell_win_rate_pct = (w_sell_win / w_sell_total * 100.0) if w_sell_total > 0 else None
+
+    avg_win_r = _weighted_mean_pairs(win_r_pairs) or 0.0
+    avg_loss_r = _weighted_mean_pairs(loss_r_pairs) or 0.0
+    win_prob = (w_win / w_total) if w_total > 0 else 0.0
+    loss_prob = (w_loss / w_total) if w_total > 0 else 0.0
+    expectancy_r = (win_prob * avg_win_r) - (loss_prob * avg_loss_r) if r_pairs else None
+
+    profit_factor: float | None
+    profit_factor_infinite = False
+    if w_gross_losses_abs > 0:
+        profit_factor = w_gross_wins / w_gross_losses_abs
+    elif w_gross_wins > 0:
+        profit_factor = None
+        profit_factor_infinite = True
+    else:
+        profit_factor = 0.0
+
+    annualized_trades = 252.0
+    if len(ordered_pairs) >= 2:
+        first_dt = _sort_key(ordered_pairs[0])
+        last_dt = _sort_key(ordered_pairs[-1])
+        span_days = max((last_dt - first_dt).total_seconds() / 86400.0, 1.0)
+        if span_days >= 7.0:
+            annualized_trades = min(1000.0, max(12.0, (len(ordered_pairs) * 365.25) / span_days))
+
+    sharpe_ratio: float | None = None
+    sortino_ratio: float | None = None
+    if len(return_pairs) >= 2:
+        w_sum_ret = sum(pw for _, pw in return_pairs)
+        mean_ret = (_weighted_mean_pairs(return_pairs) or 0.0)
+        n_ret = len(return_pairs)
+        var_ret = sum(pw * ((rv - mean_ret) ** 2) for rv, pw in return_pairs)
+        denom_var = w_sum_ret * ((n_ret - 1) / n_ret) if w_sum_ret > 0 else 0.0
+        std_ret = math.sqrt(var_ret / denom_var) if denom_var > 0 else 0.0
+        if std_ret > 0:
+            sharpe_ratio = (mean_ret / std_ret) * math.sqrt(annualized_trades)
+        downside_num = sum(pw * (min(0.0, rv) ** 2) for rv, pw in return_pairs)
+        downside_dev = math.sqrt(downside_num / w_sum_ret) if w_sum_ret > 0 else 0.0
+        if downside_dev > 0:
+            sortino_ratio = (mean_ret / downside_dev) * math.sqrt(annualized_trades)
+
+    sqn: float | None = None
+    if len(r_pairs) >= 2:
+        w_sum_r = sum(pw for _, pw in r_pairs)
+        mean_r_w = _weighted_mean_pairs(r_pairs) or 0.0
+        n_r = len(r_pairs)
+        var_r = sum(pw * ((rv - mean_r_w) ** 2) for rv, pw in r_pairs)
+        denom_r = w_sum_r * ((n_r - 1) / n_r) if w_sum_r > 0 else 0.0
+        r_std = math.sqrt(var_r / denom_r) if denom_r > 0 else 0.0
+        if r_std > 0:
+            sqn = math.sqrt(min(len(r_pairs), 100)) * (mean_r_w / r_std)
+
+    avg_win_hold = statistics.mean(win_holds) if win_holds else None
+    avg_loss_hold = statistics.mean(loss_holds) if loss_holds else None
+    disposition_ratio: float | None = None
+    if avg_win_hold is not None and avg_win_hold > 0 and avg_loss_hold is not None:
+        disposition_ratio = avg_loss_hold / avg_win_hold
+
+    hour_heatmap = [
+        {
+            "hour": b["hour"],
+            "trades": b["trades"],
+            "win_rate_pct": clean_float((b["w_wins"] / b["w_total"] * 100.0) if b["w_total"] > 0 else 0.0, 2),
+            "total_r": clean_float(b["total_r"], 4),
+            "net_pnl": clean_float(b["net_pnl"], 2),
+        }
+        for b in hour_buckets.values()
+    ]
+    day_of_week_heatmap = [
+        {
+            "day_index": b["day_index"],
+            "day": b["day"],
+            "trades": b["trades"],
+            "win_rate_pct": clean_float((b["w_wins"] / b["w_total"] * 100.0) if b["w_total"] > 0 else 0.0, 2),
+            "total_r": clean_float(b["total_r"], 4),
+            "net_pnl": clean_float(b["net_pnl"], 2),
+        }
+        for b in day_buckets.values()
+    ]
+    hour_day_matrix = [
+        {
+            "day_index": b["day_index"],
+            "day": b["day"],
+            "hour": b["hour"],
+            "trades": b["trades"],
+            "win_rate_pct": clean_float((b["w_wins"] / b["w_total"] * 100.0) if b["w_total"] > 0 else 0.0, 2),
+            "total_r": clean_float(b["total_r"], 4),
+            "net_pnl": clean_float(b["net_pnl"], 2),
+        }
+        for b in matrix_buckets.values()
+    ]
+    session_breakdown = [
+        {
+            "session": s_data["session"],
+            "trades": s_data["trades"],
+            "win_rate_pct": clean_float(
+                (s_data["w_wins"] / s_data["w_total"] * 100.0) if s_data["w_total"] > 0 else 0.0, 2
+            ),
+            "expectancy_r": clean_float(
+                _weighted_mean_pairs(s_data["r_pairs"]), 4
+            ),
+            "total_r": clean_float(sum(rv for rv, _ in s_data["r_pairs"]), 4) if s_data["r_pairs"] else 0.0,
+            "net_pnl": clean_float(s_data["net_pnl"], 2),
+        }
+        for s_data in session_buckets.values()
+    ]
+
+    return {
+        "source_scope": scope,
+        "live_trades_count": live_trades_count,
+        "history_trades_count": history_trades_count,
+        "effective_sample_weight": clean_float(w_total, 2),
+        "total_trades": total_trades,
+        "win_count": win_count,
+        "loss_count": loss_count,
+        "breakeven_count": breakeven_count,
+        "win_rate_pct": clean_float(win_rate_pct, 2),
+        "raw_win_rate_pct": clean_float(raw_win_rate_pct, 2),
+        "buy_count": buy_total,
+        "buy_win_rate_pct": clean_float(buy_win_rate_pct, 2),
+        "sell_count": sell_total,
+        "sell_win_rate_pct": clean_float(sell_win_rate_pct, 2),
+        "expectancy_r": clean_float(expectancy_r, 4),
+        "avg_win_r": clean_float(avg_win_r, 4) if win_r_pairs else None,
+        "avg_loss_r": clean_float(avg_loss_r, 4) if loss_r_pairs else None,
+        "avg_rr_planned": clean_float(_weighted_mean_pairs(planned_r_pairs), 4),
+        "avg_rr_realized": clean_float(_weighted_mean_pairs(r_pairs), 4),
+        "total_r": clean_float(sum(r_values), 4) if r_values else 0.0,
+        "gross_wins_usd": clean_float(gross_wins, 2),
+        "gross_losses_abs_usd": clean_float(gross_losses_abs, 2),
+        "net_pnl_usd": clean_float(total_net_pnl, 2),
+        "profit_factor": clean_float(profit_factor, 4),
+        "profit_factor_infinite": profit_factor_infinite,
+        "sharpe_ratio": clean_float(sharpe_ratio, 4),
+        "sortino_ratio": clean_float(sortino_ratio, 4),
+        "sqn": clean_float(sqn, 4),
+        "sqn_rating": _rate_sqn(sqn),
+        "max_win_streak": max_win_streak,
+        "max_loss_streak": max_loss_streak,
+        "current_streak": current_streak,
+        "max_drawdown_usd": clean_float(max_dd_usd, 2),
+        "max_drawdown_pct": clean_float(max_dd_pct, 2),
+        "max_drawdown_r": clean_float(max_dd_r, 4),
+        "avg_holding_win_seconds": clean_float(avg_win_hold, 1),
+        "avg_holding_loss_seconds": clean_float(avg_loss_hold, 1),
+        "disposition_ratio": clean_float(disposition_ratio, 4),
+        "disposition_bias_flag": bool(disposition_ratio is not None and disposition_ratio > 1.5),
+        "avg_entry_efficiency_pct": clean_float(_weighted_mean_pairs(entry_eff_pairs), 2),
+        "avg_exit_efficiency_pct": clean_float(_weighted_mean_pairs(exit_eff_pairs), 2),
+        "early_exit_fear_count": early_exit_fear_count,
+        "greed_flag_count": greed_flag_count,
+        "choked_stop_count": choked_stop_count,
+        "equity_curve": equity_curve,
+        "hour_heatmap": hour_heatmap,
+        "day_of_week_heatmap": day_of_week_heatmap,
+        "hour_day_matrix": hour_day_matrix,
+        "session_breakdown": session_breakdown,
+    }
+
+
+def _compute_ema_series(closes: Sequence[float], period: int) -> list[float]:
+    if not closes:
+        return []
+    alpha = 2.0 / (period + 1)
+    init_len = min(len(closes), period)
+    ema = sum(closes[:init_len]) / init_len
+    series: list[float] = []
+    for idx, price in enumerate(closes):
+        if idx < init_len - 1:
+            series.append(sum(closes[: idx + 1]) / (idx + 1))
+        elif idx == init_len - 1:
+            series.append(ema)
+        else:
+            ema = price * alpha + ema * (1.0 - alpha)
+            series.append(ema)
+    return series
+
+
+def _wilder_atr_and_adx(
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    period: int = 14,
+) -> tuple[list[float], float | None, float | None, float | None]:
+    n = len(closes)
+    if n < 2:
+        return ([abs(highs[0] - lows[0])] if n == 1 else []), None, None, None
+
+    tr_list: list[float] = []
+    plus_dm_list: list[float] = []
+    minus_dm_list: list[float] = []
+
+    for i in range(1, n):
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        up_move = highs[i] - highs[i - 1]
+        down_move = lows[i - 1] - lows[i]
+        plus_dm = up_move if (up_move > down_move and up_move > 0.0) else 0.0
+        minus_dm = down_move if (down_move > up_move and down_move > 0.0) else 0.0
+        tr_list.append(tr)
+        plus_dm_list.append(plus_dm)
+        minus_dm_list.append(minus_dm)
+
+    atr_series: list[float] = []
+    if len(tr_list) < period:
+        running = 0.0
+        for idx, t in enumerate(tr_list, start=1):
+            running += t
+            atr_series.append(running / idx)
+    else:
+        atr_val = sum(tr_list[:period]) / period
+        for idx in range(period):
+            atr_series.append(sum(tr_list[: idx + 1]) / (idx + 1))
+        for t in tr_list[period:]:
+            atr_val = (atr_val * (period - 1) + t) / period
+            atr_series.append(atr_val)
+
+    dx_series: list[float] = []
+    plus_di_last: float | None = None
+    minus_di_last: float | None = None
+
+    if len(tr_list) >= period:
+        sm_tr = sum(tr_list[:period])
+        sm_plus = sum(plus_dm_list[:period])
+        sm_minus = sum(minus_dm_list[:period])
+
+        def _push_dx(s_tr: float, s_p: float, s_m: float) -> tuple[float, float, float]:
+            if s_tr <= 0:
+                return 0.0, 0.0, 0.0
+            pdi = 100.0 * (s_p / s_tr)
+            mdi = 100.0 * (s_m / s_tr)
+            denom = pdi + mdi
+            dx = (100.0 * abs(pdi - mdi) / denom) if denom > 0 else 0.0
+            return pdi, mdi, dx
+
+        plus_di_last, minus_di_last, dx0 = _push_dx(sm_tr, sm_plus, sm_minus)
+        dx_series.append(dx0)
+        for i in range(period, len(tr_list)):
+            sm_tr = sm_tr - (sm_tr / period) + tr_list[i]
+            sm_plus = sm_plus - (sm_plus / period) + plus_dm_list[i]
+            sm_minus = sm_minus - (sm_minus / period) + minus_dm_list[i]
+            plus_di_last, minus_di_last, dx_i = _push_dx(sm_tr, sm_plus, sm_minus)
+            dx_series.append(dx_i)
+    elif tr_list:
+        s_tr = sum(tr_list)
+        s_p = sum(plus_dm_list)
+        s_m = sum(minus_dm_list)
+        if s_tr > 0:
+            plus_di_last = 100.0 * (s_p / s_tr)
+            minus_di_last = 100.0 * (s_m / s_tr)
+            denom = plus_di_last + minus_di_last
+            dx_series.append((100.0 * abs(plus_di_last - minus_di_last) / denom) if denom > 0 else 0.0)
+
+    adx_val: float | None = None
+    if len(dx_series) >= period:
+        adx_val = sum(dx_series[:period]) / period
+        for dx_i in dx_series[period:]:
+            adx_val = (adx_val * (period - 1) + dx_i) / period
+    elif dx_series:
+        adx_val = sum(dx_series) / len(dx_series)
+
+    return atr_series, adx_val, plus_di_last, minus_di_last
+
+
+def analyze_pre_entry_candles(
+    candles: Sequence[Any],
+    entry_price: float | Decimal | None,
+    initial_sl: float | Decimal | None = None,
+    open_time: datetime | None = None,
+) -> dict[str, Any]:
+    parsed: list[dict[str, Any]] = []
+    for bar in candles:
+        o = to_float(extract_field(bar, "open"))
+        h = to_float(extract_field(bar, "high"))
+        l = to_float(extract_field(bar, "low"))
+        c = to_float(extract_field(bar, "close"))
+        ts = ensure_utc(extract_field(bar, "bar_time") or extract_field(bar, "open_time"))
+        if o is None or h is None or l is None or c is None:
+            continue
+        parsed.append({"open_time": ts, "open": o, "high": h, "low": l, "close": c})
+
+    parsed.sort(key=lambda b: b["open_time"] or datetime(1970, 1, 1, tzinfo=timezone.utc))
+
+    entry = to_float(entry_price)
+    sl = to_float(initial_sl)
+    if sl == 0.0:
+        sl = None
+
+    if len(parsed) < 2:
+        return {
+            "atr_entry": None,
+            "atr_avg": None,
+            "volatility_percentile": None,
+            "stop_to_atr_ratio": None,
+            "choked_stop": False,
+            "market_regime": {
+                "regime": "UNKNOWN",
+                "adx_14": None,
+                "ema_20": None,
+                "ema_50": None,
+                "plus_di": None,
+                "minus_di": None,
+                "key_levels": {},
+                "bars_analyzed": len(parsed),
+            },
+        }
+
+    highs = [b["high"] for b in parsed]
+    lows = [b["low"] for b in parsed]
+    closes = [b["close"] for b in parsed]
+
+    atr_series, adx_14, plus_di, minus_di = _wilder_atr_and_adx(highs, lows, closes, period=14)
+    atr_entry = atr_series[-1] if atr_series else None
+    recent_atr = atr_series[-100:]
+    atr_avg = statistics.mean(recent_atr) if recent_atr else None
+    vol_pct = percentile_rank(recent_atr, atr_entry) if (recent_atr and atr_entry is not None) else None
+
+    ema20_series = _compute_ema_series(closes, 20)
+    ema50_series = _compute_ema_series(closes, 50)
+    ema_20 = ema20_series[-1] if ema20_series else None
+    ema_50 = ema50_series[-1] if ema50_series else None
+
+    regime = "RANGING"
+    if adx_14 is not None:
+        if adx_14 >= 25.0:
+            if ema_20 is not None and ema_50 is not None:
+                if ema_20 > ema_50:
+                    regime = "TRENDING_UP"
+                elif ema_20 < ema_50:
+                    regime = "TRENDING_DOWN"
+                else:
+                    regime = "TRANSITION"
+        elif adx_14 < 20.0:
+            regime = "RANGING"
+        else:
+            regime = "TRANSITION"
+
+    stop_to_atr: float | None = None
+    choked_stop = False
+    if entry is not None and sl is not None and atr_entry is not None and atr_entry > 0:
+        stop_to_atr = abs(entry - sl) / atr_entry
+        choked_stop = stop_to_atr < 0.5
+
+    ref_time = ensure_utc(open_time) or parsed[-1]["open_time"]
+    pdh: float | None = None
+    pdl: float | None = None
+    psh: float | None = None
+    psl: float | None = None
+
+    if ref_time is not None:
+        trade_date = ref_time.date()
+        prev_day_bars = [b for b in parsed if b["open_time"] is not None and b["open_time"].date() < trade_date]
+        if prev_day_bars:
+            latest_prev_date = max(b["open_time"].date() for b in prev_day_bars)
+            target_day = [b for b in prev_day_bars if b["open_time"].date() == latest_prev_date]
+            pdh = max(b["high"] for b in target_day)
+            pdl = min(b["low"] for b in target_day)
+
+        cur_session = detect_session_utc(ref_time)
+        prev_sess_bars: list[dict[str, Any]] = []
+        found_prev = False
+        prev_sess_name: str | None = None
+        for bar in reversed(parsed):
+            ts = bar["open_time"]
+            if ts is None:
+                continue
+            b_sess = detect_session_utc(ts)
+            if not found_prev:
+                if b_sess != cur_session:
+                    found_prev = True
+                    prev_sess_name = b_sess
+                    prev_sess_bars.append(bar)
+            else:
+                if b_sess == prev_sess_name:
+                    prev_sess_bars.append(bar)
+                else:
+                    break
+        if prev_sess_bars:
+            psh = max(b["high"] for b in prev_sess_bars)
+            psl = min(b["low"] for b in prev_sess_bars)
+
+    def _dist_atr(level: float | None) -> float | None:
+        if entry is None or level is None or atr_entry is None or atr_entry <= 0:
+            return None
+        return clean_float(abs(entry - level) / atr_entry, 4)
+
+    key_levels = {
+        "pdh": clean_float(pdh, 6),
+        "pdl": clean_float(pdl, 6),
+        "psh": clean_float(psh, 6),
+        "psl": clean_float(psl, 6),
+        "dist_to_pdh_atr": _dist_atr(pdh),
+        "dist_to_pdl_atr": _dist_atr(pdl),
+        "dist_to_psh_atr": _dist_atr(psh),
+        "dist_to_psl_atr": _dist_atr(psl),
+    }
+
+    return {
+        "atr_entry": clean_float(atr_entry, 8),
+        "atr_avg": clean_float(atr_avg, 8),
+        "volatility_percentile": clean_float(vol_pct, 2),
+        "stop_to_atr_ratio": clean_float(stop_to_atr, 4),
+        "choked_stop": choked_stop,
+        "market_regime": {
+            "regime": regime,
+            "adx_14": clean_float(adx_14, 2),
+            "ema_20": clean_float(ema_20, 6),
+            "ema_50": clean_float(ema_50, 6),
+            "plus_di": clean_float(plus_di, 2),
+            "minus_di": clean_float(minus_di, 2),
+            "stop_to_atr_ratio": clean_float(stop_to_atr, 4),
+            "choked_stop": choked_stop,
+            "key_levels": key_levels,
+            "bars_analyzed": len(parsed),
+        },
+    }
+
+
+def compute_regime_breakdown(
+    trades: Sequence[Any],
+    source_scope: str = "WEIGHTED",
+) -> list[dict[str, Any]]:
+    scope = str(source_scope or "WEIGHTED").strip().upper()
+    if scope not in SOURCE_SCOPES:
+        scope = "WEIGHTED"
+
+    closed_with_weights: list[tuple[Any, float]] = []
+    for t in trades:
+        if not is_closed_trade(t):
+            continue
+        w = compute_effective_trade_weight(t, scope)
+        if w > 0.0:
+            closed_with_weights.append((t, w))
+
+    groups: dict[str, dict[str, Any]] = {}
+    for t, w in closed_with_weights:
+        mr = extract_field(t, "market_regime") or {}
+        regime = str(mr.get("regime", "UNKNOWN") if isinstance(mr, Mapping) else "UNKNOWN").upper()
+        if regime not in groups:
+            groups[regime] = {
+                "regime": regime,
+                "trades": 0,
+                "wins": 0,
+                "w_total": 0.0,
+                "w_wins": 0.0,
+                "r_pairs": [],
+                "net_pnl": 0.0,
+                "adx_list": [],
+                "choked_stops": 0,
+            }
+        g = groups[regime]
+        g["trades"] += 1
+        g["w_total"] += w
+        rr = resolve_trade_r(t)
+        pnl = to_float(extract_field(t, "net_pnl")) or 0.0
+        is_win = (rr > 0) if rr is not None else (pnl > 0)
+        if is_win:
+            g["wins"] += 1
+            g["w_wins"] += w
+        if rr is not None:
+            g["r_pairs"].append((rr, w))
+        g["net_pnl"] += pnl
+        if isinstance(mr, Mapping):
+            adx = to_float(mr.get("adx_14"))
+            if adx is not None:
+                g["adx_list"].append(adx)
+        stop_atr = to_float(extract_field(t, "stop_to_atr_ratio"))
+        if stop_atr is not None and stop_atr < 0.5:
+            g["choked_stops"] += 1
+
+    order_rank = {"TRENDING_UP": 0, "TRENDING_DOWN": 1, "RANGING": 2, "TRANSITION": 3, "UNKNOWN": 4}
+    sorted_groups = sorted(groups.values(), key=lambda item: order_rank.get(item["regime"], 99))
+    return [
+        {
+            "regime": g["regime"],
+            "trades": g["trades"],
+            "win_rate_pct": clean_float((g["w_wins"] / g["w_total"] * 100.0) if g["w_total"] > 0 else 0.0, 2),
+            "expectancy_r": clean_float(_weighted_mean_pairs(g["r_pairs"]), 4),
+            "total_r": clean_float(sum(rv for rv, _ in g["r_pairs"]), 4) if g["r_pairs"] else 0.0,
+            "net_pnl": clean_float(g["net_pnl"], 2),
+            "avg_adx": clean_float(statistics.mean(g["adx_list"]), 2) if g["adx_list"] else None,
+            "choked_stops": g["choked_stops"],
+        }
+        for g in sorted_groups
+    ]
+
+
+def evaluate_post_exit_bars(
+    direction: str,
+    status: str,
+    actual_entry_price: float | Decimal | None,
+    initial_sl: float | Decimal | None,
+    initial_tp: float | Decimal | None,
+    exit_price: float | Decimal | None,
+    atr_entry: float | Decimal | None,
+    post_exit_bars: Sequence[Any],
+    stop_to_atr_ratio: float | Decimal | None = None,
+    final_sl: float | Decimal | None = None,
+    net_pnl: float | Decimal | None = None,
+    pip_size: float | Decimal | None = None,
+    close_reason: str | None = None,
+    close_time: datetime | str | None = None,
+) -> dict[str, Any]:
+    side = direction.upper()
+    trade_status = status.upper()
+    entry = to_float(actual_entry_price)
+    init_sl = to_float(initial_sl)
+    if init_sl == 0.0:
+        init_sl = None
+    fin_sl = to_float(final_sl)
+    if fin_sl == 0.0:
+        fin_sl = None
+    active_sl = fin_sl if fin_sl is not None else init_sl
+    init_tp = to_float(initial_tp)
+    if init_tp == 0.0:
+        init_tp = None
+    ex = to_float(exit_price)
+    atr = to_float(atr_entry)
+    sl_atr = to_float(stop_to_atr_ratio)
+    pnl = to_float(net_pnl)
+    pip = to_float(pip_size) or 0.0001
+
+    risk_price = abs(entry - init_sl) if (entry is not None and init_sl is not None) else None
+    if risk_price is not None and risk_price <= 0:
+        risk_price = None
+    if sl_atr is None and risk_price is not None and atr is not None and atr > 0:
+        sl_atr = risk_price / atr
+
+    sl_tol = max(pip * 3.0, (risk_price or 0.0) * 0.25)
+    closed_by_sl = (
+        trade_status == "CLOSED_BY_SL"
+        or (close_reason or "").upper() == "SL"
+        or (
+            trade_status == "CLOSED"
+            and active_sl is not None
+            and ex is not None
+            and (pnl is None or pnl < 0)
+            and abs(ex - active_sl) <= sl_tol
+        )
+    )
+
+    close_utc = ensure_utc(close_time)
+    bars: list[Any] = []
+    for b in post_exit_bars:
+        if to_float(extract_field(b, "high")) is None or to_float(extract_field(b, "low")) is None:
+            continue
+        bar_ts = ensure_utc(extract_field(b, "bar_time") or extract_field(b, "open_time"))
+        if close_utc is not None and bar_ts is not None and bar_ts < close_utc:
+            continue
+        bars.append(b)
+    bars_evaluated = len(bars)
+
+    if not bars:
+        return {
+            "bars_evaluated": 0,
+            "hit_tp_after_sl": False,
+            "max_favorable_after_exit_r": clean_float(0.0, 4),
+            "left_on_table_r": clean_float(0.0, 4),
+            "stop_hunt_distance_atr": None,
+            "ai_micro_report": "No post-exit bars received yet.",
+            "ai_micro_report_fa": "هنوز کندل‌های پس از خروج دریافت نشده‌اند.",
+            "ai_micro_report_en": "No post-exit bars received yet.",
+        }
+
+    max_high = max(to_float(extract_field(b, "high")) or 0.0 for b in bars)
+    min_low = min(to_float(extract_field(b, "low")) or 0.0 for b in bars)
+
+    hit_tp_after_sl = False
+    if closed_by_sl and init_tp is not None:
+        if side == "BUY":
+            hit_tp_after_sl = max_high >= init_tp
+        else:
+            hit_tp_after_sl = min_low <= init_tp
+
+    max_favorable_after_exit_r: float | None = None
+    left_on_table_r: float | None = None
+    if risk_price:
+        if side == "BUY":
+            if entry is not None:
+                max_favorable_after_exit_r = max(0.0, (max_high - entry) / risk_price)
+            if ex is not None:
+                left_on_table_r = max(0.0, (max_high - ex) / risk_price)
+        else:
+            if entry is not None:
+                max_favorable_after_exit_r = max(0.0, (entry - min_low) / risk_price)
+            if ex is not None:
+                left_on_table_r = max(0.0, (ex - min_low) / risk_price)
+
+    stop_hunt_distance_atr: float | None = None
+    if init_sl is not None and atr is not None and atr > 0:
+        if side == "BUY":
+            extreme_past_sl = max(0.0, init_sl - min(min_low, ex if ex is not None else min_low))
+        else:
+            extreme_past_sl = max(0.0, max(max_high, ex if ex is not None else max_high) - init_sl)
+        stop_hunt_distance_atr = extreme_past_sl / atr
+
+    if hit_tp_after_sl:
+        choke_note = (
+            f" Stop-to-ATR was {sl_atr:.2f} ATR (choked stop)."
+            if sl_atr is not None and sl_atr < 0.5
+            else ""
+        )
+        mfe_note = (
+            f" Post-exit excursion reached {max_favorable_after_exit_r:.2f}R."
+            if max_favorable_after_exit_r is not None
+            else ""
+        )
+        report = (
+            f"Stop Hunt Detected: After SL exit, price reached initial TP ({init_tp:.5f}) within "
+            f"{bars_evaluated} bars.{mfe_note}{choke_note}"
+        )
+        report_fa = (
+            f"شکار حد ضرر تشخیص داده شد: پس از خروج با استاپ، قیمت در {bars_evaluated} کندل به هدف اولیه ({init_tp:.5f}) رسید."
+            + (f" حداکثر حرکت هم‌جهت پس از خروج: {max_favorable_after_exit_r:.2f}R." if max_favorable_after_exit_r is not None else "")
+            + (f" استاپ نسبت به نوسان ({sl_atr:.2f} ATR) تنگ بود." if sl_atr is not None and sl_atr < 0.5 else "")
+        )
+    elif left_on_table_r is not None and left_on_table_r >= 0.5:
+        report = (
+            f"Left on Table: Price continued {left_on_table_r:.2f}R beyond exit over {bars_evaluated} bars."
+        )
+        report_fa = (
+            f"سود جاگذاشته پس از خروج: قیمت طی {bars_evaluated} کندل به اندازه {left_on_table_r:.2f}R در جهت سود ادامه یافت."
+        )
+    else:
+        lot_display = left_on_table_r if left_on_table_r is not None else 0.0
+        report = (
+            f"Exit Validated: Post-exit movement remained within {lot_display:.2f}R across {bars_evaluated} bars."
+        )
+        report_fa = (
+            f"تایید کیفیت خروج: حرکت پس از خروج طی {bars_evaluated} کندل در محدوده {lot_display:.2f}R باقی ماند."
+        )
+
+    return {
+        "bars_evaluated": bars_evaluated,
+        "hit_tp_after_sl": hit_tp_after_sl,
+        "max_favorable_after_exit_r": clean_float(max_favorable_after_exit_r, 4),
+        "left_on_table_r": clean_float(left_on_table_r, 4),
+        "stop_hunt_distance_atr": clean_float(stop_hunt_distance_atr, 4),
+        "ai_micro_report": report,
+        "ai_micro_report_fa": report_fa,
+        "ai_micro_report_en": report,
+    }
+
+
+def evaluate_pending_near_miss(
+    direction: str,
+    requested_entry: float | Decimal,
+    planned_sl: float | Decimal | None,
+    planned_tp: float | Decimal | None,
+    closest_market_price: float | Decimal | None,
+    spread_at_closest: float | Decimal | None = None,
+    atr_at_event: float | Decimal | None = None,
+    pip_size: float | Decimal | None = None,
+    subsequent_bars: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    side = direction.upper()
+    req_entry = to_float(requested_entry)
+    sl = to_float(planned_sl)
+    if sl == 0.0:
+        sl = None
+    tp = to_float(planned_tp)
+    if tp == 0.0:
+        tp = None
+    closest = to_float(closest_market_price)
+    spread_pts = to_float(spread_at_closest)
+    atr = to_float(atr_at_event)
+    pip = to_float(pip_size) or 0.0001
+
+    distance_price = abs(closest - req_entry) if (closest is not None and req_entry is not None) else None
+    distance_points = (distance_price / pip) if (distance_price is not None and pip > 0) else None
+    distance_to_atr = (distance_price / atr) if (distance_price is not None and atr is not None and atr > 0) else None
+
+    atr_near_miss = distance_to_atr is not None and distance_to_atr <= 0.20
+    spread_near_miss = (
+        distance_points is not None
+        and spread_pts is not None
+        and spread_pts > 0
+        and distance_points <= (2.0 * spread_pts)
+    )
+    is_near_miss = atr_near_miss or spread_near_miss
+
+    hypothetical_rr: float | None = None
+    if req_entry is not None and sl is not None and tp is not None:
+        risk_price = abs(req_entry - sl)
+        if risk_price > 0:
+            hypothetical_rr = abs(tp - req_entry) / risk_price
+
+    would_have_hit_tp: bool | None = None
+    if subsequent_bars and tp is not None:
+        hit_tp = False
+        hit_sl = False
+        for bar in subsequent_bars:
+            hi = to_float(extract_field(bar, "high"))
+            lo = to_float(extract_field(bar, "low"))
+            if hi is None or lo is None:
+                continue
+            if side == "BUY":
+                if sl is not None and lo <= sl:
+                    hit_sl = True
+                    break
+                if hi >= tp:
+                    hit_tp = True
+                    break
+            else:
+                if sl is not None and hi >= sl:
+                    hit_sl = True
+                    break
+                if lo <= tp:
+                    hit_tp = True
+                    break
+        if hit_tp:
+            would_have_hit_tp = True
+        elif hit_sl:
+            would_have_hit_tp = False
+
+    if spread_near_miss:
+        tag = "SPREAD_MISS"
+    elif atr_near_miss:
+        tag = "ENTRY_PRECISION_MISS"
+    else:
+        tag = "CANCELLED"
+
+    return {
+        "is_near_miss": is_near_miss,
+        "distance_points": clean_float(distance_points, 4),
+        "distance_to_atr_ratio": clean_float(distance_to_atr, 4),
+        "would_have_hit_tp": would_have_hit_tp,
+        "hypothetical_rr": clean_float(hypothetical_rr, 4),
+        "tag": tag,
+    }
+
+===== FILE: backend/app/services/risk_prop_guardian.py =====
+from __future__ import annotations
+
+import statistics
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.core.redis import RedisManager
+from app.models.ai_gamification import GamificationProfile, RiskAndPropProfile
+from app.models.analytics import EconomicEvent
+from app.models.ea import EaCommandQueue
+from app.models.trading import Trade, TradingAccount
+from app.services.economic_calendar import extract_symbol_currencies
+from app.services.notification_hub import NotificationDispatcher
+from app.services.quant_engine import CLOSED_TRADE_STATUSES, clean_float, ensure_utc, to_float
+
+
+def _resolve_tz(tz_name: str | None) -> timezone | ZoneInfo:
+    if not tz_name:
+        return timezone.utc
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        return timezone.utc
+
+
+async def activate_hard_lock(
+    db: AsyncSession,
+    account: TradingAccount,
+    duration_minutes: int = 30,
+    reason: str = "MANUAL_COOLDOWN",
+    redis_mgr: RedisManager | None = None,
+) -> EaCommandQueue:
+    now = datetime.now(timezone.utc)
+    until_dt = now + timedelta(minutes=max(1, duration_minutes))
+    account.is_hard_locked = True
+    account.hard_lock_until = until_dt
+    account.hard_lock_reason = reason
+
+    cmd = EaCommandQueue(
+        account_id=account.id,
+        command_type="HARD_LOCK_CLOSE_ALL",
+        payload={
+            "reason": reason,
+            "duration_minutes": duration_minutes,
+            "hard_lock_until": until_dt.isoformat(),
+        },
+        status="PENDING",
+    )
+    db.add(cmd)
+    await db.flush()
+
+    if redis_mgr is not None:
+        dispatcher = NotificationDispatcher(redis_mgr)
+        await dispatcher.dispatch_risk_event(
+            db=db,
+            user_id=account.user_id,
+            event_type="risk.hard_locked",
+            payload={
+                "account_id": str(account.id),
+                "command_id": str(cmd.id),
+                "reason": reason,
+                "duration_minutes": duration_minutes,
+                "hard_lock_until": until_dt.isoformat(),
+            },
+        )
+    return cmd
+
+
+async def disable_hard_lock(
+    db: AsyncSession,
+    account: TradingAccount,
+    redis_mgr: RedisManager | None = None,
+) -> EaCommandQueue:
+    account.is_hard_locked = False
+    account.hard_lock_until = None
+    account.hard_lock_reason = None
+
+    cmd = EaCommandQueue(
+        account_id=account.id,
+        command_type="DISABLE_LOCK",
+        payload={"unlocked_at": datetime.now(timezone.utc).isoformat()},
+        status="PENDING",
+    )
+    db.add(cmd)
+    await db.flush()
+
+    if redis_mgr is not None:
+        dispatcher = NotificationDispatcher(redis_mgr)
+        await dispatcher.dispatch_risk_event(
+            db=db,
+            user_id=account.user_id,
+            event_type="risk.unlocked",
+            payload={
+                "account_id": str(account.id),
+                "command_id": str(cmd.id),
+            },
+        )
+    return cmd
+
+
+async def evaluate_account_risk_and_tilt(
+    db: AsyncSession,
+    account_id: UUID,
+    floating_pnl: float | None = None,
+    redis_mgr: RedisManager | None = None,
+    emit_alerts: bool = True,
+) -> dict[str, Any]:
+    account = await db.get(TradingAccount, account_id)
+    if account is None:
+        return {}
+
+    now = datetime.now(timezone.utc)
+
+    # Auto-unlock expired Hard Lock cleanly on heartbeat/eval
+    if account.is_hard_locked and account.hard_lock_until is not None:
+        if ensure_utc(account.hard_lock_until) <= now:
+            await disable_hard_lock(db, account, redis_mgr=redis_mgr)
+
+    profile = (
+        await db.execute(
+            select(RiskAndPropProfile).where(RiskAndPropProfile.account_id == account.id)
+        )
+    ).scalar_one_or_none()
+    if profile is None:
+        profile = RiskAndPropProfile(account_id=account.id)
+        db.add(profile)
+        await db.flush()
+
+    gp = (
+        await db.execute(
+            select(GamificationProfile).where(GamificationProfile.user_id == account.user_id)
+        )
+    ).scalar_one_or_none()
+    if gp is None:
+        gp = GamificationProfile(user_id=account.user_id)
+        db.add(gp)
+        await db.flush()
+
+    trades = list(
+        (
+            await db.execute(
+                select(Trade)
+                .options(selectinload(Trade.interventions))
+                .where(Trade.account_id == account.id)
+                .order_by(Trade.open_time.asc().nulls_last(), Trade.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    reset_tz = _resolve_tz(profile.reset_timezone)
+    today_local = now.astimezone(reset_tz).date()
+
+    init_bal = float(account.initial_balance or 0)
+    cur_bal = float(account.current_balance or init_bal or 0)
+    cur_eq = float(account.current_equity or cur_bal or 0)
+    if init_bal <= 0:
+        init_bal = max(cur_bal, cur_eq, 10000.0)
+    if cur_bal <= 0 and cur_eq <= 0:
+        cur_bal = init_bal
+        cur_eq = init_bal
+
+    basis = (profile.dd_calculation_basis or "higher_of_both").lower()
+    closed_trades = [t for t in trades if t.status in CLOSED_TRADE_STATUSES]
+
+    today_realized_pnl = 0.0
+    prior_realized_pnl = 0.0
+    daily_pnl_map: dict[Any, float] = {}
+    for tr in closed_trades:
+        ref_dt = ensure_utc(tr.close_time) or ensure_utc(tr.open_time) or ensure_utc(tr.created_at)
+        pnl = to_float(tr.net_pnl) or 0.0
+        if ref_dt is not None:
+            d_local = ref_dt.astimezone(reset_tz).date()
+            daily_pnl_map[d_local] = daily_pnl_map.get(d_local, 0.0) + pnl
+            if d_local == today_local:
+                today_realized_pnl += pnl
+            elif d_local < today_local:
+                prior_realized_pnl += pnl
+
+    day_start_bal = max(init_bal + prior_realized_pnl, cur_bal - today_realized_pnl, 1.0)
+    effective_floating = floating_pnl if floating_pnl is not None else (cur_eq - cur_bal)
+
+    if basis == "balance":
+        day_base = max(day_start_bal, 1.0)
+        day_pnl = today_realized_pnl
+        total_ref = init_bal
+        total_curr = cur_bal
+    elif basis == "equity":
+        day_base = max(day_start_bal, 1.0)
+        day_pnl = today_realized_pnl + effective_floating
+        total_ref = init_bal
+        total_curr = cur_eq
+    elif basis == "trailing_eod":
+        running_eod = init_bal
+        peak_eod = init_bal
+        for d_key in sorted(k for k in daily_pnl_map if k < today_local):
+            running_eod += daily_pnl_map[d_key]
+            peak_eod = max(peak_eod, running_eod)
+        day_base = max(peak_eod, day_start_bal, 1.0)
+        day_pnl = today_realized_pnl + min(0.0, effective_floating)
+        total_ref = peak_eod
+        total_curr = min(cur_bal, cur_eq) if effective_floating < 0 else cur_bal
+    else:  # higher_of_both
+        day_base = max(day_start_bal, init_bal, 1.0)
+        day_pnl = min(today_realized_pnl, today_realized_pnl + effective_floating)
+        total_ref = max(init_bal, cur_bal)
+        total_curr = min(cur_bal, cur_eq)
+
+    daily_dd_pct = max(0.0, (-day_pnl / day_base) * 100.0) if day_pnl < 0 else 0.0
+    daily_limit_pct = max(0.1, float(profile.daily_loss_limit_pct or Decimal("5.00")))
+    daily_dd_used_ratio = daily_dd_pct / daily_limit_pct
+    daily_hp_remaining_pct = max(0.0, min(100.0, (1.0 - daily_dd_used_ratio) * 100.0))
+
+    total_dd_pct = max(0.0, ((total_ref - total_curr) / max(total_ref, 1.0)) * 100.0)
+    max_total_limit = max(0.1, float(profile.max_total_dd_pct or Decimal("10.00")))
+    total_dd_used_ratio = total_dd_pct / max_total_limit
+
+    phase_target = to_float(profile.phase_target_pct)
+    net_gain_pct = ((cur_eq - init_bal) / max(init_bal, 1.0)) * 100.0
+    phase_progress_pct = (
+        max(0.0, min(100.0, (net_gain_pct / phase_target) * 100.0))
+        if phase_target and phase_target > 0
+        else None
+    )
+
+    # Prop consistency rule check (max single winning day / total positive net profit)
+    total_pos_profit = sum(v for v in daily_pnl_map.values() if v > 0)
+    max_day_profit = max((v for v in daily_pnl_map.values() if v > 0), default=0.0)
+    net_overall = sum(daily_pnl_map.values())
+    consistency_share_pct = (
+        clean_float((max_day_profit / max(total_pos_profit, 1e-6)) * 100.0, 2)
+        if net_overall > 0 and total_pos_profit > 0
+        else 0.0
+    )
+    cons_rule = to_float(profile.consistency_rule_pct)
+    consistency_ok = True
+    if cons_rule is not None and cons_rule > 0 and consistency_share_pct is not None:
+        consistency_ok = consistency_share_pct <= cons_rule
+
+    # News Blackout check
+    active_currencies: set[str] = {"USD", "EUR"}
+    for tr in trades[-20:]:
+        active_currencies.update(extract_symbol_currencies(tr.symbol))
+
+    blackout_mins = int(profile.news_restriction_mins or 2)
+    upcoming_news = (
+        await db.execute(
+            select(EconomicEvent)
+            .where(
+                EconomicEvent.currency.in_(sorted(active_currencies)),
+                EconomicEvent.impact == "HIGH",
+                EconomicEvent.event_time >= now - timedelta(minutes=blackout_mins),
+                EconomicEvent.event_time <= now + timedelta(hours=6),
+            )
+            .order_by(EconomicEvent.event_time.asc())
+        )
+    ).scalars().all()
+
+    in_news_blackout = False
+    next_high_news_mins: float | None = None
+    next_high_news_title: str | None = None
+    for ev in upcoming_news:
+        ev_dt = ensure_utc(ev.event_time)
+        if ev_dt is None:
+            continue
+        delta_m = (ev_dt - now).total_seconds() / 60.0
+        if next_high_news_mins is None:
+            next_high_news_mins = clean_float(delta_m, 1)
+            next_high_news_title = ev.title
+        if abs(delta_m) <= blackout_mins:
+            in_news_blackout = True
+
+    # 4-signal Real-Time Tilt Detector
+    tilt_signals: list[dict[str, Any]] = []
+    tilt_score = 0
+
+    all_recent = sorted(
+        trades,
+        key=lambda t: ensure_utc(t.open_time) or ensure_utc(t.created_at) or datetime(1970, 1, 1, tzinfo=timezone.utc),
+    )
+    volumes = [float(t.volume_lots) for t in all_recent[:-1] if t.volume_lots and float(t.volume_lots) > 0]
+    avg_vol = statistics.mean(volumes) if volumes else None
+
+    if len(all_recent) >= 2:
+        latest = all_recent[-1]
+        prev = all_recent[-2]
+        prev_pnl = to_float(prev.net_pnl)
+        prev_close = ensure_utc(prev.close_time)
+        latest_open = ensure_utc(latest.open_time)
+        if prev_pnl is not None and prev_pnl < 0 and prev_close and latest_open:
+            gap_s = (latest_open - prev_close).total_seconds()
+            if 0 <= gap_s < 300:
+                tilt_score += 30
+                tilt_signals.append(
+                    {
+                        "code": "FAST_REENTRY_AFTER_LOSS",
+                        "severity": "HIGH",
+                        "points": 30,
+                        "gap_seconds": int(gap_s),
+                        "detail": f"Re-entered {int(gap_s)}s (<5m) after closed loss",
+                        "detail_fa": f"ورود مجدد تنها {int(gap_s)} ثانیه (<۵ دقیقه) پس از معامله زیان‌ده",
+                        "detail_en": f"Re-entered {int(gap_s)}s (<5m) after closed loss",
+                    }
+                )
+
+        latest_vol = float(latest.volume_lots) if latest.volume_lots else 0.0
+        if avg_vol and avg_vol > 0 and latest_vol >= 1.5 * avg_vol:
+            ratio = round(latest_vol / avg_vol, 2)
+            tilt_score += 30
+            tilt_signals.append(
+                {
+                    "code": "VOLUME_SPIKE_MARTINGALE",
+                    "severity": "HIGH",
+                    "points": 30,
+                    "ratio": ratio,
+                    "detail": f"Lot size {ratio}x rolling average ({latest_vol:.2f} lots)",
+                    "detail_fa": f"جهش ناگهانی حجم به {ratio} برابر میانگین ({latest_vol:.2f} لات)",
+                    "detail_en": f"Lot size {ratio}x rolling average ({latest_vol:.2f} lots)",
+                }
+            )
+
+    if all_recent and profile.allowed_trading_hours:
+        latest_open = ensure_utc(all_recent[-1].open_time)
+        sh = profile.allowed_trading_hours.get("start_hour")
+        eh = profile.allowed_trading_hours.get("end_hour")
+        if latest_open is not None and sh is not None and eh is not None:
+            hr = latest_open.hour
+            outside = (hr < int(sh) or hr >= int(eh)) if int(sh) <= int(eh) else (int(eh) <= hr < int(sh))
+            if outside:
+                tilt_score += 20
+                tilt_signals.append(
+                    {
+                        "code": "OUTSIDE_ALLOWED_HOURS",
+                        "severity": "MEDIUM",
+                        "points": 20,
+                        "hour_utc": hr,
+                        "detail": f"Opened at {hr:02d}:00 UTC outside {int(sh):02d}:00-{int(eh):02d}:00",
+                        "detail_fa": f"ورود در ساعت {hr:02d}:00 UTC خارج از پنجره مجاز ({int(sh):02d}:00 تا {int(eh):02d}:00)",
+                        "detail_en": f"Opened at {hr:02d}:00 UTC outside {int(sh):02d}:00-{int(eh):02d}:00",
+                    }
+                )
+
+    widened_today = 0
+    for tr in trades:
+        for iv in tr.interventions or []:
+            iv_dt = ensure_utc(iv.event_time)
+            if iv.intervention_type == "SL_WIDENED" and iv_dt and iv_dt.astimezone(reset_tz).date() == today_local:
+                widened_today += 1
+    if widened_today > 0:
+        pts = min(50, widened_today * 25)
+        tilt_score += pts
+        tilt_signals.append(
+            {
+                "code": "SL_WIDENED_TODAY",
+                "severity": "HIGH",
+                "points": pts,
+                "count": widened_today,
+                "detail": f"Stop-loss widened {widened_today} time(s) today",
+                "detail_fa": f"عریض کردن حد ضرر به تعداد {widened_today} بار در روز جاری",
+                "detail_en": f"Stop-loss widened {widened_today} time(s) today",
+            }
+        )
+
+    consec_losses = 0
+    for tr in reversed(closed_trades):
+        if (to_float(tr.net_pnl) or 0.0) < 0:
+            consec_losses += 1
+        else:
+            break
+    if consec_losses >= 3:
+        tilt_score += 20
+        tilt_signals.append(
+            {
+                "code": "CONSECUTIVE_LOSSES",
+                "severity": "MEDIUM",
+                "points": 20,
+                "count": consec_losses,
+                "detail": f"{consec_losses} consecutive losing trades",
+                "detail_fa": f"{consec_losses} معامله زیان‌ده پیاپی",
+                "detail_en": f"{consec_losses} consecutive losing trades",
+            }
+        )
+
+    tilt_score = max(0, min(100, tilt_score))
+
+    gp.daily_hp_remaining_pct = Decimal(str(round(daily_hp_remaining_pct, 2)))
+    gp.tilt_meter_score = tilt_score
+
+    auto_triggered_lock = False
+    if (daily_dd_used_ratio >= 0.90 or total_dd_used_ratio >= 0.90) and not account.is_hard_locked:
+        if (profile.enforcement_mode or "SOFT_ALERT").upper() == "HARD_LOCK":
+            await activate_hard_lock(
+                db=db,
+                account=account,
+                duration_minutes=int(profile.cooldown_minutes_default or 30),
+                reason="PROP_GUARD_90_PCT_DD_BREACH",
+                redis_mgr=redis_mgr if emit_alerts else None,
+            )
+            auto_triggered_lock = True
+        elif emit_alerts and redis_mgr is not None:
+            dispatcher = NotificationDispatcher(redis_mgr)
+            await dispatcher.dispatch_risk_event(
+                db=db,
+                user_id=account.user_id,
+                event_type="risk.alert",
+                payload={
+                    "account_id": str(account.id),
+                    "daily_dd_pct": clean_float(daily_dd_pct, 2),
+                    "daily_hp_remaining_pct": clean_float(daily_hp_remaining_pct, 2),
+                    "total_dd_pct": clean_float(total_dd_pct, 2),
+                    "tilt_score": tilt_score,
+                    "cooldown_minutes": int(profile.cooldown_minutes_default or 30),
+                    "severity": "CRITICAL",
+                },
+            )
+    elif emit_alerts and redis_mgr is not None and (daily_dd_used_ratio >= 0.70 or tilt_score >= 65):
+        dispatcher = NotificationDispatcher(redis_mgr)
+        ev_name = "tilt.alert" if tilt_score >= 65 else "risk.alert"
+        await dispatcher.dispatch_risk_event(
+            db=db,
+            user_id=account.user_id,
+            event_type=ev_name,
+            payload={
+                "account_id": str(account.id),
+                "daily_dd_pct": clean_float(daily_dd_pct, 2),
+                "daily_hp_remaining_pct": clean_float(daily_hp_remaining_pct, 2),
+                "total_dd_pct": clean_float(total_dd_pct, 2),
+                "tilt_score": tilt_score,
+                "tilt_signals": tilt_signals,
+                "cooldown_minutes": int(profile.cooldown_minutes_default or 30),
+                "severity": "WARNING",
+            },
+        )
+
+    await db.flush()
+    return {
+        "account_id": str(account.id),
+        "dd_calculation_basis": basis,
+        "daily_dd_pct": clean_float(daily_dd_pct, 2),
+        "daily_loss_limit_pct": clean_float(daily_limit_pct, 2),
+        "daily_hp_remaining_pct": clean_float(daily_hp_remaining_pct, 2),
+        "total_dd_pct": clean_float(total_dd_pct, 2),
+        "max_total_dd_pct": clean_float(max_total_limit, 2),
+        "phase_progress_pct": clean_float(phase_progress_pct, 2),
+        "consistency_max_day_share_pct": consistency_share_pct,
+        "consistency_ok": consistency_ok,
+        "in_news_blackout": in_news_blackout,
+        "next_high_news_mins": next_high_news_mins,
+        "next_high_news_title": next_high_news_title,
+        "tilt_meter_score": tilt_score,
+        "tilt_signals": tilt_signals,
+        "consecutive_losses": consec_losses,
+        "enforcement_mode": profile.enforcement_mode,
+        "is_hard_locked": account.is_hard_locked,
+        "hard_lock_until": ensure_utc(account.hard_lock_until).isoformat() if account.hard_lock_until else None,
+        "hard_lock_reason": account.hard_lock_reason,
+        "auto_triggered_lock": auto_triggered_lock,
+    }
+
+===== FILE: backend/app/services/subscription.py =====
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, status
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_current_user, get_db
+from app.core.responses import AppError, api_success
+from app.models.admin import SubscriptionPlan, UserSubscription
+from app.models.trading import TradingAccount
+from app.models.user import User
+from app.services.quant_engine import ensure_utc
+
+DEFAULT_PLANS: tuple[dict[str, Any], ...] = (
+    {
+        "code": "FREE",
+        "name_fa": "رایگان پایه",
+        "name_en": "Free Starter",
+        "description_fa": "ثبت خودکار معاملات متاتریدر، ژورنال پایه و آمار عملکرد اولیه",
+        "description_en": "Automated MT4/MT5 trade sync, quick journal, and core performance dashboard.",
+        "price_usd": Decimal("0.00"),
+        "price_irr": 0,
+        "billing_cycle": "MONTHLY",
+        "max_trading_accounts": 1,
+        "monthly_ai_requests": 15,
+        "features_json": {
+            "voice_journal": True,
+            "vision_audit": False,
+            "edge_chat": True,
+            "prop_guard_hard_lock": False,
+            "mentor_portal": False,
+            "what_if_simulator": True,
+        },
+        "sort_order": 1,
+    },
+    {
+        "code": "PRO",
+        "name_fa": "حرفه‌ای",
+        "name_en": "Pro Trader",
+        "description_fa": "دستیار هوشمند کامل، ممیزی تصویر، محافظ سرمایه پراپ و پورتال مربی",
+        "description_en": "Full AI assistant, vision audit, Prop Guard hard lock, and Mentor Portal.",
+        "price_usd": Decimal("29.00"),
+        "price_irr": 1850000,
+        "billing_cycle": "MONTHLY",
+        "max_trading_accounts": 5,
+        "monthly_ai_requests": 300,
+        "features_json": {
+            "voice_journal": True,
+            "vision_audit": True,
+            "edge_chat": True,
+            "prop_guard_hard_lock": True,
+            "mentor_portal": True,
+            "what_if_simulator": True,
+        },
+        "sort_order": 2,
+    },
+    {
+        "code": "INSTITUTIONAL",
+        "name_fa": "نهادی و تیمی",
+        "name_en": "Institutional",
+        "description_fa": "حساب‌های نامحدود، تحلیل کوانت کامل، اولویت دستیار هوشمند و پشتیبانی اختصاصی",
+        "description_en": "Unlimited accounts, full quant suite, high-capacity AI assistant, and priority support.",
+        "price_usd": Decimal("79.00"),
+        "price_irr": 4950000,
+        "billing_cycle": "MONTHLY",
+        "max_trading_accounts": 25,
+        "monthly_ai_requests": 2000,
+        "features_json": {
+            "voice_journal": True,
+            "vision_audit": True,
+            "edge_chat": True,
+            "prop_guard_hard_lock": True,
+            "mentor_portal": True,
+            "what_if_simulator": True,
+        },
+        "sort_order": 3,
+    },
+)
+
+subscriptions_router = APIRouter(prefix="/subscriptions", tags=["Subscriptions"])
+
+
+async def ensure_default_plans_seeded(db: AsyncSession) -> list[SubscriptionPlan]:
+    """Idempotently ensure FREE/PRO/INSTITUTIONAL plans exist (works on SQLite tests and PostgreSQL)."""
+    existing = (
+        await db.execute(select(SubscriptionPlan).order_by(SubscriptionPlan.sort_order.asc()))
+    ).scalars().all()
+    existing_codes = {p.code.upper() for p in existing}
+
+    inserted = False
+    for spec in DEFAULT_PLANS:
+        if spec["code"] in existing_codes:
+            continue
+        db.add(
+            SubscriptionPlan(
+                code=spec["code"],
+                name_fa=spec["name_fa"],
+                name_en=spec["name_en"],
+                description_fa=spec["description_fa"],
+                description_en=spec["description_en"],
+                price_usd=spec["price_usd"],
+                price_irr=spec["price_irr"],
+                billing_cycle=spec["billing_cycle"],
+                max_trading_accounts=spec["max_trading_accounts"],
+                monthly_ai_requests=spec["monthly_ai_requests"],
+                features_json=dict(spec["features_json"]),
+                sort_order=spec["sort_order"],
+                is_active=True,
+            )
+        )
+        inserted = True
+
+    if inserted:
+        await db.flush()
+        existing = (
+            await db.execute(select(SubscriptionPlan).order_by(SubscriptionPlan.sort_order.asc()))
+        ).scalars().all()
+    return list(existing)
+
+
+def serialize_plan(plan: SubscriptionPlan) -> dict[str, Any]:
+    return {
+        "id": str(plan.id),
+        "code": plan.code,
+        "name_fa": plan.name_fa,
+        "name_en": plan.name_en,
+        "description_fa": plan.description_fa,
+        "description_en": plan.description_en,
+        "price_usd": float(plan.price_usd or 0),
+        "price_irr": plan.price_irr,
+        "billing_cycle": plan.billing_cycle,
+        "max_trading_accounts": plan.max_trading_accounts,
+        "monthly_ai_requests": plan.monthly_ai_requests,
+        "features_json": dict(plan.features_json or {}),
+        "sort_order": plan.sort_order,
+        "is_active": bool(plan.is_active),
+    }
+
+
+def serialize_subscription(
+    sub: UserSubscription,
+    plan: SubscriptionPlan,
+    accounts_used: int | None = None,
+) -> dict[str, Any]:
+    monthly_limit = int(plan.monthly_ai_requests)
+    used = int(sub.ai_requests_used_this_month or 0)
+    remaining = None if monthly_limit < 0 else max(0, monthly_limit - used)
+    out: dict[str, Any] = {
+        "id": str(sub.id),
+        "status": sub.status,
+        "starts_at": ensure_utc(sub.starts_at).isoformat() if sub.starts_at else None,
+        "expires_at": ensure_utc(sub.expires_at).isoformat() if sub.expires_at else None,
+        "quota_reset_at": ensure_utc(sub.quota_reset_at).isoformat() if sub.quota_reset_at else None,
+        "ai_requests_used_this_month": used,
+        "monthly_ai_requests": monthly_limit,
+        "ai_requests_remaining": remaining,
+        "max_trading_accounts": plan.max_trading_accounts,
+        "plan_code": plan.code,
+        "plan": serialize_plan(plan),
+    }
+    if accounts_used is not None:
+        out["accounts_used"] = accounts_used
+    return out
+
+
+async def get_active_user_subscription(
+    db: AsyncSession,
+    user_id: UUID,
+) -> tuple[UserSubscription, SubscriptionPlan]:
+    plans = await ensure_default_plans_seeded(db)
+    plans_by_id = {p.id: p for p in plans}
+    free_plan = next((p for p in plans if p.code.upper() == "FREE"), plans[0])
+
+    now = datetime.now(timezone.utc)
+    sub = (
+        await db.execute(
+            select(UserSubscription)
+            .where(
+                UserSubscription.user_id == user_id,
+                UserSubscription.status == "ACTIVE",
+            )
+            .order_by(UserSubscription.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    if sub is not None and sub.expires_at is not None:
+        exp_utc = ensure_utc(sub.expires_at)
+        if exp_utc is not None and exp_utc <= now:
+            sub.status = "EXPIRED"
+            sub = None
+
+    if sub is None:
+        sub = UserSubscription(
+            user_id=user_id,
+            plan_id=free_plan.id,
+            status="ACTIVE",
+            starts_at=now,
+            quota_reset_at=now + timedelta(days=30),
+            ai_requests_used_this_month=0,
+        )
+        db.add(sub)
+        await db.flush()
+        plan = free_plan
+    else:
+        plan = plans_by_id.get(sub.plan_id) or (await db.get(SubscriptionPlan, sub.plan_id)) or free_plan
+        reset_utc = ensure_utc(sub.quota_reset_at) if sub.quota_reset_at is not None else None
+        if reset_utc is None or reset_utc <= now:
+            sub.ai_requests_used_this_month = 0
+            sub.quota_reset_at = now + timedelta(days=30)
+            await db.flush()
+
+    return sub, plan
+
+
+async def check_ai_quota_and_increment(
+    db: AsyncSession,
+    user_id: UUID,
+    amount: int = 1,
+) -> tuple[UserSubscription, SubscriptionPlan]:
+    sub, plan = await get_active_user_subscription(db, user_id)
+    user = await db.get(User, user_id)
+    if user is not None and (user.role or "").lower() == "admin":
+        return sub, plan
+
+    limit = int(plan.monthly_ai_requests)
+    used = int(sub.ai_requests_used_this_month or 0)
+    if limit >= 0 and (used + amount) > limit:
+        raise AppError(
+            code="AI_QUOTA_EXCEEDED",
+            message=f"Monthly AI quota reached ({used}/{limit}) on plan {plan.code}.",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            meta={
+                "used": used,
+                "limit": limit,
+                "plan_code": plan.code,
+                "quota_reset_at": ensure_utc(sub.quota_reset_at).isoformat() if sub.quota_reset_at else None,
+            },
+        )
+    sub.ai_requests_used_this_month = used + amount
+    await db.flush()
+    return sub, plan
+
+
+async def check_account_limit(
+    db: AsyncSession,
+    user_id: UUID,
+) -> tuple[UserSubscription, SubscriptionPlan]:
+    sub, plan = await get_active_user_subscription(db, user_id)
+    user = await db.get(User, user_id)
+    if user is not None and (user.role or "").lower() == "admin":
+        return sub, plan
+
+    current_accounts = int(
+        (
+            await db.execute(
+                select(func.count(TradingAccount.id)).where(TradingAccount.user_id == user_id)
+            )
+        ).scalar()
+        or 0
+    )
+    max_allowed = int(plan.max_trading_accounts)
+    if max_allowed >= 0 and current_accounts >= max_allowed:
+        raise AppError(
+            code="PLAN_ACCOUNT_LIMIT_REACHED",
+            message=f"Trading account limit reached ({current_accounts}/{max_allowed}) on plan {plan.code}.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            meta={
+                "current_accounts": current_accounts,
+                "max_accounts": max_allowed,
+                "plan_code": plan.code,
+            },
+        )
+    return sub, plan
+
+
+@subscriptions_router.get("/plans")
+async def list_public_plans(
+    db: AsyncSession = Depends(get_db),
+    _current_user: User = Depends(get_current_user),
+):
+    plans = await ensure_default_plans_seeded(db)
+    await db.commit()
+    return api_success({"items": [serialize_plan(p) for p in plans if p.is_active]})
+
+
+@subscriptions_router.get("/me")
+async def get_my_subscription(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    sub, plan = await get_active_user_subscription(db, current_user.id)
+    accounts_used = int(
+        (
+            await db.execute(
+                select(func.count(TradingAccount.id)).where(TradingAccount.user_id == current_user.id)
+            )
+        ).scalar()
+        or 0
+    )
+    await db.commit()
+    return api_success(serialize_subscription(sub, plan, accounts_used=accounts_used))
+
+===== FILE: backend/app/workers/arq_worker.py =====
+from __future__ import annotations
+
+import gc
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from uuid import UUID
+
+from arq import cron
+from sqlalchemy import func, select
+
+from app.core.config import get_settings
+from app.core.db import AsyncSessionLocal
+from app.core.redis import build_arq_redis_settings, redis_manager
+from app.models import (
+    EaCommandQueue,
+    EconomicEvent,
+    NotificationPreference,
+    Trade,
+    TradeCandle,
+    TradeMedia,
+    User,
+)
+from app.services.cold_start import refresh_dna_calibration_stage
+from app.services.economic_calendar import (
+    evaluate_trade_news_proximity,
+    extract_symbol_currencies,
+    sync_economic_calendar,
+)
+from app.services.gamification import evaluate_and_apply_trade_gamification
+from app.services.gemini_ai import GeminiService
+from app.services.notification_hub import NotificationDispatcher
+from app.services.quant_engine import analyze_pre_entry_candles, ensure_utc
+from app.services.storage import storage_client
+
+logger = logging.getLogger(__name__)
+
+
+async def startup(ctx: dict[str, Any]) -> None:
+    await redis_manager.connect()
+    ctx["redis_manager"] = redis_manager
+    logger.info("ARQ Worker started (Low-RAM VPS Profile)")
+
+
+async def shutdown(ctx: dict[str, Any]) -> None:
+    await redis_manager.close()
+    logger.info("ARQ Worker stopped")
+
+
+async def process_trade_opened(ctx: dict[str, Any], trade_id_str: str) -> dict[str, Any]:
+    """Post-ingest enrichment for opened trades and omnichannel fanout."""
+    trade_id = UUID(trade_id_str)
+    async with AsyncSessionLocal() as db:
+        trade = await db.get(Trade, trade_id)
+        if not trade:
+            return {"status": "not_found", "trade_id": trade_id_str}
+
+        updated = False
+        if trade.market_regime is None:
+            candles = (
+                await db.execute(
+                    select(TradeCandle)
+                    .where(
+                        TradeCandle.trade_id == trade.id,
+                        TradeCandle.bar_phase == "PRE_ENTRY",
+                    )
+                    .order_by(TradeCandle.bar_time.asc())
+                )
+            ).scalars().all()
+            if candles:
+                pre_quant = analyze_pre_entry_candles(
+                    candles=candles,
+                    entry_price=trade.actual_entry_price,
+                    initial_sl=trade.initial_sl,
+                    open_time=ensure_utc(trade.open_time),
+                )
+                if trade.atr_entry is None and pre_quant["atr_entry"] is not None:
+                    from decimal import Decimal
+
+                    trade.atr_entry = Decimal(str(pre_quant["atr_entry"]))
+                if pre_quant["atr_avg"] is not None:
+                    from decimal import Decimal
+
+                    trade.atr_avg = Decimal(str(pre_quant["atr_avg"]))
+                if pre_quant["volatility_percentile"] is not None:
+                    from decimal import Decimal
+
+                    trade.volatility_percentile = Decimal(str(pre_quant["volatility_percentile"]))
+                if trade.stop_to_atr_ratio is None and pre_quant["stop_to_atr_ratio"] is not None:
+                    from decimal import Decimal
+
+                    trade.stop_to_atr_ratio = Decimal(str(pre_quant["stop_to_atr_ratio"]))
+                trade.market_regime = pre_quant["market_regime"]
+                updated = True
+
+        if trade.news_proximity is None:
+            trade.news_proximity = await evaluate_trade_news_proximity(
+                db=db,
+                symbol=trade.symbol,
+                open_time=ensure_utc(trade.open_time),
+                close_time=ensure_utc(trade.close_time),
+            )
+            updated = True
+
+        if updated:
+            await db.commit()
+
+        pref_stmt = select(NotificationPreference).where(
+            NotificationPreference.user_id == trade.user_id
+        )
+        pref = (await db.execute(pref_stmt)).scalar_one_or_none()
+        channels = pref.trade_qna_channels if pref else ["TELEGRAM", "WEB"]
+
+    await redis_manager.publish_user_event(
+        str(trade.user_id),
+        "trade.enriched",
+        {
+            "trade_id": str(trade.id),
+            "symbol": trade.symbol,
+            "direction": trade.direction,
+            "status": trade.status,
+            "market_regime": trade.market_regime,
+            "news_proximity": trade.news_proximity,
+            "channels": channels,
+        },
+    )
+    return {"status": "ok", "trade_id": trade_id_str}
+
+
+async def process_trade_closed(ctx: dict[str, Any], trade_id_str: str) -> dict[str, Any]:
+    """Recalculate DNA stage and Process Discipline Score on closed trade."""
+    trade_id = UUID(trade_id_str)
+    async with AsyncSessionLocal() as db:
+        trade = await db.get(Trade, trade_id)
+        if not trade:
+            return {"status": "not_found", "trade_id": trade_id_str}
+
+        await evaluate_and_apply_trade_gamification(db, trade.id)
+        dna_snap = await refresh_dna_calibration_stage(db, trade.user_id)
+        closed_count = int(dna_snap.get("total_tracked_trades") or 0)
+        await db.commit()
+
+    await redis_manager.publish_user_event(
+        str(trade.user_id),
+        "trade.closed_processed",
+        {
+            "trade_id": str(trade.id),
+            "closed_count": closed_count,
+            "rr_realized": float(trade.rr_realized) if trade.rr_realized is not None else None,
+            "discipline_score": trade.discipline_score,
+        },
+    )
+    gc.collect()
+    return {"status": "ok", "trade_id": trade_id_str, "closed_count": closed_count}
+
+
+async def request_post_exit_bars(
+    ctx: dict[str, Any],
+    trade_id_str: str,
+    window_type: str = "FIXED_30M",
+) -> dict[str, Any]:
+    """Queue a FETCH_POST_EXIT_BARS command into ea_command_queue for the EA Bridge."""
+    trade_id = UUID(trade_id_str)
+    normalized_window = window_type.strip().upper()[:24]
+    async with AsyncSessionLocal() as db:
+        trade = await db.get(Trade, trade_id)
+        if not trade:
+            return {"status": "not_found", "trade_id": trade_id_str}
+
+        bars_count = 15 if normalized_window == "FIXED_30M" else 25
+        timeframe = trade.entry_tf or "M15"
+        close_dt = ensure_utc(trade.close_time) or datetime.now(timezone.utc)
+
+        cmd = EaCommandQueue(
+            account_id=trade.account_id,
+            command_type="FETCH_POST_EXIT_BARS",
+            payload={
+                "trade_id": str(trade.id),
+                "broker_ticket": trade.broker_ticket,
+                "symbol": trade.symbol,
+                "timeframe": timeframe,
+                "window_type": normalized_window,
+                "bars_count": bars_count,
+                "close_time_iso": close_dt.isoformat(),
+            },
+            status="PENDING",
+        )
+        db.add(cmd)
+        await db.commit()
+        await db.refresh(cmd)
+
+    await redis_manager.publish_user_event(
+        str(trade.user_id),
+        "command.queued",
+        {
+            "command_id": str(cmd.id),
+            "command_type": "FETCH_POST_EXIT_BARS",
+            "trade_id": str(trade.id),
+            "window_type": normalized_window,
+        },
+    )
+    return {"status": "queued", "command_id": str(cmd.id), "window_type": normalized_window}
+
+
+async def sync_economic_calendar_job(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Scheduled 6-hour ForexFactory economic calendar sync."""
+    async with AsyncSessionLocal() as db:
+        result = await sync_economic_calendar(db)
+        await db.commit()
+    gc.collect()
+    return result
+
+
+async def run_daily_debrief_cron(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Generate automated end-of-day AI debriefs when GEMINI_API_KEY is configured."""
+    cfg = get_settings()
+    if not cfg.GEMINI_API_KEY:
+        return {"skipped": "gemini_unconfigured"}
+
+    gemini = GeminiService(settings=cfg)
+    generated = 0
+    dispatcher = NotificationDispatcher(redis_manager)
+    async with AsyncSessionLocal() as db:
+        users = (await db.execute(select(User).where(User.is_active.is_(True)))).scalars().all()
+        for user in users:
+            try:
+                res = await gemini.generate_debrief(db, user, period_days=1, channel="WORKER")
+                generated += 1
+                await dispatcher.dispatch_risk_event(
+                    db=db,
+                    user_id=user.id,
+                    event_type="debrief.ready",
+                    payload={
+                        "period_type": "DAILY",
+                        "biggest_leak_title": res.get("biggest_leak_title"),
+                    },
+                )
+            except Exception as exc:
+                logger.warning("Daily debrief failed for user %s: %s", user.id, exc)
+    gc.collect()
+    return {"period": "DAILY", "generated": generated}
+
+
+async def run_weekly_debrief_cron(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Generate automated weekly AI debriefs & boss-fight quests."""
+    cfg = get_settings()
+    if not cfg.GEMINI_API_KEY:
+        return {"skipped": "gemini_unconfigured"}
+
+    gemini = GeminiService(settings=cfg)
+    generated = 0
+    dispatcher = NotificationDispatcher(redis_manager)
+    async with AsyncSessionLocal() as db:
+        users = (await db.execute(select(User).where(User.is_active.is_(True)))).scalars().all()
+        for user in users:
+            try:
+                res = await gemini.generate_debrief(db, user, period_days=7, channel="WORKER")
+                generated += 1
+                await dispatcher.dispatch_risk_event(
+                    db=db,
+                    user_id=user.id,
+                    event_type="debrief.ready",
+                    payload={
+                        "period_type": "WEEKLY",
+                        "biggest_leak_title": res.get("biggest_leak_title"),
+                    },
+                )
+            except Exception as exc:
+                logger.warning("Weekly debrief failed for user %s: %s", user.id, exc)
+    gc.collect()
+    return {"period": "WEEKLY", "generated": generated}
+
+
+async def dispatch_pre_news_alerts_job(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Send proactive 5-35 min pre-news alerts via Inbox, WebSocket, Telegram & FCM with Redis 24h dedup."""
+    rm = ctx.get("redis_manager") or redis_manager
+    now = datetime.now(timezone.utc)
+    window_start = now + timedelta(minutes=5)
+    window_end = now + timedelta(minutes=35)
+
+    sent_count = 0
+    events_matched = 0
+    dispatcher = NotificationDispatcher(rm)
+
+    async with AsyncSessionLocal() as db:
+        events = (
+            await db.execute(
+                select(EconomicEvent)
+                .where(
+                    EconomicEvent.impact.in_(["HIGH", "MEDIUM"]),
+                    EconomicEvent.event_time >= window_start,
+                    EconomicEvent.event_time <= window_end,
+                )
+                .order_by(EconomicEvent.event_time.asc())
+            )
+        ).scalars().all()
+        events_matched = len(events)
+        if not events:
+            return {"events_matched": 0, "alerts_sent": 0}
+
+        users = (
+            await db.execute(select(User).where(User.is_active.is_(True)))
+        ).scalars().all()
+
+        for user in users:
+            recent_symbols = (
+                await db.execute(
+                    select(Trade.symbol)
+                    .where(Trade.user_id == user.id)
+                    .order_by(Trade.created_at.desc())
+                    .limit(30)
+                )
+            ).scalars().all()
+            user_currencies: set[str] = {"USD", "EUR"}
+            for sym in recent_symbols:
+                user_currencies.update(extract_symbol_currencies(sym))
+
+            for ev in events:
+                ccy = (ev.currency or "").strip().upper()
+                if ccy not in user_currencies:
+                    continue
+
+                dedup_key = f"news_alert_sent:{user.id}:{ev.id}"
+                try:
+                    already = await rm.client.get(dedup_key)
+                except Exception:
+                    already = None
+                if already:
+                    continue
+
+                try:
+                    await rm.client.set(dedup_key, "1", ex=86400)
+                except Exception:
+                    pass
+
+                ev_dt = ensure_utc(ev.event_time) or now
+                mins_away = max(1, round((ev_dt - now).total_seconds() / 60.0))
+                await dispatcher.dispatch_risk_event(
+                    db=db,
+                    user_id=user.id,
+                    event_type="news.upcoming",
+                    payload={
+                        "event_id": str(ev.id),
+                        "currency": ccy,
+                        "impact": ev.impact,
+                        "title": ev.title,
+                        "forecast": ev.forecast,
+                        "previous": ev.previous,
+                        "event_time": ev_dt.isoformat(),
+                        "minutes_away": mins_away,
+                    },
+                )
+                sent_count += 1
+
+    gc.collect()
+    return {"events_matched": events_matched, "alerts_sent": sent_count}
+
+
+async def index_trade_media(ctx: dict[str, Any], media_id_str: str) -> dict[str, Any]:
+    """Generate fresh signed URL metadata for uploaded EA screenshot/voice media."""
+    media_id = UUID(media_id_str)
+    async with AsyncSessionLocal() as db:
+        media = await db.get(TradeMedia, media_id)
+        if not media:
+            return {"status": "not_found", "media_id": media_id_str}
+
+        signed_url = await storage_client.create_signed_url(media.storage_path)
+        media.public_signed_meta = {
+            "bucket": get_settings().SUPABASE_STORAGE_BUCKET,
+            "indexed_at": datetime.now(timezone.utc).isoformat(),
+            "has_signed_url": bool(signed_url),
+        }
+        await db.commit()
+
+    gc.collect()
+    return {"status": "ok", "media_id": media_id_str, "signed": bool(signed_url)}
+
+
+class WorkerSettings:
+    functions = [
+        process_trade_opened,
+        process_trade_closed,
+        request_post_exit_bars,
+        sync_economic_calendar_job,
+        dispatch_pre_news_alerts_job,
+        run_daily_debrief_cron,
+        run_weekly_debrief_cron,
+        index_trade_media,
+    ]
+    cron_jobs = [
+        cron(sync_economic_calendar_job, hour={0, 6, 12, 18}, minute=5),
+        cron(
+            dispatch_pre_news_alerts_job,
+            minute={0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55},
+        ),
+        cron(run_daily_debrief_cron, hour={21}, minute=15),
+        cron(run_weekly_debrief_cron, weekday={6}, hour={19}, minute=0),
+    ]
+    on_startup = startup
+    on_shutdown = shutdown
+    redis_settings = build_arq_redis_settings(get_settings().REDIS_URL)
+    max_jobs = 5
+    keep_result = 60
+    poll_delay = 1.0
+    job_timeout = 120
