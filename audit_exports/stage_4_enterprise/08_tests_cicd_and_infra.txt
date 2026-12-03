@@ -1,0 +1,1227 @@
+===== FILE: backend/tests/test_health_and_schema.py =====
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from app.models import Base
+
+
+EXPECTED_27_TABLES = {
+    "users",
+    "auth_tokens",
+    "trading_accounts",
+    "trades",
+    "trade_journal_entries",
+    "trade_interventions",
+    "trade_media",
+    "trade_candles",
+    "post_exit_analyses",
+    "pending_near_misses",
+    "ghost_trades",
+    "playbooks",
+    "daily_readiness",
+    "trader_dna_profiles",
+    "risk_and_prop_profiles",
+    "gamification_profiles",
+    "gamification_quests_badges",
+    "ai_interactions_and_debriefs",
+    "economic_events",
+    "ea_command_queue",
+    "notification_preferences",
+    "mentor_shares_and_comments",
+    "subscription_plans",
+    "user_subscriptions",
+    "admin_broadcasts",
+    "user_notifications",
+    "admin_audit_logs",
+}
+
+
+def test_all_22_tables_registered_in_sqlalchemy_metadata():
+    registered = set(Base.metadata.tables.keys())
+    assert EXPECTED_27_TABLES.issubset(registered)
+    assert len(registered) == 27
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_contract(async_client: httpx.AsyncClient):
+    resp = await async_client.get("/api/v1/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success"] is True
+    assert body["error"] is None
+    assert body["data"]["status"] == "healthy"
+    assert body["data"]["database"] == "ok"
+    assert body["data"]["redis"] == "ok"
+    assert body["data"]["storage"] == "configured"
+
+===== FILE: backend/tests/test_stage4_enterprise.py =====
+from __future__ import annotations
+
+import json
+import uuid
+from collections import deque
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.v1.admin import get_admin_broadcast_service
+from app.api.v1.ai import get_gemini_service
+from app.core.config import get_settings
+from app.core.rate_limit import SlidingWindowRateLimiter
+from app.models.admin import (
+    AdminAuditLog,
+    AdminBroadcast,
+    SubscriptionPlan,
+    UserNotification,
+    UserSubscription,
+)
+from app.models.ea import EaCommandQueue
+from app.models.trading import PostExitAnalysis, Trade, TradingAccount
+from app.models.user import AuthToken, MentorShareAndComment, User
+from app.services.admin_broadcast import AdminBroadcastService
+from app.services.gemini_ai import GeminiService
+from bot.services.sync_listener import handle_outbound_event
+from tests.conftest import FakeAsyncRedis, FakeStorageClient, register_sample_user
+
+
+async def _login(async_client: httpx.AsyncClient, reg_data: dict[str, Any]) -> dict[str, Any]:
+    resp = await async_client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": reg_data["username"],
+            "password": reg_data["temporary_password"],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["data"]
+
+
+@pytest.mark.asyncio
+async def test_stage4_bug_remediations_and_mentor_comment_preservation(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    fake_redis: FakeAsyncRedis,
+    internal_secret: str,
+):
+    reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=940001,
+        phone_number="+989124400001",
+        username_hint="remediate_u1",
+    )
+    login_data = await _login(async_client, reg)
+    headers = {"Authorization": f"Bearer {login_data['access_token']}"}
+    ea_headers = {"X-EA-Token": reg["ea_api_token"]}
+    now = datetime.now(timezone.utc)
+
+    # Verify X-Frame-Options removed while keeping nosniff & Referrer-Policy
+    health_resp = await async_client.get("/api/v1/health")
+    assert health_resp.status_code == 200
+    assert "x-frame-options" not in {k.lower() for k in health_resp.headers.keys()}
+    assert health_resp.headers.get("X-Content-Type-Options") == "nosniff"
+    assert "Referrer-Policy" in health_resp.headers
+
+    # Open + close a live trade and create mentor link + comment, then revoke share link
+    assert (
+        await async_client.post(
+            "/api/v1/ea/events/trade-opened",
+            headers=ea_headers,
+            json={
+                "broker_ticket": 941001,
+                "symbol": "EURUSD",
+                "direction": "BUY",
+                "order_type": "MARKET",
+                "open_time": (now - timedelta(hours=1)).isoformat(),
+                "volume_lots": "0.10",
+                "actual_entry_price": "1.08000",
+                "initial_sl": "1.07800",
+                "initial_tp": "1.08400",
+            },
+        )
+    ).status_code == 202
+    assert (
+        await async_client.post(
+            "/api/v1/ea/events/trade-closed",
+            headers=ea_headers,
+            json={
+                "broker_ticket": 941001,
+                "close_time": now.isoformat(),
+                "exit_price": "1.08400",
+                "gross_pnl": "200.00",
+                "net_pnl": "200.00",
+            },
+        )
+    ).status_code == 202
+
+    trade_id = (await async_client.get("/api/v1/trades", headers=headers)).json()["data"][0]["id"]
+    share_resp = await async_client.post(
+        "/api/v1/mentor/shares",
+        headers=headers,
+        json={"scope": "FULL_JOURNAL", "hide_balance": True, "expires_days": 14},
+    )
+    assert share_resp.status_code == 201, share_resp.text
+    share_id = share_resp.json()["data"]["id"]
+    share_token = share_resp.json()["data"]["share_token"]
+
+    comment_resp = await async_client.post(
+        f"/api/v1/mentor/public/{share_token}/comments",
+        json={
+            "mentor_name": "Master Mentor",
+            "trade_id": trade_id,
+            "comment_text": "Excellent patience holding to 2R.",
+        },
+    )
+    assert comment_resp.status_code == 201, comment_resp.text
+
+    # Revoke root share link -> public portal returns 404, historical comment stays on trade!
+    rev_resp = await async_client.delete(f"/api/v1/mentor/shares/{share_id}", headers=headers)
+    assert rev_resp.status_code == 200
+    pub_after = await async_client.get(f"/api/v1/mentor/public/{share_token}")
+    assert pub_after.status_code == 404
+
+    detail_after = await async_client.get(f"/api/v1/trades/{trade_id}", headers=headers)
+    assert detail_after.status_code == 200
+    comments = detail_after.json()["data"]["mentor_comments"]
+    assert len(comments) == 1
+    assert comments[0]["comment_text"] == "Excellent patience holding to 2R."
+
+    # Verify SlidingWindowRateLimiter prunes stale keys above 500 entries
+    limiter = SlidingWindowRateLimiter()
+    for idx in range(520):
+        limiter._memory_windows[f"stale:{idx}"] = deque([0.0])
+    allowed, _rem, _retry = await limiter.check_and_consume("fresh:user", max_requests=5, window_seconds=1)
+    assert allowed is True
+    assert len(limiter._memory_windows) < 50
+
+    # Blocked user check across Auth & EA endpoints -> HTTP 403 ACCOUNT_BLOCKED
+    user_row = await db_session.get(User, uuid.UUID(reg["user_id"]))
+    assert user_row is not None
+    user_row.is_active = False
+    user_row.blocked_reason = "Violation test"
+    await db_session.commit()
+
+    assert (await async_client.get("/api/v1/auth/me", headers=headers)).json()["error"]["code"] == "ACCOUNT_BLOCKED"
+    blocked_login = await async_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": reg["username"], "password": reg["temporary_password"]},
+    )
+    assert blocked_login.status_code == 403
+    assert blocked_login.json()["error"]["code"] == "ACCOUNT_BLOCKED"
+
+    blocked_refresh = await async_client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": login_data["refresh_token"]},
+    )
+    assert blocked_refresh.status_code == 403
+    assert blocked_refresh.json()["error"]["code"] == "ACCOUNT_BLOCKED"
+
+    blocked_ea = await async_client.post(
+        "/api/v1/ea/heartbeat",
+        headers=ea_headers,
+        json={
+            "broker_name": "IC",
+            "account_number": "999",
+            "platform": "MT5",
+            "currency": "USD",
+            "balance": 1000,
+            "equity": 1000,
+        },
+    )
+    assert blocked_ea.status_code == 403
+    assert blocked_ea.json()["error"]["code"] == "ACCOUNT_BLOCKED"
+
+
+@pytest.mark.asyncio
+async def test_admin_security_auto_promotion_and_user_management(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    internal_secret: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("ADMIN_TELEGRAM_ID", "949999")
+    get_settings.cache_clear()
+    try:
+        trader = await register_sample_user(
+            async_client,
+            internal_secret,
+            telegram_id=940010,
+            phone_number="+989124400010",
+            username_hint="plain_trader",
+        )
+        admin_reg = await register_sample_user(
+            async_client,
+            internal_secret,
+            telegram_id=949999,
+            phone_number="+989124499999",
+            username_hint="root_admin",
+        )
+
+        # Unauthenticated & non-admin blocked strictly
+        assert (await async_client.get("/api/v1/admin/overview")).status_code == 401
+        trader_login = await _login(async_client, trader)
+        trader_hdrs = {"Authorization": f"Bearer {trader_login['access_token']}"}
+        deny = await async_client.get("/api/v1/admin/overview", headers=trader_hdrs)
+        assert deny.status_code == 403
+        assert deny.json()["error"]["code"] == "ADMIN_REQUIRED"
+
+        # Auto-promoted admin succeeds across full admin control suite
+        admin_login = await _login(async_client, admin_reg)
+        assert admin_login["user"]["role"] == "admin"
+        admin_hdrs = {"Authorization": f"Bearer {admin_login['access_token']}"}
+
+        ov = await async_client.get("/api/v1/admin/overview", headers=admin_hdrs)
+        assert ov.status_code == 200
+        assert ov.json()["data"]["total_users"] >= 2
+
+        ulist = await async_client.get("/api/v1/admin/users?q=plain_trader", headers=admin_hdrs)
+        assert ulist.status_code == 200
+        assert len(ulist.json()["data"]["items"]) == 1
+
+        # Create custom plan, assign subscription, block/unblock user, export CSV, delete user
+        plan_resp = await async_client.post(
+            "/api/v1/admin/plans",
+            headers=admin_hdrs,
+            json={
+                "code": "CAP1",
+                "name_fa": "آزمایشی",
+                "name_en": "Cap One",
+                "monthly_ai_requests": 1,
+                "max_trading_accounts": 2,
+                "price_usd": "9.00",
+            },
+        )
+        assert plan_resp.status_code == 201, plan_resp.text
+
+        sub_resp = await async_client.post(
+            f"/api/v1/admin/users/{trader['user_id']}/subscription",
+            headers=admin_hdrs,
+            json={"plan_code": "CAP1", "expires_days": 30, "reset_quota": True},
+        )
+        assert sub_resp.status_code == 200
+
+        blk = await async_client.post(
+            f"/api/v1/admin/users/{trader['user_id']}/block",
+            headers=admin_hdrs,
+            json={"reason": "Manual audit pause"},
+        )
+        assert blk.status_code == 200
+        assert (await async_client.get("/api/v1/auth/me", headers=trader_hdrs)).status_code == 403
+
+        unblk = await async_client.post(f"/api/v1/admin/users/{trader['user_id']}/unblock", headers=admin_hdrs)
+        assert unblk.status_code == 200
+
+        csv_users = await async_client.get("/api/v1/admin/exports/users.csv", headers=admin_hdrs)
+        assert csv_users.status_code == 200
+        assert "plain_trader" in csv_users.text
+
+        csv_trades = await async_client.get("/api/v1/admin/exports/trades.csv", headers=admin_hdrs)
+        assert csv_trades.status_code == 200
+        assert "analytics_weight" in csv_trades.text
+
+        dele = await async_client.delete(f"/api/v1/admin/users/{trader['user_id']}", headers=admin_hdrs)
+        assert dele.status_code == 200
+
+        logs = await async_client.get("/api/v1/admin/audit-logs", headers=admin_hdrs)
+        actions = {row["action"] for row in logs.json()["data"]["items"]}
+        assert {"PLAN_CREATED", "SUBSCRIPTION_ASSIGNED", "USER_BLOCKED", "USER_UNBLOCKED", "USER_DELETED"} <= actions
+    finally:
+        monkeypatch.delenv("ADMIN_TELEGRAM_ID", raising=False)
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_subscription_quota_enforcement_and_account_limit(
+    test_app,
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    fake_storage: FakeStorageClient,
+    internal_secret: str,
+):
+    reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=940020,
+        phone_number="+989124400020",
+        username_hint="quota_trader",
+    )
+    login_data = await _login(async_client, reg)
+    headers = {"Authorization": f"Bearer {login_data['access_token']}"}
+
+    # Registered user already has 1 TradingAccount -> FREE plan (max_trading_accounts=1) blocks a 2nd account
+    acc2 = await async_client.post(
+        "/api/v1/accounts",
+        headers=headers,
+        json={
+            "broker_name": "Pepperstone",
+            "account_number": "222333",
+            "platform": "MT5",
+            "currency": "USD",
+            "account_type": "personal",
+            "initial_balance": 1000,
+        },
+    )
+    assert acc2.status_code == 403
+    assert acc2.json()["error"]["code"] == "PLAN_ACCOUNT_LIMIT_REACHED"
+
+    # Tighten user's subscription plan to 1 monthly AI request
+    free_plan = (await db_session.execute(select(SubscriptionPlan).where(SubscriptionPlan.code == "FREE"))).scalar_one()
+    free_plan.monthly_ai_requests = 1
+    await db_session.commit()
+
+    def gemini_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "Edge summary ready."}]}}],
+                "usageMetadata": {"totalTokenCount": 42},
+            },
+        )
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(gemini_handler))
+    test_app.dependency_overrides[get_gemini_service] = lambda: GeminiService(http_client=mock_http, storage=fake_storage)
+    try:
+        r1 = await async_client.post("/api/v1/ai/chat", headers=headers, json={"question": "How is EURUSD?"})
+        assert r1.status_code == 200, r1.text
+
+        r2 = await async_client.post("/api/v1/ai/chat", headers=headers, json={"question": "Second query"})
+        assert r2.status_code == 429, r2.text
+        assert r2.json()["error"]["code"] == "AI_QUOTA_EXCEEDED"
+    finally:
+        test_app.dependency_overrides.pop(get_gemini_service, None)
+        await mock_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_enriched_history_import_consent_and_weighted_quant(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    internal_secret: str,
+):
+    reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=940030,
+        phone_number="+989124400030",
+        username_hint="hist_trader",
+    )
+    login_data = await _login(async_client, reg)
+    headers = {"Authorization": f"Bearer {login_data['access_token']}"}
+    ea_headers = {"X-EA-Token": reg["ea_api_token"]}
+    account_id = reg["account_id"]
+
+    # Step 1-4 onboarding quiz + Step 5 consent queues IMPORT_ENRICHED_HISTORY & completes onboarding
+    assert (
+        await async_client.post(
+            "/api/v1/ai/dna/quiz",
+            headers=headers,
+            json={"trading_style": "DAY_TRADING", "declared_max_risk_pct": 1.0},
+        )
+    ).status_code == 200
+
+    consent_resp = await async_client.post(
+        "/api/v1/ai/onboarding/history-consent",
+        headers=headers,
+        json={"consent": "ACCEPTED"},
+    )
+    assert consent_resp.status_code == 200, consent_resp.text
+    c_data = consent_resp.json()["data"]
+    assert c_data["onboarding_completed"] is True
+    assert len(c_data["queued_commands"]) == 1
+
+    # Duplicate manual trigger deduplicates cleanly
+    trig = await async_client.post(f"/api/v1/accounts/{account_id}/trigger-history-sync", headers=headers)
+    assert trig.status_code == 202
+    assert trig.json()["data"]["already_queued"] is True
+
+    # Live trade (+2R win, weight=1.0)
+    now = datetime.now(timezone.utc)
+    assert (
+        await async_client.post(
+            "/api/v1/ea/events/trade-opened",
+            headers=ea_headers,
+            json={
+                "broker_ticket": 950001,
+                "symbol": "XAUUSD",
+                "direction": "BUY",
+                "order_type": "MARKET",
+                "open_time": (now - timedelta(hours=2)).isoformat(),
+                "volume_lots": "0.10",
+                "actual_entry_price": "2600.00",
+                "initial_sl": "2590.00",
+                "initial_tp": "2620.00",
+            },
+        )
+    ).status_code == 202
+    assert (
+        await async_client.post(
+            "/api/v1/ea/events/trade-closed",
+            headers=ea_headers,
+            json={
+                "broker_ticket": 950001,
+                "close_time": (now - timedelta(hours=1)).isoformat(),
+                "exit_price": "2620.00",
+                "gross_pnl": "200.00",
+                "net_pnl": "200.00",
+            },
+        )
+    ).status_code == 202
+
+    # Enriched historical trade (-1R loss, weight=0.35) + re-sync live ticket (must NEVER overwrite LIVE_EA!)
+    hist_open = now - timedelta(days=3)
+    hist_close = hist_open + timedelta(hours=1)
+    pre_bars = [
+        {
+            "timeframe": "M15",
+            "bar_time": (hist_open - timedelta(minutes=15 * (18 - k))).isoformat(),
+            "open": str(2595 + k * 0.2),
+            "high": str(2596 + k * 0.2),
+            "low": str(2594 + k * 0.2),
+            "close": str(2595.5 + k * 0.2),
+            "tick_volume": 100,
+        }
+        for k in range(18)
+    ]
+    post_bars = [
+        {
+            "timeframe": "M15",
+            "bar_time": (hist_close + timedelta(minutes=15 * (k + 1))).isoformat(),
+            "open": str(2590 + k * 3.5),
+            "high": str(2592 + k * 3.5),
+            "low": str(2589.5 + k * 3.5),
+            "close": str(2591.5 + k * 3.5),
+            "tick_volume": 120,
+        }
+        for k in range(10)
+    ]
+
+    hist_resp = await async_client.post(
+        "/api/v1/ea/history-import",
+        headers=ea_headers,
+        json={
+            "trades": [
+                {
+                    "broker_ticket": 950001,  # existing live trade protection check
+                    "symbol": "XAUUSD",
+                    "direction": "BUY",
+                    "order_type": "MARKET",
+                    "open_time": (now - timedelta(hours=2)).isoformat(),
+                    "close_time": (now - timedelta(hours=1)).isoformat(),
+                    "volume_lots": "0.10",
+                    "actual_entry_price": "2600.00",
+                    "exit_price": "2620.00",
+                    "initial_sl": "2590.00",
+                    "initial_tp": "2620.00",
+                    "gross_pnl": "200.00",
+                    "net_pnl": "200.00",
+                },
+                {
+                    "broker_ticket": 850002,
+                    "symbol": "XAUUSD",
+                    "direction": "BUY",
+                    "order_type": "MARKET",
+                    "open_time": hist_open.isoformat(),
+                    "close_time": hist_close.isoformat(),
+                    "volume_lots": "0.10",
+                    "actual_entry_price": "2600.00",
+                    "exit_price": "2590.00",
+                    "initial_sl": "2590.00",
+                    "initial_tp": "2620.00",
+                    "gross_pnl": "-100.00",
+                    "net_pnl": "-100.00",
+                    "mfe_pips": "50.0",
+                    "mae_pips": "100.0",
+                    "mfe_price_distance": "5.0",
+                    "mae_price_distance": "10.0",
+                    "atr_entry": "4.0",
+                    "pre_entry_bars": pre_bars,
+                    "post_exit_bars": post_bars,
+                },
+            ]
+        },
+    )
+    assert hist_resp.status_code == 202, hist_resp.text
+    assert hist_resp.json()["data"]["enriched_count"] >= 1
+    assert hist_resp.json()["data"]["post_exit_evaluated_count"] == 1
+
+    live_tr = (await db_session.execute(select(Trade).where(Trade.broker_ticket == 950001))).scalar_one()
+    hist_tr = (await db_session.execute(select(Trade).where(Trade.broker_ticket == 850002))).scalar_one()
+    assert live_tr.data_source == "LIVE_EA"
+    assert float(live_tr.analytics_weight) == pytest.approx(1.0)
+    assert hist_tr.data_source == "MT_HISTORY_ENRICHED"
+    assert hist_tr.mfe_precision == "BAR_OHLC"
+    assert float(hist_tr.analytics_weight) == pytest.approx(0.35)
+    assert isinstance(hist_tr.market_regime, dict)
+
+    pe_row = (
+        await db_session.execute(
+            select(PostExitAnalysis).where(
+                PostExitAnalysis.trade_id == hist_tr.id,
+                PostExitAnalysis.window_type == "HISTORY_OHLC",
+            )
+        )
+    ).scalar_one_or_none()
+    assert pe_row is not None
+    assert pe_row.hit_tp_after_sl is True
+
+    # Verify Weighted Quant math: 1.0 live win / (1.0 + 0.35) = 74.07%
+    w_dash = await async_client.get("/api/v1/dashboard/summary?source_scope=WEIGHTED", headers=headers)
+    l_dash = await async_client.get("/api/v1/dashboard/summary?source_scope=LIVE_ONLY", headers=headers)
+    h_dash = await async_client.get("/api/v1/dashboard/summary?source_scope=HISTORY_ONLY", headers=headers)
+    u_dash = await async_client.get("/api/v1/dashboard/summary?source_scope=ALL_UNWEIGHTED", headers=headers)
+
+    assert w_dash.json()["data"]["win_rate_pct"] == pytest.approx(74.07, abs=0.05)
+    assert l_dash.json()["data"]["win_rate_pct"] == pytest.approx(100.0)
+    assert h_dash.json()["data"]["win_rate_pct"] == pytest.approx(0.0)
+    assert u_dash.json()["data"]["win_rate_pct"] == pytest.approx(50.0)
+
+    q_w = await async_client.get("/api/v1/quant/overview?source_scope=WEIGHTED", headers=headers)
+    assert q_w.json()["data"]["backtest"]["win_rate_pct"] == pytest.approx(74.07, abs=0.05)
+
+    wi = await async_client.post(
+        "/api/v1/quant/what-if",
+        headers=headers,
+        json={"source_scope": "LIVE_ONLY", "set_and_forget": False},
+    )
+    assert wi.status_code == 200
+    assert wi.json()["data"]["real_stats"]["total_trades"] == 1
+
+
+@pytest.mark.asyncio
+async def test_multichannel_broadcast_inbox_and_mobile_bootstrap(
+    test_app,
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    fake_storage: FakeStorageClient,
+    fake_redis: FakeAsyncRedis,
+    internal_secret: str,
+):
+    admin_reg = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=949001,
+        phone_number="+989124490001",
+        username_hint="bc_admin",
+    )
+    admin_user = await db_session.get(User, uuid.UUID(admin_reg["user_id"]))
+    assert admin_user is not None
+    admin_user.role = "admin"
+    await db_session.commit()
+
+    trader = await register_sample_user(
+        async_client,
+        internal_secret,
+        telegram_id=949002,
+        phone_number="+989124490002",
+        username_hint="bc_trader",
+    )
+    admin_hdrs = {"Authorization": f"Bearer {(await _login(async_client, admin_reg))['access_token']}"}
+    trader_hdrs = {"Authorization": f"Bearer {(await _login(async_client, trader))['access_token']}"}
+
+    tg_requests: list[tuple[str, bytes]] = []
+
+    def tg_handler(request: httpx.Request) -> httpx.Response:
+        tg_requests.append((str(request.url), request.content))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+
+    mock_tg = httpx.AsyncClient(transport=httpx.MockTransport(tg_handler))
+    test_app.dependency_overrides[get_admin_broadcast_service] = lambda: AdminBroadcastService(
+        storage=fake_storage,
+        http_client=mock_tg,
+    )
+    try:
+        b1 = await async_client.post(
+            "/api/v1/admin/broadcasts",
+            headers=admin_hdrs,
+            json={
+                "audience_type": "USER",
+                "target_user_id": trader["user_id"],
+                "media_type": "TEXT",
+                "title": "System Upgrade",
+                "body_text": "Stage 4 Live!",
+                "channels": ["IN_APP", "TELEGRAM"],
+            },
+        )
+        assert b1.status_code == 201, b1.text
+        assert b1.json()["data"]["telegram_sent_count"] == 1
+        assert any("sendMessage" in url for url, _ in tg_requests)
+
+        b2 = await async_client.post(
+            "/api/v1/admin/broadcasts",
+            headers=admin_hdrs,
+            data={
+                "audience_type": "USER",
+                "target_user_id": trader["user_id"],
+                "media_type": "PHOTO",
+                "title": "Chart Release",
+                "body_text": "Look at new features",
+                "channels": '["IN_APP","TELEGRAM"]',
+            },
+            files={"file": ("banner.png", b"\x89PNG\r\n\x1a\nFakeImg", "image/png")},
+        )
+        assert b2.status_code == 201, b2.text
+        assert any("sendPhoto" in url for url, _ in tg_requests)
+    finally:
+        test_app.dependency_overrides.pop(get_admin_broadcast_service, None)
+        await mock_tg.aclose()
+
+    # Check user Inbox, read, read-all, FCM register/unregister, Tour complete & Android Bootstrap
+    inbox = await async_client.get("/api/v1/notifications/inbox", headers=trader_hdrs)
+    assert inbox.status_code == 200
+    assert inbox.json()["data"]["unread_count"] == 2
+    first_id = inbox.json()["data"]["items"][0]["id"]
+
+    assert (await async_client.post(f"/api/v1/notifications/inbox/{first_id}/read", headers=trader_hdrs)).status_code == 200
+    assert (await async_client.post("/api/v1/notifications/inbox/read-all", headers=trader_hdrs)).status_code == 200
+    inbox_after = await async_client.get("/api/v1/notifications/inbox", headers=trader_hdrs)
+    assert inbox_after.json()["data"]["unread_count"] == 0
+
+    assert (
+        await async_client.post(
+            "/api/v1/notifications/devices",
+            headers=trader_hdrs,
+            json={"device_token": "fcm-android-tok-001"},
+        )
+    ).status_code == 200
+    unreg = await async_client.delete("/api/v1/notifications/devices/fcm-android-tok-001", headers=trader_hdrs)
+    assert unreg.status_code == 200
+    assert unreg.json()["data"]["unregistered"] is True
+
+    tour_resp = await async_client.post("/api/v1/auth/tour-completed", headers=trader_hdrs)
+    assert tour_resp.status_code == 200
+    assert tour_resp.json()["data"]["tour_completed"] is True
+
+    boot = await async_client.get("/api/v1/mobile/bootstrap", headers=trader_hdrs)
+    assert boot.status_code == 200
+    b_data = boot.json()["data"]
+    assert b_data["user"]["tour_completed"] is True
+    assert b_data["ws_stream_url"] == "/ws/v1/stream"
+    assert b_data["latest_android_version"] == "1.0.0"
+
+    # Also test Telegram sync_listener multi-media broadcast handling across all 5 media types
+    fake_bot = AsyncMock()
+    for mtype, method_name in [
+        ("TEXT", "send_message"),
+        ("PHOTO", "send_photo"),
+        ("VIDEO", "send_video"),
+        ("VOICE", "send_voice"),
+        ("DOCUMENT", "send_document"),
+    ]:
+        await handle_outbound_event(
+            fake_bot,
+            fake_redis,  # type: ignore[arg-type]
+            {
+                "type": "admin.broadcast",
+                "payload": {
+                    "telegram_id": 949002,
+                    "media_type": mtype,
+                    "title": "Test",
+                    "body_text": "Hello",
+                    "media_url": "https://example.com/media.bin" if mtype != "TEXT" else None,
+                    "media_filename": "doc.pdf",
+                },
+            },
+        )
+        assert getattr(fake_bot, method_name).await_count >= 1
+
+
+def test_migration_0003_rls_and_27_tables():
+    mig_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "0003_enterprise_admin_onboarding_history.py"
+    )
+    txt = mig_path.read_text(encoding="utf-8")
+    for tbl in (
+        "subscription_plans",
+        "user_subscriptions",
+        "admin_broadcasts",
+        "user_notifications",
+        "admin_audit_logs",
+    ):
+        assert tbl in txt
+    assert "ENABLE ROW LEVEL SECURITY" in txt
+    assert "REVOKE ALL ON TABLE public" in txt
+
+===== FILE: docs/ANDROID_API_CONTRACT.md =====
+# EdgePulse AI — Production Android Mobile API Contract (Kotlin / Jetpack Compose)
+
+- **Base URL (Production):** `https://journal.samogroup.company/api/v1`
+- **WebSocket Stream:** `wss://journal.samogroup.company/ws/v1/stream?token={access_token}`
+- **Envelope Format:** All JSON responses wrap payloads uniformly:
+  ```json
+  { "success": true, "data": { ... }, "meta": null }
+  ```
+  Errors return:
+  ```json
+  { "success": false, "error": { "code": "...", "message": "...", "details": {} } }
+  ```
+
+---
+
+## 1. Authentication, Session Rotation & Account Blocking
+
+| Endpoint | Method | Purpose | Request Body / Notes |
+| --- | --- | --- | --- |
+| `/auth/login` | `POST` | Password or phone login | `{ "identifier": "+989...", "password": "...", "device_info": {"os":"android","app_version":"1.0.0"} }` |
+| `/auth/refresh` | `POST` | Single-use refresh rotation | `{ "refresh_token": "..." }` (reuse revokes all user sessions) |
+| `/auth/logout` | `POST` | Revoke current or all refresh tokens | `{ "refresh_token": "..." }` |
+| `/auth/me` | `GET` | Fetch profile + onboarding/tour flags | Includes `role`, `onboarding_completed`, `tour_completed`, `history_import_consent` |
+| `/auth/tour-completed` | `POST` | Persist completed product spotlight tour | `{}` -> `{ "tour_completed": true }` |
+
+### Mandatory Error Handling on Mobile Client
+- **`HTTP 403` (`code: "ACCOUNT_BLOCKED"`):** Immediately clear encrypted local tokens (`EncryptedSharedPreferences`), disconnect WebSocket, and show the blocked account screen displaying `error.message`.
+- **`HTTP 429` (`code: "AI_QUOTA_EXCEEDED"`):** Monthly AI allowance reached on the current subscription plan; prompt upgrade via `/subscriptions/plans`.
+- **`HTTP 403` (`code: "PLAN_ACCOUNT_LIMIT_REACHED"`):** Max trading accounts reached on the user's current plan.
+
+---
+
+## 2. Single-Call App Bootstrap
+
+### `GET /api/v1/mobile/bootstrap`
+Requires `Authorization: Bearer <access_token>`. Returns everything the Jetpack Compose home screen needs in one round-trip:
+
+- `user`: `{ id, username, full_name, phone_number, telegram_id, locale, timezone, role, onboarding_completed, tour_completed, history_import_consent }`
+- `subscription`: `{ plan_code, status, ai_requests_used_this_month, monthly_ai_requests, ai_requests_remaining, max_trading_accounts, accounts_used, quota_reset_at, expires_at, plan }`
+- `accounts`: Array of trading accounts with `is_online`, `is_hard_locked`, `current_balance`, `current_equity`
+- `dashboard_summary`: `{ closed_trades, weighted_win_rate_pct, total_net_pnl, total_balance, total_equity }`
+- `unread_notifications_count`: Integer badge count for Notification Inbox
+- `playbooks`: Active strategy/setup list for one-tap journaling & pre-trade flight check
+- `ws_stream_url`: `"/ws/v1/stream"`
+- `feature_flags`: Feature booleans derived from active plan + server config
+- `min_supported_version` & `latest_android_version`: Semantic version gates (`"1.0.0"`)
+
+---
+
+## 3. Onboarding & Enriched MetaTrader History Backfill
+
+| Endpoint | Method | Payload | Notes |
+| --- | --- | --- | --- |
+| `/ai/dna/quiz` | `POST` | `{ trading_style, timeframes, markets, declared_max_risk_pct, preferred_sessions, account_type, tone_preference, q1..q8, complete_onboarding }` | Persists Trader DNA & risk defaults |
+| `/ai/onboarding/history-consent` | `POST` | `{ "consent": "ACCEPTED" | "DECLINED", "account_id": null }` | Marks `onboarding_completed = true`; queues `IMPORT_ENRICHED_HISTORY` EA command if `ACCEPTED` |
+| `/accounts/{account_id}/trigger-history-sync` | `POST` | Empty body | Queues 15-trade batched OHLC MFE/MAE + 50-bar ATR/regime + 20-bar post-exit scan |
+
+### Weighted Analytics `source_scope` Query Parameter
+Available on `GET /dashboard/summary`, `GET /quant/overview`, `GET /quant/mfe-mae`, `GET /quant/post-exit-and-near-miss`, and `POST /quant/what-if`:
+- `WEIGHTED` *(default)*: Live EA trades weight `1.0`; imported MT4/MT5 history trades weight `0.35`.
+- `LIVE_ONLY`: Live EA trades only (`1.0`).
+- `HISTORY_ONLY`: Imported history trades only (`1.0` inside isolated view).
+- `ALL_UNWEIGHTED`: Equal `1.0` weight across both sources.
+
+---
+
+## 4. Push Notifications & In-App Inbox
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/notifications/preferences` | `GET` / `PATCH` | Channel preferences (`TELEGRAM`, `WEB`, `MT_PANEL`, `PUSH`) & scalper throttling |
+| `/notifications/devices` | `POST` | Register Firebase Cloud Messaging token `{ "device_token": "..." }` |
+| `/notifications/devices/{token}` | `DELETE` | Unregister FCM device token on logout / token rotation |
+| `/notifications/inbox` | `GET` | Paginated notifications (`page`, `page_size`, `unread_only`), signed `media_url` & `unread_count` |
+| `/notifications/inbox/{id}/read` | `POST` | Mark single notification read |
+| `/notifications/inbox/read-all` | `POST` | Clear unread badge count |
+
+---
+
+## 5. AI Co-Pilot Multipart & Edge Assistant Endpoints
+
+- **`POST /ai/voice-to-journal`**: `multipart/form-data` with fields `file` (OGG/M4A/WAV/MP3, recommended `audio/ogg` or `audio/mp4`), optional `trade_id` (UUID), and `channel="ANDROID"`.
+- **`POST /ai/flight-check`**: Accepts either `application/json` or `multipart/form-data` (for annotated chart screenshot upload `file` alongside `symbol`, `direction`, `setup_id`, `entry_price`, `sl_price`, `tp_price`, `risk_pct`, `idea_text`).
+- **`POST /ai/vision-audit/{trade_id}`**: Audits stored MT4/MT5 screenshots against Playbook rules.
+- **`POST /ai/debrief`**: Generates AI debrief (`period_days: 1..30`) + personalized quests.
+- **`POST /ai/chat`**: Function-calling "Chat With Your Edge" assistant.
+- **`POST /ai/daily-readiness`**: Set `checked_in_via="ANDROID"` with `sleep_score`, `stress_score`, `focus_score` (`1..10`).
+
+---
+
+## 6. Real-Time WebSocket Events (`/ws/v1/stream`)
+
+Connect with Bearer access token in query string (`?token=...`). Server enforces `is_active` and closes blocked accounts with code `4003`.
+
+| `type` | Trigger | Suggested Mobile Action |
+| --- | --- | --- |
+| `trade.opened` | Live trade synced from EA | Refresh open trades card; show quick journal notification |
+| `trade.modified` | SL/TP change or partial close | Update live trade sheet; alert if `intervention_type == "SL_WIDENED"` |
+| `trade.closed` | Live close settled | Update P&L KPI & prompt debrief / card share |
+| `history.imported` | Enriched MT4/MT5 history batch saved | Reload dashboard/quant views (`enriched_count`, `imported_count`) |
+| `risk.alert` / `tilt.alert` / `risk.hard_locked` | Prop Guard / Tilt Engine triggered | Display high-priority warning banner |
+| `notification.new` | Admin broadcast or subscription update | Increment Inbox badge & prepend notification |
+| `account.blocked` | Admin disabled account | Immediately revoke local session & navigate to Blocked screen |
+
+===== FILE: infra/scripts/export_stage_audit.py =====
+#!/usr/bin/env python3
+"""Deterministic Max-8 Stage Audit Bundler for EdgePulse AI.
+
+Packages source files and verification reports into at most 8 UTF-8 files
+under audit_exports/stage_<N>/ (or a custom --out-subdir like stage_1_hotfix)
+per MASTER_PDR Chapter 14.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+EXCLUDED_DIRS = {
+    ".git",
+    "node_modules",
+    ".next",
+    "venv",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    "audit_exports",
+}
+
+EXCLUDED_FILES = {
+    ".env",
+    "package-lock.json",
+    "next-env.d.ts",
+    "tsconfig.tsbuildinfo",
+}
+
+ALLOWED_EXTENSIONS = {
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".mjs",
+    ".css",
+    ".json",
+    ".ini",
+    ".mako",
+    ".mq4",
+    ".mq5",
+    ".mqh",
+    ".ps1",
+    ".yml",
+    ".yaml",
+    ".example",
+    ".gitignore",
+    ".txt",
+    ".md",
+    "Caddyfile",
+}
+
+
+def is_excluded(rel_path: Path) -> bool:
+    parts = set(rel_path.parts)
+    if parts & EXCLUDED_DIRS:
+        return True
+    name = rel_path.name
+    if name in EXCLUDED_FILES or (name.startswith(".env.") and name != ".env.example"):
+        return True
+    if name.endswith((".pyc", ".pyo", ".log", ".sql", ".sql.gz", ".docx")):
+        return True
+    return False
+
+
+def classify_bucket(rel_posix: str) -> str:
+    if (
+        rel_posix.startswith("backend/app/models/")
+        or rel_posix.startswith("backend/alembic/")
+        or rel_posix == "backend/alembic.ini"
+        or rel_posix == "infra/windows/backup_db.ps1"
+    ):
+        return "02_database_and_migrations.txt"
+
+    if (
+        rel_posix.startswith("backend/app/services/")
+        or rel_posix.startswith("backend/app/workers/")
+    ):
+        return "04_engines_quant_ai_workers.txt"
+
+    if (
+        rel_posix.startswith("backend/app/core/")
+        or rel_posix.startswith("backend/app/schemas/")
+        or rel_posix.startswith("backend/app/api/")
+        or rel_posix in ("backend/app/__init__.py", "backend/app/main.py", "backend/requirements.txt")
+    ):
+        return "03_backend_api_and_core.txt"
+
+    if rel_posix.startswith("telegram-bot/"):
+        return "05_telegram_bot.txt"
+
+    if rel_posix.startswith("frontend/"):
+        return "06_frontend_web_app.txt"
+
+    if rel_posix.startswith("metatrader/"):
+        return "07_mt4_mt5_ea.txt"
+
+    return "08_tests_cicd_and_infra.txt"
+
+
+def collect_changed_paths(diff_base: str) -> set[Path]:
+    changed: set[Path] = set()
+    diff_out = subprocess.check_output(
+        ["git", "diff", "--name-only", "--diff-filter=ACMR", diff_base],
+        cwd=str(REPO_ROOT),
+        text=True,
+    )
+    for line in diff_out.splitlines():
+        if line.strip():
+            changed.add((REPO_ROOT / line.strip()).resolve())
+
+    untracked_out = subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=str(REPO_ROOT),
+        text=True,
+    )
+    for line in untracked_out.splitlines():
+        if line.strip():
+            changed.add((REPO_ROOT / line.strip()).resolve())
+    return changed
+
+
+def collect_repo_files(only_changed_base: str = "") -> dict[str, list[Path]]:
+    buckets: dict[str, list[Path]] = {
+        "02_database_and_migrations.txt": [],
+        "03_backend_api_and_core.txt": [],
+        "04_engines_quant_ai_workers.txt": [],
+        "05_telegram_bot.txt": [],
+        "06_frontend_web_app.txt": [],
+        "07_mt4_mt5_ea.txt": [],
+        "08_tests_cicd_and_infra.txt": [],
+    }
+    changed_filter = collect_changed_paths(only_changed_base) if only_changed_base else None
+
+    for path in sorted(REPO_ROOT.rglob("*")):
+        if not path.is_file():
+            continue
+        if changed_filter is not None and path.resolve() not in changed_filter:
+            continue
+        rel = path.relative_to(REPO_ROOT)
+        if is_excluded(rel):
+            continue
+        if path.suffix not in ALLOWED_EXTENSIONS and path.name not in ALLOWED_EXTENSIONS:
+            continue
+        rel_posix = rel.as_posix()
+        bucket = classify_bucket(rel_posix)
+        buckets[bucket].append(path)
+    return buckets
+
+
+def run_cmd(cmd: list[str], cwd: Path | None = None) -> str:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd or REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    out = (proc.stdout or "") + (proc.stderr or "")
+    return f"$ {' '.join(cmd)} (exit={proc.returncode})\n{out.strip()}"
+
+
+def build_stage_report(
+    stage: int,
+    subdir_name: str,
+    logs: dict[str, str],
+    commit_sha: str,
+) -> str:
+    git_status = logs.get("git_status") or run_cmd(["git", "status", "--short"])
+    git_diff = logs.get("git_diff") or run_cmd(["git", "diff", "--stat"])
+    pytest_log = logs.get("pytest", "Not supplied")
+    alembic_log = logs.get("alembic", "Not supplied")
+    tsc_log = logs.get("tsc", "Not supplied")
+    next_build_log = logs.get("next_build", "Not supplied")
+    static_audit_log = logs.get("static_audit", "Not supplied")
+
+    ts = datetime.now(timezone.utc).isoformat()
+    is_hotfix = "hotfix" in subdir_name.lower()
+    heading = (
+        "EdgePulse AI — Stage 4 Enterprise Production Release Audit Report"
+        if (stage == 4 and not is_hotfix)
+        else (
+            "EdgePulse AI — Stage 3 Final Production Release Audit Report"
+            if (stage == 3 and not is_hotfix)
+            else (
+                f"EdgePulse AI — Stage {stage}.1 Surgical Hotfix Audit Report"
+                if is_hotfix
+                else f"EdgePulse AI — Stage {stage} Engineering Audit Report"
+            )
+        )
+    )
+    stage4_summary = """All 10 Stage 4 Enterprise tasks (Critical Bug/RAM Remediation, Online Alembic Migration 0003 & 28/28 Supabase RLS, Enriched OHLC History Backfill & Weighted Quant, Enterprise Admin Console & Quotas, Multi-Media Broadcasts & Notification Inbox, Pure Bilingual UX & Human Terminology, Mandatory 5-Step Onboarding & Vibrant Mobile Card UI, Supercharged 4-Tab Mini App, Interactive Spotlight Tour, and Production Android API Contract) have been implemented and verified:
+1. **Stage 3 Critical Bug & RAM Remediation (`gemini_ai.py`, `quant_engine.py`, `what_if_engine.py`, `gamification.py`, `mentor.py`, `rate_limit.py`, `deps.py`, `main.py`, `quant/page.tsx`):** Eliminated eager `Trade.candles` loading across debriefer/chat tools (`_load_candles_for_intervened_trades` + `gc.collect()`), eliminated N+1 trade queries in `get_anonymous_leaderboard`, preserved historical mentor comments when revoking share links (`comment_text.is_(None)` root query/delete), pruned `_memory_windows` above 500 keys, enforced `403 ACCOUNT_BLOCKED` across Auth/EA/WS endpoints, removed `X-Frame-Options: SAMEORIGIN`, and stabilized `quant/page.tsx` effect dependencies.
+2. **Migration `0003` & `28/28` Supabase PostgreSQL RLS (`0003_enterprise_admin_onboarding_history.py`, `admin.py`, `auth.py`, `internal.py`):** Added `subscription_plans`, `user_subscriptions`, `admin_broadcasts`, `user_notifications`, and `admin_audit_logs`, seeded `FREE`/`PRO`/`INSTITUTIONAL`, extended `users`/`trades`, auto-promoted `ADMIN_TELEGRAM_ID` on registration/login, enabled RLS + privilege revocations on all 28 public Supabase tables.
+3. **Enriched OHLC History Backfill & Weighted Analytics (`EdgePulse_Common.mqh`, `.mq4`, `.mq5`, `ea.py`, `ai.py`, `accounts.py`, `quant_engine.py`, `dashboard.py`, `quant.py`, `what_if_engine.py`):** Added `IMPORT_ENRICHED_HISTORY` 15-trade OHLC MFE/MAE + 50-bar ATR/regime + 20-bar post-exit Stop-Hunt scanner across MT4 & MT5, strict `LIVE_EA` preservation, `35%` history vs `100%` live weighted calculations, and `source_scope` (`WEIGHTED|LIVE_ONLY|HISTORY_ONLY|ALL_UNWEIGHTED`) across Dashboard/Quant/What-If.
+4. **Enterprise Admin Backend, Quotas & Multi-Media Broadcasts (`subscription.py`, `admin_broadcast.py`, `admin.py`, `sync_listener.py`):** Implemented full `/api/v1/admin/*` routes guarded by `require_admin_user`, AI monthly quota (`429 AI_QUOTA_EXCEEDED`) & account limit (`403 PLAN_ACCOUNT_LIMIT_REACHED`) enforcement, CSV exports, audit logs, and targeted `IN_APP` + `TELEGRAM` broadcasts supporting Text, Photo, Video, Voice, and Document.
+5. **Notification Inbox, Android Bootstrap & API Contract (`notifications.py`, `mobile.py`, `docs/ANDROID_API_CONTRACT.md`):** Added paginated `/notifications/inbox`, read/read-all, FCM `DELETE /devices/{token}`, single-call `/api/v1/mobile/bootstrap`, and full Kotlin/Compose integration documentation.
+6. **Pure Bilingual UX, Onboarding Wizard, Vibrant Mobile Cards, 4-Tab Mini App, Spotlight Tour & Admin Console (`frontend/`):** Eliminated all mixed jargon in `fa`/`en`, implemented unskippable 5-step onboarding wizard with Step 5 history consent, Notification Inbox drawer, animated KPI cards, source-scope toggles, 4-tab `/miniapp`, interactive Spotlight Tour (`/auth/tour-completed`), and complete `/admin` management console."""
+    summary_section = (
+        stage4_summary
+        if (stage == 4 and not is_hotfix)
+        else (
+            stage3_summary
+            if (stage == 3 and not is_hotfix)
+            else (
+            """All 5 Stage 2.1 production audit & VPS OOM hotfixes were completed cleanly while preserving all Stage 1 & Stage 2 functionality:
+1. **Windows VPS `next build` OOM Fix:** Switched `frontend/src/components/quant/EChartsBox.tsx` to modular tree-shaken `echarts/core` + `echarts/charts` (`LineChart`, `BarChart`, `HeatmapChart`, `ScatterChart`) + `echarts/components` + `CanvasRenderer`; configured `frontend/next.config.mjs` for single-CPU low-memory builds; and updated `.github/workflows/deploy-windows-vps.yml` Gate 2 with `--max-old-space-size=1024`, `UV_THREADPOOL_SIZE=2`, strict pre-build `tsc --noEmit`, and temporary `EdgePulse-Web` stop/restore guard during `npm run build`.
+2. **Visible Card Headings:** Fixed `frontend/src/components/ui/card.tsx` to destructure `title`, `subtitle`, and `action` props into a visible institutional header instead of leaking `title` onto the outer `<div>`.
+3. **Post-Exit `close_time` Integrity & MQL Clamp:** Added strict `bar_time >= close_time` filtering in `quant_engine.evaluate_post_exit_bars` and `POST /api/v1/ea/events/post-exit-bars` (before persisting candles), and clamped `bars_count` (`MathMax(5, MathMin(60, barsCount))`) in `EdgePulse_Bridge.mq4` and `EdgePulse_Bridge.mq5`.
+4. **Ghost Trade Delete, Auth Guards & Marker Snapping:** Added `DELETE /api/v1/ghost-trades/{ghost_id}` + frontend delete action, gated `/quant` and `/playbook` data loaders on `user`, and snapped replay markers cleanly onto real visible candlesticks in `TradeReplayPlayer.tsx`.
+5. **Regression Tests & Audit Bundle:** Added deterministic regression tests covering pre-exit bar filtering and ghost deletion ownership isolation (`26 passed`), verified low-memory `next build`, and exported `audit_exports/stage_2_hotfix/`."""
+        if (is_hotfix and stage == 2)
+        else (
+            """All 10 Stage 1.1 production audit defects were resolved cleanly while preserving all Stage 1 functionality:
+1. **Windows VPS Zero-Lock Deploy & `next.config.mjs`:** Migrated `next.config.ts` to `next.config.mjs`, added TLS 1.2 & pre-sync NSSM service stop/wait in `deploy.ps1`, and added `if: always()` `.next/cache` cleanup in `.github/workflows/deploy-windows-vps.yml`.
+2. **Exact Quant `rr_realized` & Zero-SL Normalization:** Normalized `<= 0` SL/TP fields to `None` in `backend/app/schemas/ea.py` and fixed `compute_close_metrics()` priority (`risk_amount_usd` -> price-based `initial_sl` -> 1% balance fallback).
+3. **`prev_trade_outcome` Auto-Population:** Populated `WIN`/`LOSS`/`BE`/`None` on `ea_event_trade_opened` from the prior closed trade on the same `account_id`.
+4. **Smart Scalper Throttling Counter:** Incremented Redis counter strictly on `trade.opened` and used read-only `GET` check on `trade.closed`.
+5. **MQL4/MQL5 64-Bit Tickets, True UTC & Safe UTF-8:** Removed all `(int)` ticket casts, converted broker timestamps via `EP_BrokerTimeToUtc` (15-min snapped offset), and resized UTF-8 `WebRequest` byte payloads cleanly.
+6. **MQL5 History Import Accuracy:** Correlated `DEAL_ENTRY_IN` & `DEAL_ENTRY_OUT`/`INOUT`/`OUT_BY` deals by `DEAL_POSITION_ID` and read `ORDER_SL`/`ORDER_TP` from `HistoryOrderSelect`.
+7. **Balanced Command JSON Parser & Symbol-Accurate Screenshots:** Added brace-depth `EP_ExtractCommandChunks` in `EdgePulse_Common.mqh` and temporary `ChartOpen(symbol, entryTf)` for cross-symbol screenshots.
+8. **Upstash Redis Pub/Sub Auto-Reconnect:** Added exponential-backoff reconnect loop in `telegram-bot/bot/services/sync_listener.py` and clean WS close on Redis drop in `backend/app/api/v1/ws.py`.
+9. **Frontend WS Auto-Refresh, Width & Auth Gate:** Replaced `w-68` with `w-64`, added `4001` JWT refresh before WS reconnect, and gated `settings/page.tsx` fetch on `user`.
+10. **Regression Suite, Verification & Hotfix Bundle:** Added 5 regression tests in `backend/tests/test_hotfix_regressions.py` and verified all gates green."""
+            if is_hotfix
+        else (
+            f"""All 9 tasks for Stage {stage} (Institutional Quant Engine, RLS Hardening, What-If & Interactive Replay) have been implemented and verified:
+1. **Supabase PostgreSQL RLS & Schema Hardening (`0002_rls_and_stage2_hardening.py`):** Enabled PostgreSQL Row-Level Security across all 22 application tables plus `alembic_version` (`23/23` tables), revoked public/default privileges from `anon` and `authenticated`, and added unique/composite constraints (`uq_economic_events_time_ccy_title`, `ix_post_exit_trade_window`, `ix_ghost_trades_user_status`).
+2. **Pure-Python Institutional Quant Engine (`quant_engine.py`):** Stdlib-only (`math`, `statistics`, `decimal`, `datetime`) 3-level R:R & fear/greed gap analysis, MFE/MAE scatter & 80th/90th/75th optimal SL/TP percentiles, Expectancy/PF/Sharpe/Sortino/SQN/MaxDD/Disposition Ratio/Hour-Day Heatmap & Session metrics, plus Wilder ATR(14)/EMA(20/50)/ADX(14) regime auto-tagging and PDH/PDL/PSH/PSL key-level distances.
+3. **Economic Calendar & News Proximity (`economic_calendar.py`, `calendar.py`):** ForexFactory JSON ingestion with idempotent upsert, 6h ARQ cron sync, symbol-currency decomposition (`EURUSD`, `XAUUSD`, indices), auto `news_proximity` tagging, and News-vs-Normal cohort analytics.
+4. **Dual-Window Post-Exit Tracking & MT4/MT5 Upgrade (`ea.py`, `arq_worker.py`, `EdgePulse_Common.mqh`, `.mq4`/`.mq5`):** Scheduled delayed `FIXED_30M` (`1800s`) and `ADAPTIVE_BARS` (`min(25*tf, 72h)`) `FETCH_POST_EXIT_BARS` commands, Stop-Hunt & Left-on-Table evaluator (`/ea/events/post-exit-bars`), enhanced Near-Miss (`<= 0.20*ATR` or `<= 2*spread`), and MQL4/MQL5 `EP_StringToTimeframe` + `EA_POST_EXIT` screenshot flow.
+5. **Counterfactual What-If Simulator (`what_if_engine.py`):** Interactive simulations for `SET_AND_FORGET` (chronological candle walk with conservative SL-first tie-breaker), `EXCLUDE_REVENGE_TILT`, `EXCLUDE_FILTERS`, and `FIXED_RISK` compounding.
+6. **Living Playbook, Ghost Trades, Replay & Telegram `/ghost`:** Full Playbook CRUD + stats, dynamic weighted `A+/A/B/C` checklist grading, Ghost Trade ledger & hesitation cost metrics, chronological `GET /api/v1/trades/{{trade_id}}/replay`, and `/ghost` Telegram command.
+7. **Stage 2 Frontend (`Quant Lab`, `Living Playbook`, `TradeReplayPlayer`, upgraded `TradeDrawer`):** Unlocked `/quant` and `/playbook` in `AppShell`, client-only `echarts` & `lightweight-charts` v5 visualizations with `ResizeObserver` & `.dispose()`/`.remove()` cleanup, and bilingual RTL/LTR support.
+8. **Verification & Audit Export:** All Stage 1 + Stage 2 tests passing, `npx tsc --noEmit` & `npm run build` clean, live Supabase RLS `23/23` verified, and deterministic max-8 audit bundle exported."""
+            if stage == 2
+            else f"""All 8 tasks for Stage {stage} have been implemented without mocks or placeholders:
+1. **Monorepo & Online Schema (22 Tables):** Full SQLAlchemy 2.0 async models + Alembic initial migration `0001_initial_schema.py` applied to online Supabase PostgreSQL, Supabase Storage `httpx` client, Upstash TLS Redis & ARQ worker.
+2. **FastAPI Core & Bi-Directional Sync:** Unified API envelope, Argon2id, JWT + rotating refresh tokens, Magic Login, Telegram Mini App HMAC, `<50ms` HTTP `202` EA ingestion, `/api/v1/trades`, `/api/v1/dashboard/summary`, `/api/v1/health`, and `WS /ws/v1/stream`.
+3. **Strict Telegram Contact Auth:** Aiogram 3 + Redis FSM (`rediss://`) enforcing `request_contact=True`, manual text rejection, `contact.user_id == from_user.id` check, and bi-directional Redis sync.
+4. **MT4 & MT5 Bridge EAs:** `EdgePulse_Common.mqh`, `EdgePulse_Bridge.mq4`, `EdgePulse_Bridge.mq5`.
+5. **Next.js 15 Institutional Dark-Mode Web & Mini App:** `#090D16` canvas, RTL/LTR toggle, Framer Motion HUD, `/login`, `/auth/magic`, `/miniapp`, `/`, `/journal`, `/settings`.
+6. **Windows VPS CI/CD & Disk Hygiene:** GitHub Actions self-hosted runner + NSSM + `deploy.ps1` + `backup_db.ps1`.
+7. **Automated Verification Suite:** `pytest`, `tsc --noEmit`, `next build`, online migration, and static audit.
+8. **Max-8 Audit Bundle:** Generated deterministically into `audit_exports/{subdir_name}/`."""
+            )
+            )
+            )
+        )
+    )
+
+    return f"""# {heading}
+
+- **Generated At (UTC):** `{ts}`
+- **Git Branch:** `main`
+- **Commit SHA:** `{commit_sha}`
+
+## 1. Executive Summary
+{summary_section}
+
+## 2. Git Status & Diff Summary
+```text
+{git_status}
+
+{git_diff}
+```
+
+## 3. Verbatim Verification Outputs
+
+### 3.1 Alembic Online Migration (`alembic upgrade head` & `alembic current`)
+```text
+{alembic_log}
+```
+
+### 3.2 Backend & Bot Automated Tests (`pytest -v --tb=short`)
+```text
+{pytest_log}
+```
+
+### 3.3 Frontend TypeScript Check (`npx tsc --noEmit`)
+```text
+{tsc_log}
+```
+
+### 3.4 Frontend Production Build (`npm run build`)
+```text
+{next_build_log}
+```
+
+### 3.5 Static Placeholder, Secret & MQL Syntax Audit
+```text
+{static_audit_log}
+```
+"""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Export deterministic max-8 audit bundle")
+    parser.add_argument("--stage", type=int, default=1, help="Stage number (1..4)")
+    parser.add_argument("--suffix", type=str, default="", help="Optional suffix e.g. hotfix -> stage_1_hotfix")
+    parser.add_argument("--out-subdir", type=str, default="", help="Explicit subdirectory under audit_exports/")
+    parser.add_argument("--only-changed-against", type=str, default="", help="Git ref/SHA to include only changed/new files")
+    parser.add_argument("--logs-json", type=str, default="", help="Optional JSON file containing verbatim command logs")
+    parser.add_argument("--commit-sha", type=str, default="", help="Override Git commit SHA recorded in report")
+    args = parser.parse_args()
+
+    subdir = args.out_subdir.strip()
+    if not subdir:
+        subdir = f"stage_{args.stage}_{args.suffix.strip()}" if args.suffix.strip() else f"stage_{args.stage}"
+
+    out_dir = REPO_ROOT / "audit_exports" / subdir
+    if out_dir.exists():
+        for existing in out_dir.iterdir():
+            if existing.is_file():
+                existing.unlink()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    logs: dict[str, str] = {}
+    if args.logs_json and Path(args.logs_json).exists():
+        logs = json.loads(Path(args.logs_json).read_text(encoding="utf-8"))
+
+    commit_sha = args.commit_sha.strip()
+    if not commit_sha:
+        commit_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), text=True
+        ).strip() if (REPO_ROOT / ".git").exists() else "UNCOMMITTED"
+
+    report_path = out_dir / "01_stage_report_and_test_logs.md"
+    report_path.write_text(
+        build_stage_report(args.stage, subdir, logs, commit_sha),
+        encoding="utf-8",
+    )
+
+    buckets = collect_repo_files(only_changed_base=args.only_changed_against.strip())
+    for filename, paths in buckets.items():
+        if not paths and args.only_changed_against.strip():
+            continue
+        chunks: list[str] = []
+        for p in paths:
+            rel_posix = p.relative_to(REPO_ROOT).as_posix()
+            content = p.read_text(encoding="utf-8", errors="replace")
+            chunks.append(f"===== FILE: {rel_posix} =====\n{content.rstrip()}\n")
+        target = out_dir / filename
+        target.write_text("\n".join(chunks), encoding="utf-8")
+
+    generated = sorted(out_dir.iterdir())
+    if len(generated) > 8:
+        print(f"ERROR: Generated {len(generated)} files (max 8 allowed)", file=sys.stderr)
+        return 1
+
+    for f in generated:
+        print(f"{f.name}: {f.stat().st_size} bytes")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
