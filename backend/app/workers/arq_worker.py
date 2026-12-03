@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import gc
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -14,6 +14,7 @@ from app.core.db import AsyncSessionLocal
 from app.core.redis import build_arq_redis_settings, redis_manager
 from app.models import (
     EaCommandQueue,
+    EconomicEvent,
     NotificationPreference,
     Trade,
     TradeCandle,
@@ -21,9 +22,14 @@ from app.models import (
     User,
 )
 from app.services.cold_start import refresh_dna_calibration_stage
-from app.services.economic_calendar import evaluate_trade_news_proximity, sync_economic_calendar
+from app.services.economic_calendar import (
+    evaluate_trade_news_proximity,
+    extract_symbol_currencies,
+    sync_economic_calendar,
+)
 from app.services.gamification import evaluate_and_apply_trade_gamification
 from app.services.gemini_ai import GeminiService
+from app.services.notification_hub import NotificationDispatcher
 from app.services.quant_engine import analyze_pre_entry_candles, ensure_utc
 from app.services.storage import storage_client
 
@@ -213,12 +219,22 @@ async def run_daily_debrief_cron(ctx: dict[str, Any]) -> dict[str, Any]:
 
     gemini = GeminiService(settings=cfg)
     generated = 0
+    dispatcher = NotificationDispatcher(redis_manager)
     async with AsyncSessionLocal() as db:
         users = (await db.execute(select(User).where(User.is_active.is_(True)))).scalars().all()
         for user in users:
             try:
-                await gemini.generate_debrief(db, user, period_days=1, channel="WORKER")
+                res = await gemini.generate_debrief(db, user, period_days=1, channel="WORKER")
                 generated += 1
+                await dispatcher.dispatch_risk_event(
+                    db=db,
+                    user_id=user.id,
+                    event_type="debrief.ready",
+                    payload={
+                        "period_type": "DAILY",
+                        "biggest_leak_title": res.get("biggest_leak_title"),
+                    },
+                )
             except Exception as exc:
                 logger.warning("Daily debrief failed for user %s: %s", user.id, exc)
     gc.collect()
@@ -233,16 +249,111 @@ async def run_weekly_debrief_cron(ctx: dict[str, Any]) -> dict[str, Any]:
 
     gemini = GeminiService(settings=cfg)
     generated = 0
+    dispatcher = NotificationDispatcher(redis_manager)
     async with AsyncSessionLocal() as db:
         users = (await db.execute(select(User).where(User.is_active.is_(True)))).scalars().all()
         for user in users:
             try:
-                await gemini.generate_debrief(db, user, period_days=7, channel="WORKER")
+                res = await gemini.generate_debrief(db, user, period_days=7, channel="WORKER")
                 generated += 1
+                await dispatcher.dispatch_risk_event(
+                    db=db,
+                    user_id=user.id,
+                    event_type="debrief.ready",
+                    payload={
+                        "period_type": "WEEKLY",
+                        "biggest_leak_title": res.get("biggest_leak_title"),
+                    },
+                )
             except Exception as exc:
                 logger.warning("Weekly debrief failed for user %s: %s", user.id, exc)
     gc.collect()
     return {"period": "WEEKLY", "generated": generated}
+
+
+async def dispatch_pre_news_alerts_job(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Send proactive 5-35 min pre-news alerts via Inbox, WebSocket, Telegram & FCM with Redis 24h dedup."""
+    rm = ctx.get("redis_manager") or redis_manager
+    now = datetime.now(timezone.utc)
+    window_start = now + timedelta(minutes=5)
+    window_end = now + timedelta(minutes=35)
+
+    sent_count = 0
+    events_matched = 0
+    dispatcher = NotificationDispatcher(rm)
+
+    async with AsyncSessionLocal() as db:
+        events = (
+            await db.execute(
+                select(EconomicEvent)
+                .where(
+                    EconomicEvent.impact.in_(["HIGH", "MEDIUM"]),
+                    EconomicEvent.event_time >= window_start,
+                    EconomicEvent.event_time <= window_end,
+                )
+                .order_by(EconomicEvent.event_time.asc())
+            )
+        ).scalars().all()
+        events_matched = len(events)
+        if not events:
+            return {"events_matched": 0, "alerts_sent": 0}
+
+        users = (
+            await db.execute(select(User).where(User.is_active.is_(True)))
+        ).scalars().all()
+
+        for user in users:
+            recent_symbols = (
+                await db.execute(
+                    select(Trade.symbol)
+                    .where(Trade.user_id == user.id)
+                    .order_by(Trade.created_at.desc())
+                    .limit(30)
+                )
+            ).scalars().all()
+            user_currencies: set[str] = {"USD", "EUR"}
+            for sym in recent_symbols:
+                user_currencies.update(extract_symbol_currencies(sym))
+
+            for ev in events:
+                ccy = (ev.currency or "").strip().upper()
+                if ccy not in user_currencies:
+                    continue
+
+                dedup_key = f"news_alert_sent:{user.id}:{ev.id}"
+                try:
+                    already = await rm.client.get(dedup_key)
+                except Exception:
+                    already = None
+                if already:
+                    continue
+
+                try:
+                    await rm.client.set(dedup_key, "1", ex=86400)
+                except Exception:
+                    pass
+
+                ev_dt = ensure_utc(ev.event_time) or now
+                mins_away = max(1, round((ev_dt - now).total_seconds() / 60.0))
+                await dispatcher.dispatch_risk_event(
+                    db=db,
+                    user_id=user.id,
+                    event_type="news.upcoming",
+                    payload={
+                        "event_id": str(ev.id),
+                        "currency": ccy,
+                        "impact": ev.impact,
+                        "title": ev.title,
+                        "forecast": ev.forecast,
+                        "previous": ev.previous,
+                        "event_time": ev_dt.isoformat(),
+                        "minutes_away": mins_away,
+                    },
+                )
+                sent_count += 1
+
+    gc.collect()
+    return {"events_matched": events_matched, "alerts_sent": sent_count}
 
 
 async def index_trade_media(ctx: dict[str, Any], media_id_str: str) -> dict[str, Any]:
@@ -271,12 +382,17 @@ class WorkerSettings:
         process_trade_closed,
         request_post_exit_bars,
         sync_economic_calendar_job,
+        dispatch_pre_news_alerts_job,
         run_daily_debrief_cron,
         run_weekly_debrief_cron,
         index_trade_media,
     ]
     cron_jobs = [
         cron(sync_economic_calendar_job, hour={0, 6, 12, 18}, minute=5),
+        cron(
+            dispatch_pre_news_alerts_job,
+            minute={0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55},
+        ),
         cron(run_daily_debrief_cron, hour={21}, minute=15),
         cron(run_weekly_debrief_cron, weekday={6}, hour={19}, minute=0),
     ]

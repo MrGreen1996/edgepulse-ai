@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { AmbientBackdrop } from "@/components/ui/MotionPrimitives";
+import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import {
   apiClient,
   DailyReadinessSnapshot,
@@ -400,15 +401,18 @@ export default function MiniAppPage() {
                 value={fcSym}
                 onChange={(e) => setFcSym(e.target.value)}
                 placeholder={t.copilot.symbol}
+                dir="ltr"
               />
-              <select
+              <SegmentedControl
+                layoutId="mini-fc-dir"
+                columns={2}
                 value={fcDir}
-                onChange={(e) => setFcDir(e.target.value as "BUY" | "SELL")}
-                className="h-10 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
-              >
-                <option value="BUY">{formatEnumLabel(locale, "direction", "BUY")}</option>
-                <option value="SELL">{formatEnumLabel(locale, "direction", "SELL")}</option>
-              </select>
+                onChange={(val) => setFcDir(val as "BUY" | "SELL")}
+                options={[
+                  { value: "BUY", label: formatEnumLabel(locale, "direction", "BUY"), tone: "emerald" },
+                  { value: "SELL", label: formatEnumLabel(locale, "direction", "SELL"), tone: "crimson" },
+                ]}
+              />
             </div>
             <Input
               type="number"

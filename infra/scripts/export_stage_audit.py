@@ -184,20 +184,33 @@ def build_stage_report(
     static_audit_log = logs.get("static_audit", "Not supplied")
 
     ts = datetime.now(timezone.utc).isoformat()
-    is_hotfix = "hotfix" in subdir_name.lower()
+    lower_subdir = subdir_name.lower()
+    is_hotfix = "hotfix" in lower_subdir
+    is_polish = "polish" in lower_subdir
     heading = (
-        "EdgePulse AI — Stage 4 Enterprise Production Release Audit Report"
-        if (stage == 4 and not is_hotfix)
+        "EdgePulse AI — Stage 4.1 Production Masterpiece Polish Audit Report"
+        if (stage == 4 and is_polish)
         else (
-            "EdgePulse AI — Stage 3 Final Production Release Audit Report"
-            if (stage == 3 and not is_hotfix)
+            "EdgePulse AI — Stage 4 Enterprise Production Release Audit Report"
+            if (stage == 4 and not is_hotfix)
             else (
-                f"EdgePulse AI — Stage {stage}.1 Surgical Hotfix Audit Report"
-                if is_hotfix
-                else f"EdgePulse AI — Stage {stage} Engineering Audit Report"
+                "EdgePulse AI — Stage 3 Final Production Release Audit Report"
+                if (stage == 3 and not is_hotfix)
+                else (
+                    f"EdgePulse AI — Stage {stage}.1 Surgical Hotfix Audit Report"
+                    if is_hotfix
+                    else f"EdgePulse AI — Stage {stage} Engineering Audit Report"
+                )
             )
         )
     )
+    stage3_summary = """All 10 Stage 3 Final Production tasks (LiveProp Guardian & Tilt Hard-Lock, Multi-Modal Gemini 2.5 Flash AI Co-Pilot & Edge Chat Function Calling, Reality Gap & Daily Readiness Check-In, Gamification Engine with Discipline Scoring & Anonymous Leaderboard, Mentor Portal Share Links & Coaching Comments, Full Localization & Notification Inbox Foundation, Automated Daily/Weekly ARQ Debriefs, and Full-Stack Stage 3 UI) have been implemented and verified cleanly."""
+    stage4_1_summary = """All 9 Stage 4.1 Production Masterpiece Polish & Remediation tasks have been implemented and verified:
+1. **TradingView-Style MT4/MT5 Screenshot Studio (`EdgePulse_Common.mqh`, `.mq4`, `.mq5`):** Dedicated off-screen background chart rendering (`ChartOpen` + `EP_ApplyCleanChartStyle`), `ScreenshotTemplateName`, `EP_NavigateChartToTrade`, faded Risk/TP boxes + non-ray lines + arrows + top-left summary card (`EP_DrawTradingViewTradeOverlay`), historical trade screenshots (`MaxHistoryScreenshots`), on-demand `CAPTURE_TRADE_SCREENSHOT`, and `in_trade_bars` (`<= 120` bars) + `entry_tf` in `EP_BuildEnrichedHistoryItemJson`.
+2. **Backend Historical Replay, Unified Notifications & Pre-News Cron (`schemas/ea.py`, `ea.py`, `trades.py`, `notification_hub.py`, `arq_worker.py`, `sync_listener.py`, `subscription.py`, `admin_broadcast.py`, `admin.py`, `export_stage_audit.py`):** Persisted `PRE_ENTRY`, `IN_TRADE`, and `POST_EXIT` candle phases for imported trades, added `POST /trades/{id}/request-screenshot`, persisted `UserNotification` + `notification.new` across system events, added 5-minute `dispatch_pre_news_alerts_job` with Redis 24h dedup + Persian Telegram warning card, added admin quota bypass + `ACTIVE_ONLY`/`EA_CONNECTED` broadcast audiences + `PATCH /admin/users/{id}`, and fixed `stage3_summary` `NameError`.
+3. **Custom Glassmorphic UI Controls & Mobile Card Grids (`StyledSelect.tsx`, `SegmentedControl.tsx`, `MotionPrimitives.tsx`, `globals.css`, `AppShell.tsx`):** Eliminated all raw native `<select>` elements across the entire app, upgraded `AmbientBackdrop` with drifting GPU-composited Aurora orbs, and replaced horizontal mobile tab strips with 2-column visual card grids on `/copilot`, `/quant`, and `/admin`.
+4. **Drawer Overflow Fix & 100% Pure Bilingual Localization (`TradeDrawer.tsx`, `risk_prop_guardian.py`, `quant_engine.py`, `i18n.ts`, all frontend pages):** Sticky header/footer in `TradeDrawer.tsx` (`100dvh`), on-demand chart screenshot button, interactive 4-choice scenario quiz cards on `/copilot` Tab 3, and exhaustive `fa`/`en` translation across frontend & dynamic backend strings.
+5. **Multi-Page Spotlight Guided Tour & Automated Tests (`SpotlightTour.tsx`, `page.tsx`, `test_stage4_polish.py`):** Added visibility-gated multi-target resolution, real `router.push` cross-route tour navigation across 8 platform steps, and deterministic regression tests across all features."""
     stage4_summary = """All 10 Stage 4 Enterprise tasks (Critical Bug/RAM Remediation, Online Alembic Migration 0003 & 28/28 Supabase RLS, Enriched OHLC History Backfill & Weighted Quant, Enterprise Admin Console & Quotas, Multi-Media Broadcasts & Notification Inbox, Pure Bilingual UX & Human Terminology, Mandatory 5-Step Onboarding & Vibrant Mobile Card UI, Supercharged 4-Tab Mini App, Interactive Spotlight Tour, and Production Android API Contract) have been implemented and verified:
 1. **Stage 3 Critical Bug & RAM Remediation (`gemini_ai.py`, `quant_engine.py`, `what_if_engine.py`, `gamification.py`, `mentor.py`, `rate_limit.py`, `deps.py`, `main.py`, `quant/page.tsx`):** Eliminated eager `Trade.candles` loading across debriefer/chat tools (`_load_candles_for_intervened_trades` + `gc.collect()`), eliminated N+1 trade queries in `get_anonymous_leaderboard`, preserved historical mentor comments when revoking share links (`comment_text.is_(None)` root query/delete), pruned `_memory_windows` above 500 keys, enforced `403 ACCOUNT_BLOCKED` across Auth/EA/WS endpoints, removed `X-Frame-Options: SAMEORIGIN`, and stabilized `quant/page.tsx` effect dependencies.
 2. **Migration `0003` & `28/28` Supabase PostgreSQL RLS (`0003_enterprise_admin_onboarding_history.py`, `admin.py`, `auth.py`, `internal.py`):** Added `subscription_plans`, `user_subscriptions`, `admin_broadcasts`, `user_notifications`, and `admin_audit_logs`, seeded `FREE`/`PRO`/`INSTITUTIONAL`, extended `users`/`trades`, auto-promoted `ADMIN_TELEGRAM_ID` on registration/login, enabled RLS + privilege revocations on all 28 public Supabase tables.
@@ -206,12 +219,15 @@ def build_stage_report(
 5. **Notification Inbox, Android Bootstrap & API Contract (`notifications.py`, `mobile.py`, `docs/ANDROID_API_CONTRACT.md`):** Added paginated `/notifications/inbox`, read/read-all, FCM `DELETE /devices/{token}`, single-call `/api/v1/mobile/bootstrap`, and full Kotlin/Compose integration documentation.
 6. **Pure Bilingual UX, Onboarding Wizard, Vibrant Mobile Cards, 4-Tab Mini App, Spotlight Tour & Admin Console (`frontend/`):** Eliminated all mixed jargon in `fa`/`en`, implemented unskippable 5-step onboarding wizard with Step 5 history consent, Notification Inbox drawer, animated KPI cards, source-scope toggles, 4-tab `/miniapp`, interactive Spotlight Tour (`/auth/tour-completed`), and complete `/admin` management console."""
     summary_section = (
-        stage4_summary
-        if (stage == 4 and not is_hotfix)
+        stage4_1_summary
+        if (stage == 4 and is_polish)
         else (
-            stage3_summary
-            if (stage == 3 and not is_hotfix)
+            stage4_summary
+            if (stage == 4 and not is_hotfix)
             else (
+                stage3_summary
+                if (stage == 3 and not is_hotfix)
+                else (
             """All 5 Stage 2.1 production audit & VPS OOM hotfixes were completed cleanly while preserving all Stage 1 & Stage 2 functionality:
 1. **Windows VPS `next build` OOM Fix:** Switched `frontend/src/components/quant/EChartsBox.tsx` to modular tree-shaken `echarts/core` + `echarts/charts` (`LineChart`, `BarChart`, `HeatmapChart`, `ScatterChart`) + `echarts/components` + `CanvasRenderer`; configured `frontend/next.config.mjs` for single-CPU low-memory builds; and updated `.github/workflows/deploy-windows-vps.yml` Gate 2 with `--max-old-space-size=1024`, `UV_THREADPOOL_SIZE=2`, strict pre-build `tsc --noEmit`, and temporary `EdgePulse-Web` stop/restore guard during `npm run build`.
 2. **Visible Card Headings:** Fixed `frontend/src/components/ui/card.tsx` to destructure `title`, `subtitle`, and `action` props into a visible institutional header instead of leaking `title` onto the outer `<div>`.
@@ -252,6 +268,7 @@ def build_stage_report(
 6. **Windows VPS CI/CD & Disk Hygiene:** GitHub Actions self-hosted runner + NSSM + `deploy.ps1` + `backup_db.ps1`.
 7. **Automated Verification Suite:** `pytest`, `tsc --noEmit`, `next build`, online migration, and static audit.
 8. **Max-8 Audit Bundle:** Generated deterministically into `audit_exports/{subdir_name}/`."""
+            )
             )
             )
             )

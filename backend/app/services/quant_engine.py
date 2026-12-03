@@ -1314,6 +1314,8 @@ def evaluate_post_exit_bars(
             "left_on_table_r": clean_float(0.0, 4),
             "stop_hunt_distance_atr": None,
             "ai_micro_report": "No post-exit bars received yet.",
+            "ai_micro_report_fa": "هنوز کندل‌های پس از خروج دریافت نشده‌اند.",
+            "ai_micro_report_en": "No post-exit bars received yet.",
         }
 
     max_high = max(to_float(extract_field(b, "high")) or 0.0 for b in bars)
@@ -1363,14 +1365,25 @@ def evaluate_post_exit_bars(
             f"Stop Hunt Detected: After SL exit, price reached initial TP ({init_tp:.5f}) within "
             f"{bars_evaluated} bars.{mfe_note}{choke_note}"
         )
+        report_fa = (
+            f"شکار حد ضرر تشخیص داده شد: پس از خروج با استاپ، قیمت در {bars_evaluated} کندل به هدف اولیه ({init_tp:.5f}) رسید."
+            + (f" حداکثر حرکت هم‌جهت پس از خروج: {max_favorable_after_exit_r:.2f}R." if max_favorable_after_exit_r is not None else "")
+            + (f" استاپ نسبت به نوسان ({sl_atr:.2f} ATR) تنگ بود." if sl_atr is not None and sl_atr < 0.5 else "")
+        )
     elif left_on_table_r is not None and left_on_table_r >= 0.5:
         report = (
             f"Left on Table: Price continued {left_on_table_r:.2f}R beyond exit over {bars_evaluated} bars."
+        )
+        report_fa = (
+            f"سود جاگذاشته پس از خروج: قیمت طی {bars_evaluated} کندل به اندازه {left_on_table_r:.2f}R در جهت سود ادامه یافت."
         )
     else:
         lot_display = left_on_table_r if left_on_table_r is not None else 0.0
         report = (
             f"Exit Validated: Post-exit movement remained within {lot_display:.2f}R across {bars_evaluated} bars."
+        )
+        report_fa = (
+            f"تایید کیفیت خروج: حرکت پس از خروج طی {bars_evaluated} کندل در محدوده {lot_display:.2f}R باقی ماند."
         )
 
     return {
@@ -1380,6 +1393,8 @@ def evaluate_post_exit_bars(
         "left_on_table_r": clean_float(left_on_table_r, 4),
         "stop_hunt_distance_atr": clean_float(stop_hunt_distance_atr, 4),
         "ai_micro_report": report,
+        "ai_micro_report_fa": report_fa,
+        "ai_micro_report_en": report,
     }
 
 

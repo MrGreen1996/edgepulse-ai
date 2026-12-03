@@ -11,9 +11,90 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.redis import RedisManager
+from app.models.admin import UserNotification
 from app.models.user import NotificationPreference, User
 
 logger = logging.getLogger(__name__)
+
+INBOX_PERSISTED_EVENTS: frozenset[str] = frozenset(
+    {
+        "risk.alert",
+        "tilt.alert",
+        "risk.hard_locked",
+        "mentor.commented",
+        "news.upcoming",
+        "trade.stop_hunt",
+        "debrief.ready",
+    }
+)
+
+
+def _build_bilingual_inbox_notification(
+    event_type: str,
+    payload: dict[str, Any],
+) -> tuple[str, str, str]:
+    """Build (category, title, body_text) for persistent UserNotification rows."""
+    if event_type == "risk.alert":
+        dd = payload.get("daily_dd_pct", "-")
+        hp = payload.get("daily_hp_remaining_pct", "-")
+        return (
+            "RISK",
+            "⚠️ هشدار افت سرمایه | Risk Drawdown Alert",
+            f"افت روزانه به {dd}% رسیده و جان ریسک باقی‌مانده {hp}% است. | Daily drawdown at {dd}% ({hp}% HP remaining).",
+        )
+    if event_type == "tilt.alert":
+        score = payload.get("tilt_score", 0)
+        hp = payload.get("daily_hp_remaining_pct", "-")
+        return (
+            "RISK",
+            "🧠 هشدار فشار روانی معامله‌گر | Tilt Alert",
+            f"شاخص فشار روانی به {score}/100 رسید (جان ریسک {hp}%). لطفاً پیش از معامله بعدی مکث کنید. | Tilt meter reached {score}/100.",
+        )
+    if event_type == "risk.hard_locked":
+        mins = payload.get("duration_minutes", 30)
+        reason = payload.get("reason", "PROP_GUARD")
+        return (
+            "RISK",
+            "🔒 قفل حفاظتی متاتریدر فعال شد | Hard Lock Activated",
+            f"حساب برای {mins} دقیقه به دلیل {reason} قفل شد. | Account hard-locked for {mins}m ({reason}).",
+        )
+    if event_type == "mentor.commented":
+        mentor = str(payload.get("mentor_name") or "مربی")
+        sym = str(payload.get("symbol") or "")
+        txt = str(payload.get("comment_text") or "")[:240]
+        return (
+            "MENTOR",
+            f"🎓 نظر جدید مربی {mentor} ({sym}) | Mentor Note",
+            txt,
+        )
+    if event_type == "news.upcoming":
+        ccy = str(payload.get("currency") or "USD")
+        title = str(payload.get("title") or "Economic Event")
+        mins = payload.get("minutes_away", 15)
+        forecast = payload.get("forecast") or "-"
+        previous = payload.get("previous") or "-"
+        return (
+            "NEWS",
+            f"⏰ خبر مهم {ccy} تا {mins} دقیقه دیگر | Upcoming {ccy} News",
+            f"{title} • پیش‌بینی: {forecast} | قبلی: {previous} | In {mins}m",
+        )
+    if event_type == "trade.stop_hunt":
+        sym = str(payload.get("symbol") or "")
+        lot = payload.get("left_on_table_r", 0)
+        return (
+            "SYSTEM",
+            f"🎯 تشخیص شکار استاپ روی {sym} | Stop Hunt Detected",
+            f"پس از خروج با حد ضرر، قیمت تا {lot}R به هدف اولیه رسید. | Price reached TP after SL (+{lot}R).",
+        )
+    if event_type == "debrief.ready":
+        period = str(payload.get("period_type") or "DAILY")
+        leak = str(payload.get("biggest_leak_title") or "تحلیل آماده است")
+        return (
+            "DEBRIEF",
+            f"📋 گزارش هوشمند ({period}) آماده شد | AI Debrief Ready",
+            f"نکته کلیدی: {leak}",
+        )
+    return ("SYSTEM", f"EdgePulse • {event_type}", str(payload.get("symbol") or event_type))
 
 
 async def send_fcm_push(
@@ -98,6 +179,45 @@ class NotificationDispatcher:
         except Exception:
             return False
 
+    async def _persist_inbox_notification(
+        self,
+        db: AsyncSession,
+        user_id: UUID,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        commit: bool = True,
+    ) -> str | None:
+        if event_type not in INBOX_PERSISTED_EVENTS:
+            return None
+        category, title, body_text = _build_bilingual_inbox_notification(event_type, payload)
+        notif = UserNotification(
+            user_id=user_id,
+            broadcast_id=None,
+            category=category,
+            title=title[:200],
+            body_text=body_text,
+            media_type="TEXT",
+            is_read=False,
+        )
+        db.add(notif)
+        await db.flush()
+        if commit:
+            await db.commit()
+        await self.redis_mgr.publish_user_event(
+            str(user_id),
+            "notification.new",
+            {
+                "id": str(notif.id),
+                "category": notif.category,
+                "title": notif.title,
+                "body_text": notif.body_text,
+                "media_type": notif.media_type,
+                "created_at": notif.created_at.isoformat() if notif.created_at else datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        return str(notif.id)
+
     async def dispatch_trade_event(
         self,
         db: AsyncSession,
@@ -143,10 +263,15 @@ class NotificationDispatcher:
             )
             delivered_channels.append("FCM_SENT" if push_res.get("sent", 0) > 0 else "FCM_QUEUED")
 
+        notif_id = await self._persist_inbox_notification(db, user_id, event_type, payload)
+        if notif_id and "IN_APP" not in delivered_channels:
+            delivered_channels.append("IN_APP")
+
         return {
             "event_type": event_type,
             "throttled": throttled,
             "channels": delivered_channels,
+            "notification_id": notif_id,
             "ts": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -177,17 +302,32 @@ class NotificationDispatcher:
             delivered_channels.append("TELEGRAM")
 
         if "FCM" in channels and prefs and prefs.fcm_device_tokens:
+            push_title = (
+                f"EdgePulse News • {payload.get('currency', '')}"
+                if event_type == "news.upcoming"
+                else "EdgePulse Risk Guardian"
+            )
+            push_body = (
+                f"{payload.get('title', 'News')} in {payload.get('minutes_away', '')}m"
+                if event_type == "news.upcoming"
+                else f"{event_type} (HP: {payload.get('daily_hp_remaining_pct', '-')}%)"
+            )
             push_res = await send_fcm_push(
                 prefs.fcm_device_tokens,
-                title="EdgePulse Risk Guardian",
-                body=f"{event_type} (HP: {payload.get('daily_hp_remaining_pct', '-')}%)",
+                title=push_title,
+                body=push_body,
                 data_payload={"event_type": event_type, **payload},
                 http_client=self.fcm_client,
             )
             delivered_channels.append("FCM_SENT" if push_res.get("sent", 0) > 0 else "FCM_QUEUED")
 
+        notif_id = await self._persist_inbox_notification(db, user_id, event_type, payload)
+        if notif_id and "IN_APP" not in delivered_channels:
+            delivered_channels.append("IN_APP")
+
         return {
             "event_type": event_type,
             "channels": delivered_channels,
+            "notification_id": notif_id,
             "ts": datetime.now(timezone.utc).isoformat(),
         }

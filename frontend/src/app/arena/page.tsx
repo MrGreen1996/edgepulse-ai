@@ -18,6 +18,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { StyledSelect } from "@/components/ui/StyledSelect";
 import {
   apiClient,
   GamificationOverview,
@@ -25,7 +26,7 @@ import {
   MentorShareCreated,
   MentorShareSummary,
 } from "@/lib/api";
-import { dictionary } from "@/lib/i18n";
+import { dictionary, formatEnumLabel } from "@/lib/i18n";
 import { formatDateTime } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
 
@@ -140,9 +141,9 @@ export default function ArenaPage() {
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone="emerald">
                     <Trophy className="w-3.5 h-3.5" />
-                    <span>{overview.profile.level_rank}</span>
+                    <span>{formatEnumLabel(locale, "level_rank", overview.profile.level_rank)}</span>
                   </Badge>
-                  <Badge tone="cyan">{overview.profile.league_tier}</Badge>
+                  <Badge tone="cyan">{formatEnumLabel(locale, "league_tier", overview.profile.league_tier)}</Badge>
                   <Badge tone="amber" className="font-num">
                     <Flame className="w-3.5 h-3.5" />
                     <span>
@@ -151,7 +152,7 @@ export default function ArenaPage() {
                   </Badge>
                 </div>
                 <div className="text-xs font-num text-slate-300">
-                  {overview.profile.total_xp} / {overview.profile.next_rank_xp} XP
+                  {overview.profile.total_xp} / {overview.profile.next_rank_xp} {locale === "fa" ? "امتیاز" : "XP"}
                 </div>
               </div>
               <div className="h-2.5 rounded-full bg-slate-900 border border-[#1E293B] overflow-hidden">
@@ -183,9 +184,13 @@ export default function ArenaPage() {
                           className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3 space-y-2 text-xs"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-slate-100">{q.title}</span>
+                            <span className="font-semibold text-slate-100">
+                              {locale === "fa" ? q.title_fa || q.title : q.title_en || q.title}
+                            </span>
                             <div className="flex items-center gap-1.5 shrink-0">
-                              <Badge tone={q.status === "EARNED" ? "emerald" : "cyan"}>{q.status}</Badge>
+                              <Badge tone={q.status === "EARNED" ? "emerald" : "cyan"}>
+                                {formatEnumLabel(locale, "quest_status", q.status)}
+                              </Badge>
                               <Badge tone="amber" className="font-num">+{q.xp_reward} XP</Badge>
                             </div>
                           </div>
@@ -222,11 +227,15 @@ export default function ArenaPage() {
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-semibold text-emerald-300 flex items-center gap-1.5">
                             <Award className="w-3.5 h-3.5" />
-                            {b.title}
+                            {locale === "fa" ? b.title_fa || b.title : b.title_en || b.title}
                           </span>
                           <Badge tone="amber" className="font-num">+{b.xp_reward} XP</Badge>
                         </div>
-                        {b.description && <p className="text-slate-400 text-[11px]">{b.description}</p>}
+                        {(locale === "fa" ? b.description_fa || b.description : b.description_en || b.description) && (
+                          <p className="text-slate-400 text-[11px]">
+                            {locale === "fa" ? b.description_fa || b.description : b.description_en || b.description}
+                          </p>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -260,7 +269,10 @@ export default function ArenaPage() {
                         </Badge>
                       </div>
                       <div className="flex items-center justify-between font-num text-[11px] text-slate-400">
-                        <span>{row.level_rank} ({row.league_tier})</span>
+                        <span>
+                          {formatEnumLabel(locale, "level_rank", row.level_rank)} (
+                          {formatEnumLabel(locale, "league_tier", row.league_tier)})
+                        </span>
                         <span>{row.total_xp} XP • {row.total_r}R</span>
                       </div>
                     </div>
@@ -270,13 +282,13 @@ export default function ArenaPage() {
                   <table className="w-full text-start text-xs">
                     <thead className="border-b border-[#1E293B] text-slate-400">
                       <tr>
-                        <th className="py-2 px-3 text-start">Rank</th>
-                        <th className="py-2 px-3 text-start">Trader</th>
-                        <th className="py-2 px-3 text-start">League</th>
-                        <th className="py-2 px-3 text-start">Avg Discipline</th>
-                        <th className="py-2 px-3 text-start">XP</th>
-                        <th className="py-2 px-3 text-start">Total R</th>
-                        <th className="py-2 px-3 text-start">Streak</th>
+                        <th className="py-2 px-3 text-start">{locale === "fa" ? "رتبه" : "Rank"}</th>
+                        <th className="py-2 px-3 text-start">{locale === "fa" ? "معامله‌گر" : "Trader"}</th>
+                        <th className="py-2 px-3 text-start">{locale === "fa" ? "لیگ و سطح" : "League"}</th>
+                        <th className="py-2 px-3 text-start">{locale === "fa" ? "میانگین انضباط" : "Avg Discipline"}</th>
+                        <th className="py-2 px-3 text-start">{locale === "fa" ? "امتیاز" : "XP"}</th>
+                        <th className="py-2 px-3 text-start">{locale === "fa" ? "مجموع R" : "Total R"}</th>
+                        <th className="py-2 px-3 text-start">{locale === "fa" ? "تداوم" : "Streak"}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#1E293B]">
@@ -284,7 +296,10 @@ export default function ArenaPage() {
                         <tr key={row.rank} className={row.is_self ? "bg-emerald-500/10" : ""}>
                           <td className="py-2 px-3 font-num text-slate-300">#{row.rank}</td>
                           <td className="py-2 px-3 font-semibold text-slate-100">{row.handle}</td>
-                          <td className="py-2 px-3 text-slate-300">{row.level_rank} • {row.league_tier}</td>
+                          <td className="py-2 px-3 text-slate-300">
+                            {formatEnumLabel(locale, "level_rank", row.level_rank)} •{" "}
+                            {formatEnumLabel(locale, "league_tier", row.league_tier)}
+                          </td>
                           <td className="py-2 px-3 font-num text-cyan-300">{row.avg_discipline_score}/100</td>
                           <td className="py-2 px-3 font-num text-amber-300">{row.total_xp}</td>
                           <td className="py-2 px-3 font-num text-emerald-300">{row.total_r}R</td>
@@ -300,25 +315,29 @@ export default function ArenaPage() {
 
           {/* Mentor Portal Links & Verified Card */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <Card title={t.arena.mentorPortal} className="space-y-4">
+            <Card title={t.arena.mentorPortal} className="space-y-4 overflow-visible">
               <form onSubmit={handleCreateShare} className="space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1">Scope</label>
-                    <select
+                    <label className="block text-xs text-slate-400 mb-1.5">
+                      {locale === "fa" ? "محدوده دسترسی مربی" : "Access Scope"}
+                    </label>
+                    <StyledSelect
+                      ariaLabel={locale === "fa" ? "محدوده دسترسی مربی" : "Access Scope"}
                       value={scope}
-                      onChange={(e) =>
-                        setScope(e.target.value as "FULL_JOURNAL" | "PLAYBOOK_ONLY" | "VERIFIED_CARD")
+                      onChange={(val) =>
+                        setScope(val as "FULL_JOURNAL" | "PLAYBOOK_ONLY" | "VERIFIED_CARD")
                       }
-                      className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
-                    >
-                      <option value="FULL_JOURNAL">FULL_JOURNAL</option>
-                      <option value="PLAYBOOK_ONLY">PLAYBOOK_ONLY</option>
-                      <option value="VERIFIED_CARD">VERIFIED_CARD</option>
-                    </select>
+                      options={["FULL_JOURNAL", "PLAYBOOK_ONLY", "VERIFIED_CARD"].map((code) => ({
+                        value: code,
+                        label: formatEnumLabel(locale, "mentor_scope", code),
+                      }))}
+                    />
                   </div>
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1">Expires (days)</label>
+                    <label className="block text-xs text-slate-400 mb-1.5">
+                      {locale === "fa" ? "مدت اعتبار (روز)" : "Expires (days)"}
+                    </label>
                     <Input
                       type="number"
                       min={1}
@@ -347,7 +366,9 @@ export default function ArenaPage() {
 
               {createdShare && (
                 <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 space-y-2 text-xs">
-                  <div className="text-emerald-200 font-semibold">Mentor Public URL</div>
+                  <div className="text-emerald-200 font-semibold">
+                    {locale === "fa" ? "لینک عمومی اختصاصی مربی" : "Mentor Public URL"}
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <code className="flex-1 min-w-0 truncate rounded-lg bg-[#090D16] px-2.5 py-1.5 text-cyan-300 font-num">
                       {createdShare.public_url}
@@ -377,14 +398,20 @@ export default function ArenaPage() {
                   >
                     <div className="space-y-0.5">
                       <div className="flex items-center gap-2">
-                        <Badge tone="cyan">{s.scope}</Badge>
+                        <Badge tone="cyan">{formatEnumLabel(locale, "mentor_scope", s.scope)}</Badge>
                         <Badge tone={s.hide_balance ? "emerald" : "amber"}>
-                          {s.hide_balance ? "Balance Hidden" : "Full Metrics"}
+                          {s.hide_balance
+                            ? locale === "fa"
+                              ? "موجودی مخفی"
+                              : "Balance Hidden"
+                            : locale === "fa"
+                              ? "نمایش کامل آمار"
+                              : "Full Metrics"}
                         </Badge>
                       </div>
                       {s.expires_at && (
                         <div className="text-[11px] font-num text-slate-500">
-                          Exp: {formatDateTime(s.expires_at, locale)}
+                          {locale === "fa" ? "انقضا:" : "Expires:"} {formatDateTime(s.expires_at, locale)}
                         </div>
                       )}
                     </div>

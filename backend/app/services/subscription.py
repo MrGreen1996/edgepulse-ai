@@ -224,6 +224,10 @@ async def check_ai_quota_and_increment(
     amount: int = 1,
 ) -> tuple[UserSubscription, SubscriptionPlan]:
     sub, plan = await get_active_user_subscription(db, user_id)
+    user = await db.get(User, user_id)
+    if user is not None and (user.role or "").lower() == "admin":
+        return sub, plan
+
     limit = int(plan.monthly_ai_requests)
     used = int(sub.ai_requests_used_this_month or 0)
     if limit >= 0 and (used + amount) > limit:
@@ -248,6 +252,10 @@ async def check_account_limit(
     user_id: UUID,
 ) -> tuple[UserSubscription, SubscriptionPlan]:
     sub, plan = await get_active_user_subscription(db, user_id)
+    user = await db.get(User, user_id)
+    if user is not None and (user.role or "").lower() == "admin":
+        return sub, plan
+
     current_accounts = int(
         (
             await db.execute(

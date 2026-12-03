@@ -10,6 +10,7 @@ import {
   Layers,
   Loader2,
   Megaphone,
+  Pencil,
   Plus,
   Search,
   Send,
@@ -26,6 +27,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { SegmentedControl } from "@/components/ui/SegmentedControl";
+import { StyledSelect } from "@/components/ui/StyledSelect";
 import {
   AdminAuditLogItem,
   AdminBroadcastItem,
@@ -62,6 +65,11 @@ export default function AdminPanelPage() {
   const [assignPlanCode, setAssignPlanCode] = useState("PRO");
   const [assignExpiresDays, setAssignExpiresDays] = useState("30");
   const [assignResetQuota, setAssignResetQuota] = useState(true);
+  const [editModalUser, setEditModalUser] = useState<AdminUserItem | null>(null);
+  const [editFullName, setEditFullName] = useState("");
+  const [editLocale, setEditLocale] = useState<"fa" | "en">("fa");
+  const [editTimezone, setEditTimezone] = useState("UTC");
+  const [editRole, setEditRole] = useState<"trader" | "admin">("trader");
 
   // Plans
   const [plans, setPlans] = useState<SubscriptionPlanItem[]>([]);
@@ -75,7 +83,7 @@ export default function AdminPanelPage() {
 
   // Broadcasts
   const [broadcasts, setBroadcasts] = useState<AdminBroadcastItem[]>([]);
-  const [bcAudience, setBcAudience] = useState<"ALL" | "PLAN" | "USER">("ALL");
+  const [bcAudience, setBcAudience] = useState<"ALL" | "PLAN" | "USER" | "ACTIVE_ONLY" | "EA_CONNECTED">("ALL");
   const [bcTargetUserId, setBcTargetUserId] = useState("");
   const [bcTargetPlanCode, setBcTargetPlanCode] = useState("PRO");
   const [bcMediaType, setBcMediaType] = useState<"TEXT" | "PHOTO" | "VIDEO" | "VOICE" | "DOCUMENT">("TEXT");
@@ -257,6 +265,27 @@ export default function AdminPanelPage() {
     }
   };
 
+  const handleSaveUserEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editModalUser) return;
+    setStatusNotice(null);
+    try {
+      await apiClient.patchAdminUser(editModalUser.id, {
+        full_name: editFullName.trim() || null,
+        locale: editLocale,
+        timezone: editTimezone.trim() || "UTC",
+        role: editModalUser.id === user.id ? undefined : editRole,
+      });
+      setStatusNotice(isFa ? `مشخصات ${editModalUser.username} به‌روزرسانی شد.` : `Updated user ${editModalUser.username}.`);
+      setEditModalUser(null);
+      await loadAll();
+    } catch (err) {
+      setStatusNotice(
+        err instanceof Error ? err.message : isFa ? "خطا در ویرایش کاربر" : "Failed editing user",
+      );
+    }
+  };
+
   const handleSavePlanEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingPlan) return;
@@ -337,32 +366,71 @@ export default function AdminPanelPage() {
         </div>
       </div>
 
-      {/* Navigation Tabs */}
-      <div className="flex flex-wrap gap-2">
+      {/* Responsive 2-Column Visual Card Tabs (Zero Horizontal Scroll on Mobile) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
         {(
           [
-            { id: "overview", label: t.admin.tabs.overview, icon: Activity },
-            { id: "users", label: t.admin.tabs.users, icon: Users },
-            { id: "plans", label: t.admin.tabs.plans, icon: CreditCard },
-            { id: "broadcasts", label: t.admin.tabs.broadcasts, icon: Megaphone },
-            { id: "audit", label: t.admin.tabs.audit, icon: History },
+            {
+              id: "overview",
+              label: t.admin.tabs.overview,
+              icon: Activity,
+              tone: "border-emerald-500/50 bg-gradient-to-br from-emerald-500/20 via-emerald-500/10 to-slate-900/90 text-emerald-100 shadow-lg shadow-emerald-500/15",
+              iconBg: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+            },
+            {
+              id: "users",
+              label: t.admin.tabs.users,
+              icon: Users,
+              tone: "border-cyan-500/50 bg-gradient-to-br from-cyan-500/20 via-cyan-500/10 to-slate-900/90 text-cyan-100 shadow-lg shadow-cyan-500/15",
+              iconBg: "bg-cyan-500/20 text-cyan-300 border-cyan-500/40",
+            },
+            {
+              id: "plans",
+              label: t.admin.tabs.plans,
+              icon: CreditCard,
+              tone: "border-amber-500/50 bg-gradient-to-br from-amber-500/20 via-amber-500/10 to-slate-900/90 text-amber-100 shadow-lg shadow-amber-500/15",
+              iconBg: "bg-amber-500/20 text-amber-300 border-amber-500/40",
+            },
+            {
+              id: "broadcasts",
+              label: t.admin.tabs.broadcasts,
+              icon: Megaphone,
+              tone: "border-violet-500/50 bg-gradient-to-br from-violet-500/20 via-violet-500/10 to-slate-900/90 text-violet-100 shadow-lg shadow-violet-500/15",
+              iconBg: "bg-violet-500/20 text-violet-300 border-violet-500/40",
+            },
+            {
+              id: "audit",
+              label: t.admin.tabs.audit,
+              icon: History,
+              tone: "border-rose-500/50 bg-gradient-to-br from-rose-500/20 via-rose-500/10 to-slate-900/90 text-rose-100 shadow-lg shadow-rose-500/15",
+              iconBg: "bg-rose-500/20 text-rose-300 border-rose-500/40",
+            },
           ] as const
-        ).map((tb) => {
+        ).map((tb, idx) => {
           const Icon = tb.icon;
+          const active = tab === tb.id;
           return (
             <button
               key={tb.id}
               type="button"
               onClick={() => setTab(tb.id)}
               className={cn(
-                "flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium border cursor-pointer transition-colors",
-                tab === tb.id
-                  ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-300"
-                  : "bg-slate-900/70 border-[#1E293B] text-slate-300 hover:bg-slate-800",
+                "rounded-2xl p-3 text-start border transition-all duration-200 cursor-pointer flex items-center gap-2.5 min-w-0 hover:scale-[1.01] active:scale-[0.98]",
+                idx === 4 ? "col-span-2 sm:col-span-1" : "",
+                active
+                  ? tb.tone
+                  : "border-[#1E293B] bg-[#0B101C]/85 text-slate-400 hover:text-slate-200 hover:border-slate-700",
               )}
             >
-              <Icon className="w-3.5 h-3.5" />
-              <span>{tb.label}</span>
+              <span
+                className={cn(
+                  "w-8 h-8 rounded-xl border flex items-center justify-center shrink-0",
+                  active ? tb.iconBg : "bg-slate-900/80 border-slate-800 text-slate-400",
+                )}
+              >
+                <Icon className="w-4 h-4" />
+              </span>
+              <span className="text-xs font-semibold leading-snug line-clamp-2">{tb.label}</span>
             </button>
           );
         })}
@@ -429,7 +497,7 @@ export default function AdminPanelPage() {
 
       {tab === "users" && (
         <div className="space-y-4">
-          <Card className="p-3 sm:p-4">
+          <Card className="p-3 sm:p-4 overflow-visible">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute top-3 start-3" />
@@ -440,27 +508,29 @@ export default function AdminPanelPage() {
                   className="ps-9"
                 />
               </div>
-              <select
+              <StyledSelect
+                ariaLabel={isFa ? "فیلتر بسته اشتراک" : "Plan filter"}
                 value={planFilter}
-                onChange={(e) => setPlanFilter(e.target.value)}
-                className="h-10 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
-              >
-                <option value="ALL">{isFa ? "همه بسته‌ها" : "All Plans"}</option>
-                {plans.map((p) => (
-                  <option key={p.id} value={p.code}>
-                    {isFa ? p.name_fa : p.name_en} ({p.code})
-                  </option>
-                ))}
-              </select>
-              <select
+                onChange={(val) => setPlanFilter(val)}
+                options={[
+                  { value: "ALL", label: isFa ? "همه بسته‌ها" : "All Plans" },
+                  ...plans.map((p) => ({
+                    value: p.code,
+                    label: isFa ? p.name_fa : p.name_en,
+                    badge: p.code,
+                  })),
+                ]}
+              />
+              <StyledSelect
+                ariaLabel={isFa ? "فیلتر وضعیت کاربر" : "User status filter"}
                 value={activeFilter}
-                onChange={(e) => setActiveFilter(e.target.value)}
-                className="h-10 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
-              >
-                <option value="ALL">{isFa ? "همه وضعیت‌ها" : "All Statuses"}</option>
-                <option value="ACTIVE">{isFa ? "فقط فعال" : "Active Only"}</option>
-                <option value="BLOCKED">{isFa ? "فقط مسدود" : "Blocked Only"}</option>
-              </select>
+                onChange={(val) => setActiveFilter(val)}
+                options={[
+                  { value: "ALL", label: isFa ? "همه وضعیت‌ها" : "All Statuses" },
+                  { value: "ACTIVE", label: isFa ? "فقط فعال" : "Active Only" },
+                  { value: "BLOCKED", label: isFa ? "فقط مسدود" : "Blocked Only" },
+                ]}
+              />
             </div>
           </Card>
 
@@ -470,7 +540,9 @@ export default function AdminPanelPage() {
                 <div className="space-y-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-bold text-sm text-slate-100">{u.username}</span>
-                    <Badge tone={u.role === "admin" ? "cyan" : "neutral"}>{u.role}</Badge>
+                    <Badge tone={u.role === "admin" ? "cyan" : "neutral"}>
+                      {u.role === "admin" ? (isFa ? "مدیر" : "Admin") : isFa ? "معامله‌گر" : "Trader"}
+                    </Badge>
                     <Badge tone={u.is_active ? "emerald" : "crimson"}>
                       {u.is_active ? (isFa ? "فعال" : "Active") : (isFa ? "مسدود" : "Blocked")}
                     </Badge>
@@ -480,7 +552,7 @@ export default function AdminPanelPage() {
                   </div>
                   <div className="text-[11px] font-num text-slate-400 flex flex-wrap gap-3">
                     <span>{u.phone_number}</span>
-                    {u.telegram_id && <span>TG: {u.telegram_id}</span>}
+                    {u.telegram_id && <span>{isFa ? "تلگرام:" : "TG:"} {u.telegram_id}</span>}
                     <span>{isFa ? `حساب: ${u.accounts_count}` : `Accts: ${u.accounts_count}`}</span>
                     <span>{isFa ? `معامله: ${u.trades_count}` : `Trades: ${u.trades_count}`}</span>
                   </div>
@@ -490,6 +562,20 @@ export default function AdminPanelPage() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setEditModalUser(u);
+                      setEditFullName(u.full_name || "");
+                      setEditLocale((u.locale === "en" ? "en" : "fa"));
+                      setEditTimezone("UTC");
+                      setEditRole(u.role === "admin" ? "admin" : "trader");
+                    }}
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>{isFa ? "ویرایش" : "Edit"}</span>
+                  </Button>
                   <Button
                     size="sm"
                     variant="outline"
@@ -524,6 +610,63 @@ export default function AdminPanelPage() {
             ))}
           </div>
 
+          {editModalUser && (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+              <form
+                onSubmit={handleSaveUserEdit}
+                className="w-full max-w-md glass-card rounded-2xl p-5 space-y-4 border border-cyan-500/30"
+              >
+                <h3 className="text-sm font-bold text-slate-100">
+                  {isFa ? "ویرایش اطلاعات کاربر" : "Edit User"} — {editModalUser.username}
+                </h3>
+                <div className="space-y-3 text-xs">
+                  <div>
+                    <label className="block text-slate-400 mb-1.5">{isFa ? "نام و نام خانوادگی" : "Full Name"}</label>
+                    <Input value={editFullName} onChange={(e) => setEditFullName(e.target.value)} />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-slate-400 mb-1.5">{isFa ? "زبان" : "Locale"}</label>
+                      <SegmentedControl
+                        layoutId="admin-edit-locale"
+                        columns={2}
+                        value={editLocale}
+                        onChange={(val) => setEditLocale(val as "fa" | "en")}
+                        options={[
+                          { value: "fa", label: "فارسی", tone: "emerald" },
+                          { value: "en", label: "English", tone: "cyan" },
+                        ]}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1.5">{isFa ? "نقش" : "Role"}</label>
+                      <SegmentedControl
+                        layoutId="admin-edit-role"
+                        columns={2}
+                        value={editRole}
+                        onChange={(val) => setEditRole(val as "trader" | "admin")}
+                        options={[
+                          { value: "trader", label: isFa ? "معامله‌گر" : "Trader", tone: "cyan" },
+                          { value: "admin", label: isFa ? "مدیر" : "Admin", tone: "amber" },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1.5">{isFa ? "منطقه زمانی" : "Timezone"}</label>
+                    <Input value={editTimezone} onChange={(e) => setEditTimezone(e.target.value)} dir="ltr" />
+                  </div>
+                </div>
+                <div className="flex justify-end gap-2">
+                  <Button type="button" variant="ghost" onClick={() => setEditModalUser(null)}>
+                    {isFa ? "انصراف" : "Cancel"}
+                  </Button>
+                  <Button type="submit">{isFa ? "ذخیره تغییرات" : "Save Changes"}</Button>
+                </div>
+              </form>
+            </div>
+          )}
+
           {assignModalUser && (
             <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
               <form
@@ -535,18 +678,17 @@ export default function AdminPanelPage() {
                 </h3>
                 <div className="space-y-3 text-xs">
                   <div>
-                    <label className="block text-slate-400 mb-1">{isFa ? "انتخاب بسته" : "Select Plan"}</label>
-                    <select
+                    <label className="block text-slate-400 mb-1.5">{isFa ? "انتخاب بسته" : "Select Plan"}</label>
+                    <StyledSelect
+                      ariaLabel={isFa ? "انتخاب بسته" : "Select Plan"}
                       value={assignPlanCode}
-                      onChange={(e) => setAssignPlanCode(e.target.value)}
-                      className="w-full h-10 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-slate-200"
-                    >
-                      {plans.map((p) => (
-                        <option key={p.id} value={p.code}>
-                          {isFa ? p.name_fa : p.name_en} ({p.code} • {p.monthly_ai_requests} AI)
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => setAssignPlanCode(val)}
+                      options={plans.map((p) => ({
+                        value: p.code,
+                        label: isFa ? p.name_fa : p.name_en,
+                        badge: `${p.code} • ${p.monthly_ai_requests} AI`,
+                      }))}
+                    />
                   </div>
                   <div>
                     <label className="block text-slate-400 mb-1">{isFa ? "مدت اعتبار (روز)" : "Duration (days)"}</label>
@@ -684,70 +826,70 @@ export default function AdminPanelPage() {
 
       {tab === "broadcasts" && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <Card title={t.admin.sendBroadcast}>
+          <Card title={t.admin.sendBroadcast} className="overflow-visible">
             <form onSubmit={handleSendBroadcast} className="space-y-3 text-xs">
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
-                  <label className="block text-slate-400 mb-1">{isFa ? "مخاطبان" : "Audience"}</label>
-                  <select
+                  <label className="block text-slate-400 mb-1.5">{isFa ? "مخاطبان" : "Audience"}</label>
+                  <StyledSelect
+                    ariaLabel={isFa ? "مخاطبان" : "Audience"}
                     value={bcAudience}
-                    onChange={(e) => setBcAudience(e.target.value as "ALL" | "PLAN" | "USER")}
-                    className="w-full h-10 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-slate-200"
-                  >
-                    {(["ALL", "PLAN", "USER"] as const).map((a) => (
-                      <option key={a} value={a}>
-                        {formatEnumLabel(locale, "audience_type", a)}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) =>
+                      setBcAudience(val as "ALL" | "PLAN" | "USER" | "ACTIVE_ONLY" | "EA_CONNECTED")
+                    }
+                    options={(["ALL", "ACTIVE_ONLY", "EA_CONNECTED", "PLAN", "USER"] as const).map((a) => ({
+                      value: a,
+                      label: formatEnumLabel(locale, "audience_type", a),
+                    }))}
+                  />
                 </div>
                 <div>
-                  <label className="block text-slate-400 mb-1">{isFa ? "نوع پیام" : "Media Type"}</label>
-                  <select
+                  <label className="block text-slate-400 mb-1.5">{isFa ? "نوع پیام" : "Media Type"}</label>
+                  <StyledSelect
+                    ariaLabel={isFa ? "نوع پیام" : "Media Type"}
                     value={bcMediaType}
-                    onChange={(e) =>
+                    onChange={(val) =>
                       setBcMediaType(
-                        e.target.value as "TEXT" | "PHOTO" | "VIDEO" | "VOICE" | "DOCUMENT",
+                        val as "TEXT" | "PHOTO" | "VIDEO" | "VOICE" | "DOCUMENT",
                       )
                     }
-                    className="w-full h-10 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-slate-200"
-                  >
-                    {(["TEXT", "PHOTO", "VIDEO", "VOICE", "DOCUMENT"] as const).map((mt) => (
-                      <option key={mt} value={mt}>
-                        {formatEnumLabel(locale, "media_type", mt)}
-                      </option>
-                    ))}
-                  </select>
+                    options={(["TEXT", "PHOTO", "VIDEO", "VOICE", "DOCUMENT"] as const).map((mt) => ({
+                      value: mt,
+                      label: formatEnumLabel(locale, "media_type", mt),
+                    }))}
+                  />
                 </div>
               </div>
 
               {bcAudience === "PLAN" && (
-                <select
+                <StyledSelect
+                  ariaLabel={isFa ? "انتخاب بسته هدف" : "Target plan"}
                   value={bcTargetPlanCode}
-                  onChange={(e) => setBcTargetPlanCode(e.target.value)}
-                  className="w-full h-10 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-slate-200"
-                >
-                  {plans.map((p) => (
-                    <option key={p.id} value={p.code}>
-                      {isFa ? p.name_fa : p.name_en} ({p.code})
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setBcTargetPlanCode(val)}
+                  options={plans.map((p) => ({
+                    value: p.code,
+                    label: isFa ? p.name_fa : p.name_en,
+                    badge: p.code,
+                  }))}
+                />
               )}
 
               {bcAudience === "USER" && (
-                <select
+                <StyledSelect
+                  ariaLabel={isFa ? "انتخاب کاربر هدف" : "Target user"}
+                  searchable
                   value={bcTargetUserId}
-                  onChange={(e) => setBcTargetUserId(e.target.value)}
-                  className="w-full h-10 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-slate-200"
-                >
-                  <option value="">{isFa ? "کاربر را انتخاب کنید..." : "Select target user..."}</option>
-                  {users.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.username} ({u.phone_number})
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setBcTargetUserId(val)}
+                  placeholder={isFa ? "کاربر را انتخاب کنید..." : "Select target user..."}
+                  options={[
+                    { value: "", label: isFa ? "کاربر را انتخاب کنید..." : "Select target user..." },
+                    ...users.map((u) => ({
+                      value: u.id,
+                      label: u.username,
+                      sublabel: u.phone_number,
+                    })),
+                  ]}
+                />
               )}
 
               <Input

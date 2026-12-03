@@ -4,7 +4,7 @@ import html
 import logging
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -17,13 +17,14 @@ from app.core.config import Settings, get_settings
 from app.core.redis import RedisManager
 from app.core.responses import AppError
 from app.models.admin import AdminBroadcast, SubscriptionPlan, UserNotification, UserSubscription
+from app.models.trading import TradingAccount
 from app.models.user import User
 from app.services.storage import SupabaseStorageClient, storage_client
 from app.services.subscription import ensure_default_plans_seeded
 
 logger = logging.getLogger(__name__)
 
-VALID_AUDIENCES: frozenset[str] = frozenset({"ALL", "PLAN", "USER"})
+VALID_AUDIENCES: frozenset[str] = frozenset({"ALL", "PLAN", "USER", "ACTIVE_ONLY", "EA_CONNECTED"})
 VALID_MEDIA_TYPES: frozenset[str] = frozenset({"TEXT", "PHOTO", "VIDEO", "VOICE", "DOCUMENT"})
 TELEGRAM_METHOD_BY_MEDIA: dict[str, tuple[str, str]] = {
     "PHOTO": ("sendPhoto", "photo"),
@@ -89,6 +90,11 @@ class AdminBroadcastService:
                 )
             return [user]
 
+        if aud == "ALL":
+            return list(
+                (await db.execute(select(User).order_by(User.created_at.desc()))).scalars().all()
+            )
+
         users = list(
             (
                 await db.execute(
@@ -98,8 +104,23 @@ class AdminBroadcastService:
             .scalars()
             .all()
         )
-        if aud == "ALL":
+        if aud == "ACTIVE_ONLY":
             return users
+
+        if aud == "EA_CONNECTED":
+            cutoff = datetime.now(timezone.utc) - timedelta(minutes=15)
+            connected_uids = set(
+                (
+                    await db.execute(
+                        select(TradingAccount.user_id).where(
+                            TradingAccount.last_heartbeat_at >= cutoff,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [u for u in users if u.id in connected_uids]
 
         desired_code = (target_plan_code or "").strip().upper()
         if not desired_code:

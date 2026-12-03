@@ -894,7 +894,20 @@ async def ea_history_import(
                 item.mae_pips,
             )
         )
-        has_ohlc_enrichment = bool(has_excursions or item.pre_entry_bars or item.post_exit_bars or item.atr_entry)
+        has_ohlc_enrichment = bool(
+            has_excursions
+            or item.pre_entry_bars
+            or item.in_trade_bars
+            or item.post_exit_bars
+            or item.atr_entry
+        )
+        resolved_entry_tf = (
+            item.entry_tf
+            or (item.in_trade_bars[0].timeframe if item.in_trade_bars else None)
+            or (item.pre_entry_bars[0].timeframe if item.pre_entry_bars else None)
+            or (item.post_exit_bars[0].timeframe if item.post_exit_bars else None)
+            or "M15"
+        ).strip().upper()[:10]
 
         existing = existing_by_ticket.get(item.broker_ticket)
         if existing is not None:
@@ -907,6 +920,8 @@ async def ea_history_import(
             existing.swap = item.swap
             existing.close_time = close_dt
             existing.holding_seconds = holding_secs
+            if existing.entry_tf is None or not preserve_live:
+                existing.entry_tf = resolved_entry_tf
             if existing.initial_sl is None and item.initial_sl is not None:
                 existing.initial_sl = item.initial_sl
                 existing.final_sl = existing.final_sl or item.initial_sl
@@ -934,6 +949,7 @@ async def ea_history_import(
                 direction=item.direction,
                 order_type=item.order_type,
                 status="CLOSED",
+                entry_tf=resolved_entry_tf,
                 open_time=open_dt,
                 close_time=close_dt,
                 session=detect_session(open_dt),
@@ -1007,6 +1023,19 @@ async def ea_history_import(
             open_time=open_dt,
             close_time=close_dt,
         )
+
+        for phase_name, phase_bars in (
+            ("PRE_ENTRY", item.pre_entry_bars),
+            ("IN_TRADE", item.in_trade_bars),
+            ("POST_EXIT", item.post_exit_bars),
+        ):
+            if phase_bars:
+                await bulk_insert_candles(
+                    db=db,
+                    trade_id=trade.id,
+                    bar_phase=phase_name,
+                    bars=phase_bars,
+                )
 
         if item.post_exit_bars:
             await _upsert_post_exit_analysis(
@@ -1133,6 +1162,20 @@ async def ea_event_post_exit_bars(
             "ai_micro_report": evaluation["ai_micro_report"],
         },
     )
+    if evaluation.get("hit_tp_after_sl"):
+        dispatcher = NotificationDispatcher(redis_mgr)
+        await dispatcher.dispatch_risk_event(
+            db=db,
+            user_id=account.user_id,
+            event_type="trade.stop_hunt",
+            payload={
+                "trade_id": str(trade.id),
+                "symbol": trade.symbol,
+                "bars_evaluated": evaluation["bars_evaluated"],
+                "left_on_table_r": evaluation["left_on_table_r"],
+                "stop_hunt_distance_atr": evaluation.get("stop_hunt_distance_atr"),
+            },
+        )
     return api_success(
         data={
             "trade_id": str(trade.id),

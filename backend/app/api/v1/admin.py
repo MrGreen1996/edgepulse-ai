@@ -48,6 +48,14 @@ class UpdateUserRoleRequest(BaseModel):
     role: Literal["trader", "admin"]
 
 
+class AdminUserPatchRequest(BaseModel):
+    full_name: str | None = Field(default=None, max_length=160)
+    locale: Literal["fa", "en"] | None = None
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    role: Literal["trader", "admin"] | None = None
+    is_active: bool | None = None
+
+
 class AssignSubscriptionRequest(BaseModel):
     plan_code: str = Field(..., min_length=2, max_length=64)
     expires_days: int | None = Field(default=30, ge=1, le=3650)
@@ -87,7 +95,7 @@ class AdminPlanPatchRequest(BaseModel):
 
 
 class AdminBroadcastJsonRequest(BaseModel):
-    audience_type: Literal["ALL", "PLAN", "USER"] = "ALL"
+    audience_type: Literal["ALL", "PLAN", "USER", "ACTIVE_ONLY", "EA_CONNECTED"] = "ALL"
     target_user_id: UUID | None = None
     target_plan_code: str | None = Field(default=None, max_length=64)
     media_type: Literal["TEXT", "PHOTO", "VIDEO", "VOICE", "DOCUMENT"] = "TEXT"
@@ -544,6 +552,70 @@ async def update_user_role(
     )
     await db.commit()
     return api_success({"user_id": str(user.id), "role": user.role})
+
+
+@router.patch("/users/{user_id}")
+async def admin_patch_user(
+    user_id: UUID,
+    body: AdminUserPatchRequest,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await db.get(User, user_id)
+    if user is None:
+        raise AppError(code="USER_NOT_FOUND", message="User not found", status_code=status.HTTP_404_NOT_FOUND)
+
+    if user_id == admin.id:
+        if body.role is not None and body.role != "admin":
+            raise AppError(
+                code="CANNOT_DEMOTE_SELF",
+                message="Administrators cannot demote their own role",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+        if body.is_active is False:
+            raise AppError(
+                code="CANNOT_BLOCK_SELF",
+                message="Administrators cannot deactivate their own account",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+    changed: dict[str, Any] = {}
+    if body.full_name is not None:
+        user.full_name = body.full_name.strip() or None
+        changed["full_name"] = user.full_name
+    if body.locale is not None:
+        user.locale = body.locale
+        changed["locale"] = user.locale
+    if body.timezone is not None:
+        user.timezone = body.timezone.strip()[:64]
+        changed["timezone"] = user.timezone
+    if body.role is not None:
+        user.role = body.role
+        changed["role"] = user.role
+    if body.is_active is not None:
+        user.is_active = body.is_active
+        changed["is_active"] = bool(user.is_active)
+
+    _record_audit_log(
+        db,
+        admin_user_id=admin.id,
+        action="USER_PROFILE_UPDATED",
+        target_type="USER",
+        target_id=str(user.id),
+        details=changed,
+    )
+    await db.commit()
+    await db.refresh(user)
+    return api_success(
+        {
+            "id": str(user.id),
+            "full_name": user.full_name,
+            "locale": user.locale,
+            "timezone": user.timezone,
+            "role": user.role,
+            "is_active": bool(user.is_active),
+        }
+    )
 
 
 @router.post("/users/{user_id}/subscription")

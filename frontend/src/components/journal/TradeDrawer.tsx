@@ -23,8 +23,10 @@ import { TradeReplayPlayer } from "@/components/journal/TradeReplayPlayer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { SegmentedControl } from "@/components/ui/SegmentedControl";
+import { StyledSelect } from "@/components/ui/StyledSelect";
 import { apiClient, PlaybookItem, TradeDetail } from "@/lib/api";
-import { dictionary } from "@/lib/i18n";
+import { dictionary, formatEnumLabel } from "@/lib/i18n";
 import { formatDateTime, formatMoney, formatPrice, formatR } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
 
@@ -94,6 +96,8 @@ export function TradeDrawer({
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [visionLoading, setVisionLoading] = useState(false);
   const [visionError, setVisionError] = useState<string | null>(null);
+  const [shotLoading, setShotLoading] = useState(false);
+  const [shotMsg, setShotMsg] = useState<string | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
@@ -273,9 +277,39 @@ export function TradeDrawer({
       setDetail(refreshed.data);
       onSaved();
     } catch (err) {
-      setVisionError(err instanceof Error ? err.message : "Vision audit failed");
+      setVisionError(
+        err instanceof Error
+          ? err.message
+          : locale === "fa"
+            ? "خطا در ممیزی هوشمند تصویر"
+            : "Vision audit failed",
+      );
     } finally {
       setVisionLoading(false);
+    }
+  };
+
+  const handleRequestScreenshot = async () => {
+    if (!tradeId) return;
+    setShotLoading(true);
+    setShotMsg(null);
+    try {
+      await apiClient.requestTradeScreenshot(tradeId);
+      setShotMsg(
+        locale === "fa"
+          ? "دستور عکسبرداری برای متاتریدر ثبت شد؛ طی چند ثانیه تصویر نمودار بارگذاری می‌شود."
+          : "Screenshot command queued for MetaTrader; chart image will arrive shortly.",
+      );
+    } catch (err) {
+      setShotMsg(
+        err instanceof Error
+          ? err.message
+          : locale === "fa"
+            ? "خطا در ارسال دستور تصویر نمودار"
+            : "Failed requesting chart screenshot",
+      );
+    } finally {
+      setShotLoading(false);
     }
   };
 
@@ -309,70 +343,68 @@ export function TradeDrawer({
             animate={{ x: 0 }}
             exit={{ x: locale === "fa" ? "-100%" : "100%" }}
             transition={{ type: "spring", stiffness: 260, damping: 28 }}
-            className="relative z-10 w-full sm:max-w-3xl bg-[#0B101C] border-s border-[#1E293B] h-full overflow-y-auto overflow-x-hidden p-4 sm:p-6 space-y-5"
+            className="relative z-10 w-full sm:max-w-3xl bg-[#0B101C] border-s border-[#1E293B] h-[100dvh] max-h-[100dvh] flex flex-col overflow-hidden"
           >
-            <div className="flex items-center justify-between border-b border-[#1E293B] pb-4 gap-2">
-              <div className="min-w-0">
-                <h2 className="text-base font-bold text-slate-100">{t.journal.drawerTitle}</h2>
-                {detail && (
-                  <div className="text-xs text-slate-400 font-num mt-0.5 flex flex-wrap items-center gap-2">
-                    <span>
-                      #{detail.broker_ticket} • {detail.symbol} • {detail.direction}
-                    </span>
-                    {detail.discipline_score !== null && detail.discipline_score !== undefined && (
-                      <Badge tone={detail.discipline_score >= 80 ? "emerald" : detail.discipline_score >= 55 ? "amber" : "crimson"}>
-                        <Award className="w-3 h-3 me-1 inline" />
-                        {t.journal.disciplineScore}: {detail.discipline_score}/100
-                      </Badge>
-                    )}
-                    {regimeName && <Badge tone="cyan">{regimeName}</Badge>}
-                    {isNewsTrade && (
-                      <Badge tone="amber">
-                        <Newspaper className="w-3 h-3 me-1 inline" />
-                        {nearestNewsTitle || "NEWS WINDOW"}
-                      </Badge>
-                    )}
-                  </div>
-                )}
+            {/* Sticky Drawer Header & 2-Tab Switcher */}
+            <div className="shrink-0 p-4 sm:p-5 border-b border-[#1E293B] bg-[#0B101C]/95 backdrop-blur-md space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h2 className="text-base font-bold text-slate-100">{t.journal.drawerTitle}</h2>
+                  {detail && (
+                    <div className="text-xs text-slate-400 font-num mt-0.5 flex flex-wrap items-center gap-1.5">
+                      <span>
+                        #{detail.broker_ticket} • {detail.symbol} • {formatEnumLabel(locale, "direction", detail.direction)}
+                      </span>
+                      {detail.discipline_score !== null && detail.discipline_score !== undefined && (
+                        <Badge tone={detail.discipline_score >= 80 ? "emerald" : detail.discipline_score >= 55 ? "amber" : "crimson"}>
+                          <Award className="w-3 h-3 me-1 inline" />
+                          {t.journal.disciplineScore}: {detail.discipline_score}/100
+                        </Badge>
+                      )}
+                      {regimeName && <Badge tone="cyan">{formatEnumLabel(locale, "regime", regimeName)}</Badge>}
+                      {isNewsTrade && (
+                        <Badge tone="amber">
+                          <Newspaper className="w-3 h-3 me-1 inline" />
+                          {nearestNewsTitle || (locale === "fa" ? "پنجره خبر" : "News Window")}
+                        </Badge>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  aria-label={locale === "fa" ? "بستن پنجره معامله" : "Close trade detail"}
+                  onClick={onClose}
+                  className="p-2 rounded-xl border border-[#1E293B] text-slate-300 hover:bg-slate-800 cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <button
-                type="button"
-                aria-label="Close trade detail"
-                onClick={onClose}
-                className="p-2 rounded-xl border border-[#1E293B] text-slate-300 hover:bg-slate-800 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+
+              <SegmentedControl
+                layoutId="trade-drawer-tabs"
+                columns={2}
+                value={activeTab}
+                onChange={(val) => setActiveTab(val as "details" | "replay")}
+                options={[
+                  {
+                    value: "details",
+                    label: t.journal.detailsTab,
+                    icon: <Activity className="w-3.5 h-3.5" />,
+                    tone: "emerald",
+                  },
+                  {
+                    value: "replay",
+                    label: t.journal.replayTab,
+                    icon: <PlayCircle className="w-3.5 h-3.5" />,
+                    tone: "cyan",
+                  },
+                ]}
+              />
             </div>
 
-            {/* Sub-Tab Switcher: Details & Journal vs Candle Replay */}
-            <div className="flex flex-nowrap overflow-x-auto no-scrollbar items-center gap-2 border-b border-[#1E293B] pb-3">
-              <button
-                type="button"
-                onClick={() => setActiveTab("details")}
-                className={`shrink-0 whitespace-nowrap px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 cursor-pointer transition-colors ${
-                  activeTab === "details"
-                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                    : "text-slate-400 hover:text-slate-200 border border-transparent"
-                }`}
-              >
-                <Activity className="w-3.5 h-3.5 shrink-0" />
-                <span>{t.journal.detailsTab}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab("replay")}
-                className={`shrink-0 whitespace-nowrap px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 cursor-pointer transition-colors ${
-                  activeTab === "replay"
-                    ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
-                    : "text-slate-400 hover:text-slate-200 border border-transparent"
-                }`}
-              >
-                <PlayCircle className="w-3.5 h-3.5 shrink-0" />
-                <span>{t.journal.replayTab}</span>
-              </button>
-            </div>
-
+            {/* Scrollable Body */}
+            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 sm:p-6 pb-8 space-y-5">
             {activeTab === "replay" ? (
               <TradeReplayPlayer tradeId={tradeId} />
             ) : loading && !detail ? (
@@ -425,16 +457,24 @@ export function TradeDrawer({
                           key={pe.id}
                           className="rounded-xl border border-[#1E293B] bg-[#111827]/70 p-3 space-y-1 text-xs"
                         >
-                          <div className="flex items-center justify-between">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
                               <Badge tone={pe.hit_tp_after_sl ? "crimson" : "cyan"}>{pe.window_type}</Badge>
-                              {pe.hit_tp_after_sl && <Badge tone="crimson">STOP HUNT</Badge>}
+                              {pe.hit_tp_after_sl && (
+                                <Badge tone="crimson">{locale === "fa" ? "شکار حد ضرر" : "Stop Hunt"}</Badge>
+                              )}
                             </div>
                             <span className="font-num text-slate-400">
-                              {pe.bars_evaluated} bars | LOT: {pe.left_on_table_r ?? 0}R
+                              {pe.bars_evaluated} {locale === "fa" ? "کندل" : "bars"} | {locale === "fa" ? "سود جاگذاشته:" : "Left on Table:"} {pe.left_on_table_r ?? 0}R
                             </span>
                           </div>
-                          {pe.ai_micro_report && <p className="text-slate-300">{pe.ai_micro_report}</p>}
+                          {(locale === "fa" ? pe.ai_micro_report_fa || pe.ai_micro_report : pe.ai_micro_report_en || pe.ai_micro_report) && (
+                            <p className="text-slate-300">
+                              {locale === "fa"
+                                ? pe.ai_micro_report_fa || pe.ai_micro_report
+                                : pe.ai_micro_report_en || pe.ai_micro_report}
+                            </p>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -460,10 +500,10 @@ export function TradeDrawer({
                           <div className="flex flex-wrap items-center gap-2 min-w-0">
                             <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                             <Badge tone={iv.intervention_type === "SL_WIDENED" ? "crimson" : "amber"}>
-                              {iv.intervention_type}
+                              {formatEnumLabel(locale, "intervention", iv.intervention_type)}
                             </Badge>
                             <span className="font-num text-slate-300">
-                              SL: {formatPrice(iv.old_sl)} → {formatPrice(iv.new_sl)}
+                              {locale === "fa" ? "حد ضرر:" : "SL:"} {formatPrice(iv.old_sl)} → {formatPrice(iv.new_sl)}
                             </span>
                           </div>
                           <span className="font-num text-slate-500 shrink-0">
@@ -481,24 +521,48 @@ export function TradeDrawer({
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                       {t.journal.screenshots}
                     </h3>
-                    {detail.media.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button
                         type="button"
                         size="sm"
                         variant="outline"
-                        disabled={visionLoading}
-                        onClick={() => void handleRunVisionAudit()}
+                        disabled={shotLoading}
+                        onClick={() => void handleRequestScreenshot()}
                         className="gap-1.5 text-xs"
                       >
-                        {visionLoading ? (
+                        {shotLoading ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : (
-                          <Eye className="w-3.5 h-3.5 text-cyan-400" />
+                          <ImageIcon className="w-3.5 h-3.5 text-emerald-400" />
                         )}
-                        <span>{visionLoading ? t.journal.auditing : t.journal.runVisionAudit}</span>
+                        <span>
+                          {locale === "fa" ? "دریافت تصویر نمودار از متاتریدر" : "Request Chart Screenshot"}
+                        </span>
                       </Button>
-                    )}
+                      {detail.media.length > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={visionLoading}
+                          onClick={() => void handleRunVisionAudit()}
+                          className="gap-1.5 text-xs"
+                        >
+                          {visionLoading ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5 text-cyan-400" />
+                          )}
+                          <span>{visionLoading ? t.journal.auditing : t.journal.runVisionAudit}</span>
+                        </Button>
+                      )}
+                    </div>
                   </div>
+                  {shotMsg && (
+                    <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                      {shotMsg}
+                    </div>
+                  )}
                   {visionError && (
                     <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
                       {visionError}
@@ -518,7 +582,7 @@ export function TradeDrawer({
                                   : "crimson"
                             }
                           >
-                            {detail.journal_entry.ai_vision_audit.verdict}
+                            {formatEnumLabel(locale, "verdict", detail.journal_entry.ai_vision_audit.verdict)}
                           </Badge>
                           <Badge tone="cyan" className="font-num">
                             {detail.journal_entry.ai_vision_audit.alignment_score}/100
@@ -549,9 +613,11 @@ export function TradeDrawer({
                     </div>
                   )}
                   {detail.media.length === 0 ? (
-                    <div className="text-xs text-slate-500 rounded-xl border border-[#1E293B] p-3 flex items-center gap-2">
-                      <ImageIcon className="w-4 h-4" />
-                      <span>{t.journal.noMedia}</span>
+                    <div className="text-xs text-slate-400 rounded-xl border border-[#1E293B] bg-[#090D16]/60 p-3 flex flex-wrap items-center justify-between gap-2">
+                      <span className="flex items-center gap-2">
+                        <ImageIcon className="w-4 h-4 text-slate-500" />
+                        <span>{t.journal.noMedia}</span>
+                      </span>
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -617,7 +683,7 @@ export function TradeDrawer({
                 </div>
 
                 {/* Quick Journal Form */}
-                <form onSubmit={handleSave} className="glass-card rounded-2xl p-4 space-y-4">
+                <form id="trade-journal-form" onSubmit={handleSave} className="glass-card rounded-2xl p-4 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-sm font-semibold text-slate-100">{t.journal.quickJournal}</h3>
                     <div className="flex flex-wrap items-center gap-2">
@@ -696,19 +762,21 @@ export function TradeDrawer({
                   {/* Playbook Selector & Checklist */}
                   <div className="space-y-3 rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3">
                     <div>
-                      <label className="block text-xs text-slate-400 mb-1">{t.journal.playbookSelect}</label>
-                      <select
+                      <label className="block text-xs text-slate-400 mb-1.5">{t.journal.playbookSelect}</label>
+                      <StyledSelect
+                        ariaLabel={t.journal.playbookSelect}
+                        searchable={playbooks.length > 5}
                         value={setupId}
-                        onChange={(e) => setSetupId(e.target.value)}
-                        className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
-                      >
-                        <option value="">{t.journal.noPlaybook}</option>
-                        {playbooks.map((pb) => (
-                          <option key={pb.id} value={pb.id}>
-                            {pb.name} {pb.style_category ? `(${pb.style_category})` : ""}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={(val) => setSetupId(val)}
+                        options={[
+                          { value: "", label: t.journal.noPlaybook },
+                          ...playbooks.map((pb) => ({
+                            value: pb.id,
+                            label: pb.name,
+                            badge: pb.style_category || undefined,
+                          })),
+                        ]}
+                      />
                     </div>
 
                     {selectedPlaybook && selectedPlaybook.checklist_items.length > 0 && (
@@ -736,7 +804,9 @@ export function TradeDrawer({
                                   />
                                   <span>{item.label}</span>
                                 </span>
-                                <span className="font-num text-[10px] text-slate-500">w:{item.weight}</span>
+                                <span className="font-num text-[10px] text-slate-500">
+                                  {locale === "fa" ? "وزن" : "wt"}: {item.weight}
+                                </span>
                               </label>
                             );
                           })}
@@ -747,23 +817,22 @@ export function TradeDrawer({
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
-                      <label className="block text-xs text-slate-400 mb-1">{t.journal.htfBias}</label>
-                      <select
+                      <label className="block text-xs text-slate-400 mb-1.5">{t.journal.htfBias}</label>
+                      <StyledSelect
+                        ariaLabel={t.journal.htfBias}
                         value={htfBias}
-                        onChange={(e) =>
-                          setHtfBias(e.target.value as "BULLISH" | "BEARISH" | "NEUTRAL" | "")
-                        }
-                        className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
-                      >
-                        <option value="">—</option>
-                        <option value="BULLISH">BULLISH</option>
-                        <option value="BEARISH">BEARISH</option>
-                        <option value="NEUTRAL">NEUTRAL</option>
-                      </select>
+                        onChange={(val) => setHtfBias(val as "BULLISH" | "BEARISH" | "NEUTRAL" | "")}
+                        options={[
+                          { value: "", label: "—" },
+                          { value: "BULLISH", label: formatEnumLabel(locale, "htf_bias", "BULLISH") },
+                          { value: "BEARISH", label: formatEnumLabel(locale, "htf_bias", "BEARISH") },
+                          { value: "NEUTRAL", label: formatEnumLabel(locale, "htf_bias", "NEUTRAL") },
+                        ]}
+                      />
                     </div>
 
                     <div>
-                      <label className="block text-xs text-slate-400 mb-1">{t.journal.confidence}</label>
+                      <label className="block text-xs text-slate-400 mb-1.5">{t.journal.confidence}</label>
                       <Input
                         type="number"
                         min={0}
@@ -774,81 +843,76 @@ export function TradeDrawer({
                     </div>
 
                     <div>
-                      <label className="block text-xs text-slate-400 mb-1">{t.journal.errorCategory}</label>
-                      <select
+                      <label className="block text-xs text-slate-400 mb-1.5">{t.journal.errorCategory}</label>
+                      <StyledSelect
+                        ariaLabel={t.journal.errorCategory}
                         value={errorCategory}
-                        onChange={(e) =>
-                          setErrorCategory(e.target.value as "NONE" | "SYSTEMIC_STOP" | "HUMAN_ERROR")
+                        onChange={(val) =>
+                          setErrorCategory(val as "NONE" | "SYSTEMIC_STOP" | "HUMAN_ERROR")
                         }
-                        className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
-                      >
-                        <option value="NONE">NONE</option>
-                        <option value="SYSTEMIC_STOP">SYSTEMIC_STOP</option>
-                        <option value="HUMAN_ERROR">HUMAN_ERROR</option>
-                      </select>
+                        options={[
+                          { value: "NONE", label: formatEnumLabel(locale, "error_category", "NONE") },
+                          { value: "SYSTEMIC_STOP", label: formatEnumLabel(locale, "error_category", "SYSTEMIC_STOP") },
+                          { value: "HUMAN_ERROR", label: formatEnumLabel(locale, "error_category", "HUMAN_ERROR") },
+                        ]}
+                      />
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
-                      <label className="block text-xs text-slate-400 mb-1">{t.journal.emotionBefore}</label>
-                      <select
+                      <label className="block text-xs text-slate-400 mb-1.5">{t.journal.emotionBefore}</label>
+                      <StyledSelect
+                        ariaLabel={t.journal.emotionBefore}
                         value={emotionBefore}
-                        onChange={(e) => setEmotionBefore(e.target.value)}
-                        className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
-                      >
-                        <option value="CALM">CALM</option>
-                        <option value="DISCIPLINED">DISCIPLINED</option>
-                        <option value="FOMO">FOMO</option>
-                        <option value="FEAR">FEAR</option>
-                        <option value="REVENGE">REVENGE</option>
-                      </select>
+                        onChange={(val) => setEmotionBefore(val)}
+                        options={["CALM", "DISCIPLINED", "FOMO", "FEAR", "REVENGE"].map((code) => ({
+                          value: code,
+                          label: formatEnumLabel(locale, "emotion", code),
+                        }))}
+                      />
                     </div>
 
                     <div>
-                      <label className="block text-xs text-slate-400 mb-1">{t.journal.emotionDuring}</label>
-                      <select
+                      <label className="block text-xs text-slate-400 mb-1.5">{t.journal.emotionDuring}</label>
+                      <StyledSelect
+                        ariaLabel={t.journal.emotionDuring}
                         value={emotionDuring}
-                        onChange={(e) => setEmotionDuring(e.target.value)}
-                        className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
-                      >
-                        <option value="CALM">CALM</option>
-                        <option value="PATIENT">PATIENT</option>
-                        <option value="ANXIOUS">ANXIOUS</option>
-                        <option value="GREED">GREED</option>
-                        <option value="TILT">TILT</option>
-                      </select>
+                        onChange={(val) => setEmotionDuring(val)}
+                        options={["CALM", "PATIENT", "ANXIOUS", "GREED", "TILT"].map((code) => ({
+                          value: code,
+                          label: formatEnumLabel(locale, "emotion", code),
+                        }))}
+                      />
                     </div>
 
                     <div>
-                      <label className="block text-xs text-slate-400 mb-1">{t.journal.emotionAfter}</label>
-                      <select
+                      <label className="block text-xs text-slate-400 mb-1.5">{t.journal.emotionAfter}</label>
+                      <StyledSelect
+                        ariaLabel={t.journal.emotionAfter}
                         value={emotionAfter}
-                        onChange={(e) => setEmotionAfter(e.target.value)}
-                        className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
-                      >
-                        <option value="SATISFIED">SATISFIED</option>
-                        <option value="DISCIPLINED">DISCIPLINED</option>
-                        <option value="REGRET">REGRET</option>
-                        <option value="FRUSTRATED">FRUSTRATED</option>
-                        <option value="RELIEVED">RELIEVED</option>
-                      </select>
+                        onChange={(val) => setEmotionAfter(val)}
+                        options={["SATISFIED", "DISCIPLINED", "REGRET", "FRUSTRATED", "RELIEVED"].map((code) => ({
+                          value: code,
+                          label: formatEnumLabel(locale, "emotion", code),
+                        }))}
+                      />
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs text-slate-400 mb-1">{t.journal.slReason}</label>
+                      <label className="block text-xs text-slate-400 mb-1.5">{t.journal.slReason}</label>
                       <Input value={slReason} onChange={(e) => setSlReason(e.target.value)} />
                     </div>
                     <div>
-                      <label className="block text-xs text-slate-400 mb-1">{t.journal.tpReason}</label>
+                      <label className="block text-xs text-slate-400 mb-1.5">{t.journal.tpReason}</label>
                       <Input value={tpReason} onChange={(e) => setTpReason(e.target.value)} />
                     </div>
                   </div>
 
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1">{t.journal.notes}</label>
+                    <label className="block text-xs text-slate-400 mb-1.5">{t.journal.notes}</label>
                     <textarea
                       rows={3}
                       value={notes}
@@ -856,13 +920,24 @@ export function TradeDrawer({
                       className="w-full rounded-xl border border-[#1E293B] bg-[#090D16]/80 p-3 text-sm text-slate-100 focus:border-cyan-500/70 focus:outline-none"
                     />
                   </div>
-
-                  <Button type="submit" disabled={saving} className="w-full">
-                    {saving ? t.journal.saving : t.journal.saveJournal}
-                  </Button>
                 </form>
               </>
             ) : null}
+            </div>
+
+            {/* Sticky Bottom Footer Save Bar */}
+            {activeTab === "details" && detail && (
+              <div className="shrink-0 p-3.5 sm:p-4 border-t border-[#1E293B] bg-[#0B101C]/95 backdrop-blur-md pb-[calc(0.875rem+env(safe-area-inset-bottom))]">
+                <Button
+                  type="submit"
+                  form="trade-journal-form"
+                  disabled={saving}
+                  className="w-full h-11 text-sm font-semibold shadow-lg shadow-emerald-500/20"
+                >
+                  {saving ? t.journal.saving : t.journal.saveJournal}
+                </Button>
+              </div>
+            )}
           </motion.div>
         </div>
       )}

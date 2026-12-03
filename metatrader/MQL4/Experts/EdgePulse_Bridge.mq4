@@ -4,7 +4,7 @@
 //|     MT4 Real-Time Telemetry, Tick MFE/MAE, Screenshots & Lock    |
 //+------------------------------------------------------------------+
 #property copyright "EdgePulse AI"
-#property version   "1.01"
+#property version   "1.10"
 #property strict
 
 #include <EdgePulse_Common.mqh>
@@ -13,6 +13,8 @@ input string          ServerURL              = "https://journal.samogroup.compan
 input string          EA_API_Token           = "";
 input ENUM_TIMEFRAMES HTF_Analysis_Timeframe = PERIOD_H1;
 input bool            EnableAutoScreenshots  = true;
+input string          ScreenshotTemplateName = "";
+input int             MaxHistoryScreenshots  = 25;
 input bool            EnableHardLock         = true;
 input bool            ShowOnChartHUD         = true;
 input int             HUD_Scale_Pct          = 100;
@@ -221,7 +223,12 @@ void SyncOrderLifecycle()
             string resp = "";
             EP_SendJsonRequest(ServerURL, "/ea/events/trade-opened", EA_API_Token, payload, resp, true);
             if(EnableAutoScreenshots)
-               EP_CaptureAndUploadScreenshots(ServerURL, EA_API_Token, ticket, sym, (ENUM_TIMEFRAMES)Period(), HTF_Analysis_Timeframe, "EA_OPEN");
+               EP_CaptureAndUploadScreenshots(
+                  ServerURL, EA_API_Token, ticket, sym, (ENUM_TIMEFRAMES)Period(), HTF_Analysis_Timeframe,
+                  "EA_OPEN", g_openTrades[idx].direction, g_openTrades[idx].openTime, 0,
+                  OrderOpenPrice(), 0.0, OrderStopLoss(), OrderTakeProfit(), OrderLots(),
+                  0.0, 0.0, 0.0, ScreenshotTemplateName
+               );
             EP_SaveTicketExcursions((long)AccountNumber(), g_openTrades);
          }
          else
@@ -356,7 +363,20 @@ void SyncOrderLifecycle()
          string resp = "";
          EP_SendJsonRequest(ServerURL, "/ea/events/trade-closed", EA_API_Token, cPayload, resp, true);
          if(EnableAutoScreenshots)
-            EP_CaptureAndUploadScreenshots(ServerURL, EA_API_Token, ticket, sym, (ENUM_TIMEFRAMES)Period(), HTF_Analysis_Timeframe, "EA_CLOSE");
+         {
+            double balBase = MathMax(1.0, AccountBalance() - netPnl);
+            double pnlPct = (netPnl / balBase) * 100.0;
+            double riskDist = (g_openTrades[i].sl > 0.0) ? MathAbs(g_openTrades[i].entryPrice - g_openTrades[i].sl) : 0.0;
+            double rrReal = (riskDist > 0.0)
+               ? (((g_openTrades[i].direction == "BUY") ? (OrderClosePrice() - g_openTrades[i].entryPrice) : (g_openTrades[i].entryPrice - OrderClosePrice())) / riskDist)
+               : 0.0;
+            EP_CaptureAndUploadScreenshots(
+               ServerURL, EA_API_Token, ticket, sym, (ENUM_TIMEFRAMES)Period(), HTF_Analysis_Timeframe,
+               "EA_CLOSE", g_openTrades[i].direction, g_openTrades[i].openTime, OrderCloseTime(),
+               g_openTrades[i].entryPrice, OrderClosePrice(), OrderStopLoss(), OrderTakeProfit(),
+               OrderLots(), netPnl, pnlPct, rrReal, ScreenshotTemplateName
+            );
+         }
          MarkTicketKnownClosed(ticket);
       }
 
@@ -445,7 +465,41 @@ void ProcessServerCommands(string hbResponse)
          string postResp = "";
          EP_SendJsonRequest(ServerURL, "/ea/events/post-exit-bars", EA_API_Token, postBody, postResp, true);
          if(EnableAutoScreenshots && ticket > 0)
-            EP_CaptureAndUploadScreenshots(ServerURL, EA_API_Token, ticket, sym, tf, HTF_Analysis_Timeframe, "EA_POST_EXIT");
+         {
+            EP_CaptureAndUploadScreenshots(
+               ServerURL, EA_API_Token, ticket, sym, tf, HTF_Analysis_Timeframe,
+               "EA_POST_EXIT", "BUY", 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ScreenshotTemplateName
+            );
+         }
+      }
+      else if(cmdType == "CAPTURE_TRADE_SCREENSHOT")
+      {
+         long   ticket   = EP_JsonGetLong(chunks[i], "broker_ticket", 0);
+         string sym      = EP_JsonGetString(chunks[i], "symbol", Symbol());
+         string dir      = EP_JsonGetString(chunks[i], "direction", "BUY");
+         string tfStr    = EP_JsonGetString(chunks[i], "entry_tf", "M15");
+         long   openUnix = EP_JsonGetLong(chunks[i], "open_time_unix", 0);
+         long   closeUnix = EP_JsonGetLong(chunks[i], "close_time_unix", 0);
+         double entryPx  = EP_JsonGetDouble(chunks[i], "entry_price", 0.0);
+         double exitPx   = EP_JsonGetDouble(chunks[i], "exit_price", 0.0);
+         double sl       = EP_JsonGetDouble(chunks[i], "sl", 0.0);
+         double tp       = EP_JsonGetDouble(chunks[i], "tp", 0.0);
+         double vol      = EP_JsonGetDouble(chunks[i], "volume", 0.01);
+         double netPnl   = EP_JsonGetDouble(chunks[i], "net_pnl", 0.0);
+         double pnlPct   = EP_JsonGetDouble(chunks[i], "pnl_pct", 0.0);
+         double rr       = EP_JsonGetDouble(chunks[i], "rr_realized", 0.0);
+         ENUM_TIMEFRAMES tf = EP_StringToTimeframe(tfStr);
+         datetime openBr  = (openUnix > 0) ? EP_UtcToBrokerTime((datetime)openUnix) : 0;
+         datetime closeBr = (closeUnix > 0) ? EP_UtcToBrokerTime((datetime)closeUnix) : 0;
+         if(ticket > 0)
+         {
+            EP_CaptureAnnotatedShot(
+               ServerURL, EA_API_Token, ticket, sym, tf,
+               (closeBr > 0 ? "EA_CLOSE_ENTRY_TF" : "EA_OPEN_ENTRY_TF"),
+               (closeBr > 0 ? "CLOSE" : "OPEN"),
+               dir, openBr, closeBr, entryPx, exitPx, sl, tp, vol, netPnl, pnlPct, rr, ScreenshotTemplateName
+            );
+         }
       }
 
       if(cmdId != "")
@@ -519,6 +573,7 @@ void ImportEnrichedHistoryBatches(int lookbackDays = 365)
    string batchItems = "";
    int batchCount = 0;
    int seenCount = 0;
+   double histBalBase = MathMax(1.0, AccountBalance());
 
    for(int i = 0; i < total; i++)
    {
@@ -528,20 +583,24 @@ void ImportEnrichedHistoryBatches(int lookbackDays = 365)
       if(cutoff > 0 && OrderCloseTime() < cutoff) continue;
       seenCount++;
 
+      long   hTicket    = (long)OrderTicket();
+      string hSym       = OrderSymbol();
+      string hDir       = (orderType == OP_BUY ? "BUY" : "SELL");
+      datetime hOpenTm  = OrderOpenTime();
+      datetime hCloseTm = OrderCloseTime();
+      double hVol       = OrderLots();
+      double hEntryPx   = OrderOpenPrice();
+      double hExitPx    = OrderClosePrice();
+      double hSl        = OrderStopLoss();
+      double hTp        = OrderTakeProfit();
+      double hComm      = OrderCommission();
+      double hSwap      = OrderSwap();
+      double hGross     = OrderProfit();
+      double hNet       = hGross + hComm + hSwap;
+
       string item = EP_BuildEnrichedHistoryItemJson(
-         (long)OrderTicket(),
-         OrderSymbol(),
-         (orderType == OP_BUY ? "BUY" : "SELL"),
-         OrderOpenTime(),
-         OrderCloseTime(),
-         OrderLots(),
-         OrderOpenPrice(),
-         OrderClosePrice(),
-         OrderStopLoss(),
-         OrderTakeProfit(),
-         OrderCommission(),
-         OrderSwap(),
-         OrderProfit()
+         hTicket, hSym, hDir, hOpenTm, hCloseTm,
+         hVol, hEntryPx, hExitPx, hSl, hTp, hComm, hSwap, hGross
       );
 
       if(batchCount > 0) batchItems += ",";
@@ -556,6 +615,26 @@ void ImportEnrichedHistoryBatches(int lookbackDays = 365)
             sentTotal += batchCount;
          batchItems = "";
          batchCount = 0;
+      }
+
+      if(EnableAutoScreenshots && MaxHistoryScreenshots > 0 && seenCount > MathMax(0, candidateCount - MaxHistoryScreenshots))
+      {
+         ENUM_TIMEFRAMES shotTf = EP_OptimalHistoryTimeframe(hSym, hOpenTm, hCloseTm);
+         double hRisk = (hSl > 0.0) ? MathAbs(hEntryPx - hSl) : 0.0;
+         double hRr = (hRisk > 0.0)
+            ? (((hDir == "BUY") ? (hExitPx - hEntryPx) : (hEntryPx - hExitPx)) / hRisk)
+            : 0.0;
+         double hPct = (hNet / histBalBase) * 100.0;
+         EP_CaptureAndUploadScreenshots(
+            ServerURL, EA_API_Token, hTicket, hSym, shotTf, HTF_Analysis_Timeframe,
+            "EA_OPEN", hDir, hOpenTm, hCloseTm, hEntryPx, hExitPx, hSl, hTp, hVol,
+            hNet, hPct, hRr, ScreenshotTemplateName
+         );
+         EP_CaptureAnnotatedShot(
+            ServerURL, EA_API_Token, hTicket, hSym, shotTf,
+            "EA_CLOSE_ENTRY_TF", "CLOSE", hDir, hOpenTm, hCloseTm,
+            hEntryPx, hExitPx, hSl, hTp, hVol, hNet, hPct, hRr, ScreenshotTemplateName
+         );
       }
    }
    g_hud.statusText = StringFormat("Synced %d", sentTotal);

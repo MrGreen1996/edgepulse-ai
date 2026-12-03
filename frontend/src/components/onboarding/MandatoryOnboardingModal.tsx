@@ -31,7 +31,7 @@ interface ScenarioQuestion {
   options: Array<{ score: number; label_fa: string; label_en: string }>;
 }
 
-const SCENARIO_QUESTIONS: ScenarioQuestion[] = [
+export const SCENARIO_QUESTIONS: ScenarioQuestion[] = [
   {
     id: "patience",
     title_fa: "۱. معامله در سود است (+1R) اما هنوز به هدف نهایی نرسیده و یک کندل برگشتی می‌بینید؛ معمولاً چه کار می‌کنید؟",
@@ -104,8 +104,9 @@ export function MandatoryOnboardingModal() {
   });
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [adminDismissed, setAdminDismissed] = useState(false);
 
-  if (!user || user.onboarding_completed) {
+  if (!user || user.onboarding_completed || adminDismissed) {
     return null;
   }
 
@@ -187,9 +188,23 @@ export function MandatoryOnboardingModal() {
             <Sparkles className="w-3.5 h-3.5" />
             <span>{t.onboarding.badge}</span>
           </Badge>
-          <span className="text-xs font-num text-slate-400">
-            {t.onboarding.stepLabel} {step} {t.onboarding.of} 5
-          </span>
+          <div className="flex items-center gap-2">
+            {user.role === "admin" && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminDismissed(true);
+                  updateUser({ onboarding_completed: true });
+                }}
+                className="text-[11px] px-2.5 py-1 rounded-lg border border-slate-700 bg-slate-800/70 text-slate-300 hover:text-emerald-300 cursor-pointer"
+              >
+                {isFa ? "رد کردن موقت (مدیر)" : "Bypass (Admin)"}
+              </button>
+            )}
+            <span className="text-xs font-num text-slate-400">
+              {t.onboarding.stepLabel} {step} {t.onboarding.of} 5
+            </span>
+          </div>
         </div>
 
         <div className="h-2 rounded-full bg-slate-900 border border-[#1E293B] overflow-hidden mb-6">

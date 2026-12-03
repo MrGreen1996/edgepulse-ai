@@ -14,7 +14,8 @@ from app.api.deps import get_current_user, get_db, get_journal_actor, get_redis
 from app.core.redis import RedisManager
 from app.core.responses import AppError, api_success
 from app.models.analytics import Playbook
-from app.models.trading import PostExitAnalysis, Trade, TradeCandle, TradeJournalEntry
+from app.models.ea import EaCommandQueue
+from app.models.trading import PostExitAnalysis, Trade, TradeCandle, TradeJournalEntry, TradingAccount
 from app.models.user import MentorShareAndComment, User
 from app.schemas.trades import (
     TradeDetailOut,
@@ -91,6 +92,29 @@ router = APIRouter(prefix="/trades", tags=["Trades & Journal"])
 
 def get_storage() -> SupabaseStorageClient:
     return storage_client
+
+
+def _resolve_post_exit_bilingual(pe: PostExitAnalysis) -> tuple[str, str]:
+    en = pe.ai_micro_report or "No post-exit bars received yet."
+    bars = int(pe.bars_evaluated or 0)
+    lot = float(to_float(pe.left_on_table_r) or 0.0)
+    mfe = to_float(pe.max_favorable_after_exit_r)
+    if pe.hit_tp_after_sl:
+        fa = f"شکار حد ضرر تشخیص داده شد: پس از خروج با استاپ، قیمت در {bars} کندل به هدف اولیه رسید"
+        if mfe is not None:
+            fa += f" (حداکثر حرکت پس از خروج: {mfe:.2f}R)."
+        return fa, en
+    if lot >= 0.5:
+        return (
+            f"سود جاگذاشته پس از خروج: قیمت طی {bars} کندل به اندازه {lot:.2f}R در جهت سود ادامه یافت.",
+            en,
+        )
+    if bars > 0:
+        return (
+            f"تایید کیفیت خروج: حرکت پس از خروج طی {bars} کندل در محدوده {lot:.2f}R باقی ماند.",
+            en,
+        )
+    return "هنوز کندل‌های پس از خروج دریافت نشده‌اند.", en
 
 
 def _encode_cursor(sort_dt: datetime, row_id: UUID) -> str:
@@ -262,6 +286,8 @@ async def get_trade_detail(
             "left_on_table_r": to_float(pe.left_on_table_r),
             "stop_hunt_distance_atr": to_float(pe.stop_hunt_distance_atr),
             "ai_micro_report": pe.ai_micro_report,
+            "ai_micro_report_fa": _resolve_post_exit_bilingual(pe)[0],
+            "ai_micro_report_en": _resolve_post_exit_bilingual(pe)[1],
             "evaluated_at": ensure_utc(pe.evaluated_at).isoformat() if pe.evaluated_at else None,
         }
         for pe in pe_rows
@@ -740,6 +766,8 @@ async def get_trade_replay(
                     "left_on_table_r": to_float(pe.left_on_table_r),
                     "stop_hunt_distance_atr": to_float(pe.stop_hunt_distance_atr),
                     "ai_micro_report": pe.ai_micro_report,
+                    "ai_micro_report_fa": _resolve_post_exit_bilingual(pe)[0],
+                    "ai_micro_report_en": _resolve_post_exit_bilingual(pe)[1],
                 }
                 for pe in pe_rows
             ],
@@ -754,4 +782,76 @@ async def get_trade_replay(
                 "checklist_snapshot": je.checklist_snapshot if je else None,
             },
         }
+    )
+
+
+@router.post("/{trade_id}/request-screenshot", status_code=status.HTTP_202_ACCEPTED)
+async def request_trade_screenshot(
+    trade_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
+):
+    trade = (
+        await db.execute(
+            select(Trade).where(Trade.id == trade_id, Trade.user_id == current_user.id)
+        )
+    ).scalar_one_or_none()
+    if trade is None:
+        raise AppError(
+            code="TRADE_NOT_FOUND",
+            message="Trade not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    account = await db.get(TradingAccount, trade.account_id)
+    bal = to_float(account.current_balance if account else None) or to_float(account.initial_balance if account else None) or 10000.0
+    net_pnl = to_float(trade.net_pnl) or 0.0
+    pnl_pct = round((net_pnl / max(1.0, bal)) * 100.0, 2)
+    sl_val = to_float(trade.final_sl) or to_float(trade.initial_sl) or 0.0
+    tp_val = to_float(trade.final_tp) or to_float(trade.initial_tp) or 0.0
+
+    cmd = EaCommandQueue(
+        account_id=trade.account_id,
+        command_type="CAPTURE_TRADE_SCREENSHOT",
+        payload={
+            "trade_id": str(trade.id),
+            "broker_ticket": trade.broker_ticket,
+            "symbol": trade.symbol,
+            "direction": trade.direction,
+            "entry_tf": trade.entry_tf or "M15",
+            "open_time_unix": int(ensure_utc(trade.open_time).timestamp()) if trade.open_time else 0,
+            "close_time_unix": int(ensure_utc(trade.close_time).timestamp()) if trade.close_time else 0,
+            "entry_price": to_float(trade.actual_entry_price) or 0.0,
+            "exit_price": to_float(trade.exit_price) or 0.0,
+            "sl": sl_val,
+            "tp": tp_val,
+            "volume": to_float(trade.volume_lots) or 0.01,
+            "net_pnl": net_pnl,
+            "pnl_pct": pnl_pct,
+            "rr_realized": to_float(trade.rr_realized) or 0.0,
+        },
+        status="PENDING",
+    )
+    db.add(cmd)
+    await db.commit()
+    await db.refresh(cmd)
+
+    await redis_mgr.publish_user_event(
+        str(current_user.id),
+        "command.queued",
+        {
+            "command_id": str(cmd.id),
+            "command_type": "CAPTURE_TRADE_SCREENSHOT",
+            "trade_id": str(trade.id),
+        },
+    )
+    return api_success(
+        {
+            "command_id": str(cmd.id),
+            "command_type": "CAPTURE_TRADE_SCREENSHOT",
+            "trade_id": str(trade.id),
+            "status": cmd.status,
+        },
+        status_code=status.HTTP_202_ACCEPTED,
     )

@@ -294,7 +294,7 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
   if (error || !replay) {
     return (
       <div className="rounded-2xl border border-red-500/30 bg-red-500/10 p-4 text-xs text-red-300">
-        {error || "Replay data unavailable"}
+        {error || (locale === "fa" ? "داده‌های بازپخش در دسترس نیست." : "Replay data unavailable")}
       </div>
     );
   }
@@ -303,32 +303,58 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
     return (
       <div className="rounded-2xl border border-[#1E293B] bg-[#090D16] p-8 text-center text-xs text-slate-400">
         {locale === "fa"
-          ? "هنوز کندلی (PRE_ENTRY / IN_TRADE / POST_EXIT) برای بازپخش این معامله دریافت نشده است."
+          ? "هنوز کندلی (قبل از ورود، حین معامله یا پس از خروج) برای بازپخش این معامله دریافت نشده است."
           : "No OHLCV replay bars have been ingested for this trade yet."}
       </div>
     );
   }
 
+  const phaseLabelMap: Record<string, string> =
+    locale === "fa"
+      ? {
+          PRE_ENTRY: "پیش از ورود",
+          IN_TRADE: "در جریان معامله",
+          POST_EXIT: "پس از خروج",
+          POST_EXIT_FIXED_30M: "۳۰ دقیقه بعد از خروج",
+          POST_EXIT_ADAPTIVE_BARS: "پس از خروج (تطبیقی)",
+        }
+      : {
+          PRE_ENTRY: "Pre-Entry",
+          IN_TRADE: "In-Trade",
+          POST_EXIT: "Post-Exit",
+          POST_EXIT_FIXED_30M: "Post-Exit 30m",
+          POST_EXIT_ADAPTIVE_BARS: "Post-Exit Adaptive",
+        };
+
   return (
     <div className="space-y-4">
       <div className="glass-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Badge tone="cyan">{replay.trade.symbol}</Badge>
           <Badge tone={replay.trade.direction === "BUY" ? "emerald" : "crimson"}>
-            {replay.trade.direction}
+            {replay.trade.direction === "BUY"
+              ? locale === "fa"
+                ? "خرید"
+                : "Buy"
+              : locale === "fa"
+                ? "فروش"
+                : "Sell"}
           </Badge>
           <Badge tone="neutral">{replay.trade.entry_tf}</Badge>
-          {currentCandle && <Badge tone="amber">{currentCandle.bar_phase}</Badge>}
+          {currentCandle && (
+            <Badge tone="amber">{phaseLabelMap[currentCandle.bar_phase] || currentCandle.bar_phase}</Badge>
+          )}
         </div>
         <div className="flex items-center gap-3 text-xs font-num">
           <span className="text-slate-400">
-            PnL:{" "}
+            {locale === "fa" ? "سود/زیان:" : "PnL:"}{" "}
             <strong className={(replay.trade.net_pnl ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}>
               {formatMoney(replay.trade.net_pnl)}
             </strong>
           </span>
           <span className="text-slate-400">
-            R: <strong className="text-cyan-300">{formatR(replay.trade.rr_realized)}</strong>
+            {locale === "fa" ? "ریسک به ریوارد:" : "R:"}{" "}
+            <strong className="text-cyan-300">{formatR(replay.trade.rr_realized)}</strong>
           </span>
         </div>
       </div>
@@ -375,7 +401,15 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
               className="gap-1.5"
             >
               {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              <span>{playing ? "Pause" : "Play"}</span>
+              <span>
+                {playing
+                  ? locale === "fa"
+                    ? "توقف"
+                    : "Pause"
+                  : locale === "fa"
+                    ? "پخش"
+                    : "Play"}
+              </span>
             </Button>
             <Button
               type="button"
@@ -446,10 +480,17 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
               <div className="flex items-center justify-between">
                 <Badge tone={pe.hit_tp_after_sl ? "crimson" : "cyan"}>{pe.window_type}</Badge>
                 <span className="font-num text-slate-400">
-                  {pe.bars_evaluated} bars | LOT: {pe.left_on_table_r ?? 0}R
+                  {pe.bars_evaluated} {locale === "fa" ? "کندل" : "bars"} |{" "}
+                  {locale === "fa" ? "سود جاگذاشته:" : "LOT:"} {pe.left_on_table_r ?? 0}R
                 </span>
               </div>
-              {pe.ai_micro_report && <p className="text-slate-300">{pe.ai_micro_report}</p>}
+              {(locale === "fa" ? pe.ai_micro_report_fa || pe.ai_micro_report : pe.ai_micro_report_en || pe.ai_micro_report) && (
+                <p className="text-slate-300">
+                  {locale === "fa"
+                    ? pe.ai_micro_report_fa || pe.ai_micro_report
+                    : pe.ai_micro_report_en || pe.ai_micro_report}
+                </p>
+              )}
             </div>
           ))}
         </div>

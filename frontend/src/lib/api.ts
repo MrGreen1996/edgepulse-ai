@@ -196,6 +196,8 @@ export interface PostExitAnalysisItem {
   left_on_table_r: number | null;
   stop_hunt_distance_atr: number | null;
   ai_micro_report: string | null;
+  ai_micro_report_fa?: string | null;
+  ai_micro_report_en?: string | null;
   evaluated_at?: string | null;
 }
 
@@ -721,6 +723,8 @@ export interface GamificationOverview {
     id: string;
     code: string;
     title: string;
+    title_fa?: string;
+    title_en?: string;
     description: string | null;
     progress_current: number;
     progress_target: number;
@@ -733,7 +737,11 @@ export interface GamificationOverview {
     id: string;
     code: string;
     title: string;
+    title_fa?: string;
+    title_en?: string;
     description: string | null;
+    description_fa?: string | null;
+    description_en?: string | null;
     xp_reward: number;
     earned_at: string | null;
   }>;
@@ -799,6 +807,8 @@ export interface RiskAccountStatus {
     severity: string;
     points: number;
     detail: string;
+    detail_fa?: string;
+    detail_en?: string;
   }>;
   consecutive_losses: number;
   enforcement_mode: string;
@@ -1217,6 +1227,11 @@ export const apiClient = {
   },
   getTradeDetail: (tradeId: string) => apiRequest<TradeDetail>(`/trades/${tradeId}`),
   getTradeReplay: (tradeId: string) => apiRequest<TradeReplayResponse>(`/trades/${tradeId}/replay`),
+  requestTradeScreenshot: (tradeId: string) =>
+    apiRequest<{ command_id: string; command_type: string; trade_id: string; status: string }>(
+      `/trades/${tradeId}/request-screenshot`,
+      { method: "POST" },
+    ),
   patchTradeJournal: (
     tradeId: string,
     payload: {
@@ -1515,6 +1530,27 @@ export const apiClient = {
       method: "PATCH",
       body: JSON.stringify({ role }),
     }),
+  patchAdminUser: (
+    userId: string,
+    payload: {
+      full_name?: string | null;
+      locale?: "fa" | "en";
+      timezone?: string;
+      role?: "trader" | "admin";
+      is_active?: boolean;
+    },
+  ) =>
+    apiRequest<{
+      id: string;
+      full_name: string | null;
+      locale: string;
+      timezone: string;
+      role: string;
+      is_active: boolean;
+    }>(`/admin/users/${userId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
   assignAdminUserSubscription: (
     userId: string,
     payload: { plan_code: string; expires_days?: number | null; admin_notes?: string | null; reset_quota?: boolean },
@@ -1539,7 +1575,7 @@ export const apiClient = {
       body: JSON.stringify(payload),
     }),
   sendAdminBroadcastJson: (payload: {
-    audience_type: "ALL" | "PLAN" | "USER";
+    audience_type: "ALL" | "PLAN" | "USER" | "ACTIVE_ONLY" | "EA_CONNECTED";
     target_user_id?: string | null;
     target_plan_code?: string | null;
     media_type: "TEXT";

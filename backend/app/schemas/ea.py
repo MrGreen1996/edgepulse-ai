@@ -156,7 +156,9 @@ class EaHistoryTradeIn(BaseModel):
     atr_entry: Decimal | None = None
     data_source: Literal["LIVE_EA", "MT_HISTORY_ENRICHED", "MT_HISTORY_BASIC"] | None = None
     mfe_precision: Literal["TICK_EXACT", "BAR_OHLC", "NONE"] | None = None
+    entry_tf: str | None = Field(default=None, max_length=10)
     pre_entry_bars: list[CandleBarIn] = Field(default_factory=list, max_length=60)
+    in_trade_bars: list[CandleBarIn] = Field(default_factory=list, max_length=150)
     post_exit_bars: list[CandleBarIn] = Field(default_factory=list, max_length=30)
 
     @field_validator("initial_sl", "initial_tp", mode="after")

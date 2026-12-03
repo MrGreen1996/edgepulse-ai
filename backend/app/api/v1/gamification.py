@@ -19,6 +19,33 @@ from app.services.quant_engine import ensure_utc
 
 router = APIRouter(prefix="/gamification", tags=["Process Gamification"])
 
+BADGE_TRANSLATIONS: dict[str, tuple[str, str, str, str]] = {
+    "SNIPER": (
+        "ورود دقیق (اسنایپر)",
+        "Sniper Entry",
+        "میانگین دقت ورود >= ۸۵٪ در ۱۰ معامله متوالی.",
+        "Average entry efficiency >= 85% over 10 trades.",
+    ),
+    "SET_AND_FORGET_PRO": (
+        "حرفه‌ای بدون دستکاری",
+        "Set & Forget Pro",
+        "۱۰ معامله پیاپی بدون تغییر دستی حد ضرر یا حد سود.",
+        "10 consecutive trades with zero manual interventions.",
+    ),
+    "IRON_NERVES": (
+        "اعصاب فولادین",
+        "Iron Nerves",
+        "مدیریت ۳ ضرر متوالی با امتیاز انضباط بالای ۸۰ و بدون افزایش حجم.",
+        "3 consecutive losses handled with >= 80 discipline score and zero revenge sizing.",
+    ),
+    "JOURNAL_MASTER": (
+        "استاد ژورنال‌نویسی",
+        "Journal Master",
+        "تکمیل مستمر یادداشت و ثبت احساسات در ۷ معامله متوالی.",
+        "Consistent completed journaling streak across consecutive trades.",
+    ),
+}
+
 
 @router.get("/overview")
 async def get_gamification_overview(
@@ -49,6 +76,8 @@ async def get_gamification_overview(
             "id": str(r.id),
             "code": r.code,
             "title": r.title,
+            "title_fa": r.description if r.description and any("\u0600" <= ch <= "\u06ff" for ch in r.description) else r.title,
+            "title_en": r.title,
             "description": r.description,
             "progress_current": r.progress_current,
             "progress_target": r.progress_target,
@@ -66,6 +95,10 @@ async def get_gamification_overview(
             "code": r.code,
             "title": r.title,
             "description": r.description,
+            "title_fa": BADGE_TRANSLATIONS.get(r.code.upper(), (r.title, r.title, r.description or "", r.description or ""))[0],
+            "title_en": BADGE_TRANSLATIONS.get(r.code.upper(), (r.title, r.title, r.description or "", r.description or ""))[1],
+            "description_fa": BADGE_TRANSLATIONS.get(r.code.upper(), (r.title, r.title, r.description or "", r.description or ""))[2],
+            "description_en": BADGE_TRANSLATIONS.get(r.code.upper(), (r.title, r.title, r.description or "", r.description or ""))[3],
             "xp_reward": r.xp_reward,
             "earned_at": ensure_utc(r.earned_at).isoformat() if r.earned_at else None,
         }

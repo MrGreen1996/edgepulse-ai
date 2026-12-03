@@ -19,13 +19,15 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { SegmentedControl } from "@/components/ui/SegmentedControl";
+import { StyledSelect } from "@/components/ui/StyledSelect";
 import {
   apiClient,
   EconomicEventItem,
   RiskAccountStatus,
   RiskPropProfile,
 } from "@/lib/api";
-import { dictionary } from "@/lib/i18n";
+import { dictionary, formatEnumLabel } from "@/lib/i18n";
 import { formatDateTime } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
 
@@ -133,7 +135,13 @@ export default function PropGuardPage() {
       await loadRisk();
       setFeedback(locale === "fa" ? "تنظیمات مدیریت ریسک ذخیره شد." : "Risk & Capital Guard rules saved.");
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "Failed to save profile");
+      setFeedback(
+        err instanceof Error
+          ? err.message
+          : locale === "fa"
+            ? "خطا در ذخیره قوانین مدیریت ریسک"
+            : "Failed to save profile",
+      );
     } finally {
       setSaving(false);
     }
@@ -147,7 +155,13 @@ export default function PropGuardPage() {
       await apiClient.activateCooldown(activeAccountId, mins, "MANUAL_WEB_COOLDOWN");
       await Promise.all([loadRisk(), refreshDashboard()]);
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "Failed to activate lock");
+      setFeedback(
+        err instanceof Error
+          ? err.message
+          : locale === "fa"
+            ? "خطا در فعال‌سازی قفل حساب"
+            : "Failed to activate lock",
+      );
     } finally {
       setLocking(false);
     }
@@ -161,7 +175,13 @@ export default function PropGuardPage() {
       await apiClient.unlockAccount(activeAccountId);
       await Promise.all([loadRisk(), refreshDashboard()]);
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "Failed to disable lock");
+      setFeedback(
+        err instanceof Error
+          ? err.message
+          : locale === "fa"
+            ? "خطا در باز کردن قفل حساب"
+            : "Failed to disable lock",
+      );
     } finally {
       setLocking(false);
     }
@@ -184,18 +204,18 @@ export default function PropGuardPage() {
         </div>
 
         {accounts.length > 0 && (
-          <select
-            aria-label="Account selector"
+          <StyledSelect
+            ariaLabel={locale === "fa" ? "انتخاب حساب معاملاتی" : "Account selector"}
+            size="sm"
+            className="w-full sm:w-64"
             value={activeAccountId}
-            onChange={(e) => setSelectedAccountId(e.target.value)}
-            className="h-9 max-w-full rounded-xl border border-[#1E293B] bg-[#111827] px-3 text-xs text-slate-200"
-          >
-            {accounts.map((acc) => (
-              <option key={acc.id} value={acc.id}>
-                {acc.broker_name} #{acc.account_number}
-              </option>
-            ))}
-          </select>
+            onChange={(val) => setSelectedAccountId(val)}
+            options={accounts.map((acc) => ({
+              value: acc.id,
+              label: `${acc.broker_name} #${acc.account_number}`,
+              badge: acc.platform,
+            }))}
+          />
         )}
       </div>
 
@@ -222,16 +242,19 @@ export default function PropGuardPage() {
                       {statusData.is_hard_locked ? t.hud.hardLockActive : t.hud.hardLockArmed}
                     </span>
                   </Badge>
-                  <Badge tone="cyan" className="font-num">
-                    {statusData.dd_calculation_basis}
+                  <Badge tone="cyan">
+                    {formatEnumLabel(locale, "dd_basis", statusData.dd_calculation_basis)}
                   </Badge>
                   <Badge tone={statusData.enforcement_mode === "HARD_LOCK" ? "amber" : "neutral"}>
-                    {statusData.enforcement_mode}
+                    {formatEnumLabel(locale, "enforcement_mode", statusData.enforcement_mode)}
                   </Badge>
                   {statusData.in_news_blackout && (
                     <Badge tone="crimson">
                       <AlertTriangle className="w-3 h-3" />
-                      <span>{statusData.next_high_news_title || "HIGH NEWS BLACKOUT"}</span>
+                      <span>
+                        {statusData.next_high_news_title ||
+                          (locale === "fa" ? "محدودیت خبر مهم فعال" : "High News Blackout Active")}
+                      </span>
                     </Badge>
                   )}
                 </div>
@@ -274,7 +297,18 @@ export default function PropGuardPage() {
 
               {statusData.is_hard_locked && statusData.hard_lock_until && (
                 <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200 flex flex-wrap items-center justify-between gap-2">
-                  <span>{statusData.hard_lock_reason || "HARD_LOCK_ACTIVE"}</span>
+                  <span>
+                    {statusData.hard_lock_reason === "PROP_GUARD_90_PCT_DD_BREACH"
+                      ? locale === "fa"
+                        ? "قفل خودکار به دلیل رسیدن به ۹۰٪ سقف افت مجاز"
+                        : "Auto hard-lock triggered at 90% DD limit"
+                      : statusData.hard_lock_reason === "MANUAL_WEB_COOLDOWN"
+                        ? locale === "fa"
+                          ? "قفل استراحت دستی فعال شده از پنل"
+                          : "Manual web cooldown active"
+                        : statusData.hard_lock_reason ||
+                          (locale === "fa" ? "قفل حفاظتی حساب فعال است" : "Account Hard-Lock Active")}
+                  </span>
                   <span className="font-num">{formatDateTime(statusData.hard_lock_until, locale)}</span>
                 </div>
               )}
@@ -296,7 +330,7 @@ export default function PropGuardPage() {
                     />
                   </div>
                   <div className="text-[11px] font-num text-slate-400">
-                    HP: {statusData.daily_hp_remaining_pct.toFixed(1)}%
+                    {locale === "fa" ? "جان ریسک روزانه" : "Daily Risk HP"}: {statusData.daily_hp_remaining_pct.toFixed(1)}%
                   </div>
                 </div>
 
@@ -341,7 +375,7 @@ export default function PropGuardPage() {
                     {statusData.consistency_max_day_share_pct !== null
                       ? `${statusData.consistency_max_day_share_pct}%`
                       : "—"}
-                    {!statusData.consistency_ok ? " (WARN)" : ""}
+                    {!statusData.consistency_ok ? ` (${locale === "fa" ? "هشدار" : "Warn"})` : ""}
                   </div>
                 </div>
               </div>
@@ -350,23 +384,49 @@ export default function PropGuardPage() {
                 <div className="space-y-2">
                   <div className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
                     <Activity className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Tilt Signals Detected</span>
+                    <span>
+                      {locale === "fa" ? "سیگنال‌های شناسایی‌شده فشار روانی (تیلت)" : "Detected Emotional Tilt Signals"}
+                    </span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {statusData.tilt_signals.map((sig, idx) => (
-                      <div
-                        key={idx}
-                        className="rounded-xl border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs flex items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-semibold text-amber-200">{sig.code}</div>
-                          <div className="text-slate-400 text-[11px] truncate">{sig.detail}</div>
+                    {statusData.tilt_signals.map((sig, idx) => {
+                      const codeTitleMap: Record<string, string> =
+                        locale === "fa"
+                          ? {
+                              FAST_REENTRY_AFTER_LOSS: "ورود عجولانه پس از ضرر",
+                              VOLUME_SPIKE_MARTINGALE: "افزایش ناگهانی حجم (مارتینگل)",
+                              OUTSIDE_ALLOWED_HOURS: "معامله خارج از ساعت مجاز",
+                              SL_WIDENED_TODAY: "عریض کردن حد ضرر امروز",
+                              CONSECUTIVE_LOSSES: "ضررهای پیاپی",
+                            }
+                          : {
+                              FAST_REENTRY_AFTER_LOSS: "Fast Re-Entry After Loss",
+                              VOLUME_SPIKE_MARTINGALE: "Volume Spike / Martingale",
+                              OUTSIDE_ALLOWED_HOURS: "Outside Allowed Hours",
+                              SL_WIDENED_TODAY: "Widened Stop-Loss Today",
+                              CONSECUTIVE_LOSSES: "Consecutive Losses",
+                            };
+                      const detailText =
+                        locale === "fa"
+                          ? sig.detail_fa || sig.detail
+                          : sig.detail_en || sig.detail;
+                      return (
+                        <div
+                          key={idx}
+                          className="rounded-xl border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-amber-200">
+                              {codeTitleMap[sig.code] || sig.code}
+                            </div>
+                            <div className="text-slate-400 text-[11px] truncate">{detailText}</div>
+                          </div>
+                          <Badge tone={sig.severity === "HIGH" ? "crimson" : "amber"} className="font-num shrink-0">
+                            +{sig.points}
+                          </Badge>
                         </div>
-                        <Badge tone={sig.severity === "HIGH" ? "crimson" : "amber"} className="font-num shrink-0">
-                          +{sig.points}
-                        </Badge>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -374,45 +434,62 @@ export default function PropGuardPage() {
           )}
 
           {/* Prop Guard Rule Editor */}
-          <Card title={t.propGuard.profileTitle}>
+          <Card title={t.propGuard.profileTitle} className="overflow-visible">
             <form onSubmit={handleSaveProfile} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Prop Firm Name</label>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "نام شرکت پراپ / نوع حساب" : "Prop Firm / Account Name"}
+                  </label>
                   <Input
                     value={propFirmName}
                     onChange={(e) => setPropFirmName(e.target.value)}
-                    placeholder="FTMO / FundingPips / Personal"
+                    placeholder={locale === "fa" ? "مثلاً FTMO / حساب شخصی" : "FTMO / FundingPips / Personal"}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">DD Calculation Basis</label>
-                  <select
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "مبنای محاسبه افت سرمایه" : "DD Calculation Basis"}
+                  </label>
+                  <StyledSelect
+                    ariaLabel={locale === "fa" ? "مبنای محاسبه افت سرمایه" : "DD Calculation Basis"}
                     value={ddBasis}
-                    onChange={(e) =>
-                      setDdBasis(e.target.value as "balance" | "equity" | "higher_of_both" | "trailing_eod")
+                    onChange={(val) =>
+                      setDdBasis(val as "balance" | "equity" | "higher_of_both" | "trailing_eod")
                     }
-                    className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
-                  >
-                    <option value="higher_of_both">higher_of_both</option>
-                    <option value="balance">balance</option>
-                    <option value="equity">equity</option>
-                    <option value="trailing_eod">trailing_eod</option>
-                  </select>
+                    options={["higher_of_both", "balance", "equity", "trailing_eod"].map((code) => ({
+                      value: code,
+                      label: formatEnumLabel(locale, "dd_basis", code),
+                    }))}
+                  />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Enforcement Mode</label>
-                  <select
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "حالت واکنش حفاظتی" : "Enforcement Mode"}
+                  </label>
+                  <SegmentedControl
+                    layoutId="prop-enforcement"
+                    columns={2}
                     value={enforcementMode}
-                    onChange={(e) => setEnforcementMode(e.target.value as "SOFT_ALERT" | "HARD_LOCK")}
-                    className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
-                  >
-                    <option value="SOFT_ALERT">SOFT_ALERT</option>
-                    <option value="HARD_LOCK">HARD_LOCK (Auto Lock 90% DD)</option>
-                  </select>
+                    onChange={(val) => setEnforcementMode(val as "SOFT_ALERT" | "HARD_LOCK")}
+                    options={[
+                      {
+                        value: "SOFT_ALERT",
+                        label: formatEnumLabel(locale, "enforcement_mode", "SOFT_ALERT"),
+                        tone: "cyan",
+                      },
+                      {
+                        value: "HARD_LOCK",
+                        label: formatEnumLabel(locale, "enforcement_mode", "HARD_LOCK"),
+                        tone: "crimson",
+                      },
+                    ]}
+                  />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Default Cooldown (mins)</label>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "مدت قفل استراحت پیش‌فرض (دقیقه)" : "Default Cooldown (mins)"}
+                  </label>
                   <Input
                     type="number"
                     min={5}
@@ -425,7 +502,9 @@ export default function PropGuardPage() {
 
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Daily DD (%)</label>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "سقف افت روزانه (٪)" : "Daily DD (%)"}
+                  </label>
                   <Input
                     type="number"
                     step="0.1"
@@ -434,7 +513,9 @@ export default function PropGuardPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Max Total DD (%)</label>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "سقف کل افت مجاز (٪)" : "Max Total DD (%)"}
+                  </label>
                   <Input
                     type="number"
                     step="0.1"
@@ -443,7 +524,9 @@ export default function PropGuardPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Max Risk / Trade (%)</label>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "حداکثر ریسک هر معامله (٪)" : "Max Risk / Trade (%)"}
+                  </label>
                   <Input
                     type="number"
                     step="0.1"
@@ -452,7 +535,9 @@ export default function PropGuardPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Phase Target (%)</label>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "هدف مرحله چالش (٪)" : "Phase Target (%)"}
+                  </label>
                   <Input
                     type="number"
                     step="0.1"
@@ -462,7 +547,9 @@ export default function PropGuardPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Consistency (%)</label>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "قانون یکنواختی سود (٪)" : "Consistency (%)"}
+                  </label>
                   <Input
                     type="number"
                     step="1"
@@ -472,7 +559,9 @@ export default function PropGuardPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">News Blackout (m)</label>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "پنجره ممنوعیت خبر (دقیقه)" : "News Blackout (m)"}
+                  </label>
                   <Input
                     type="number"
                     min={0}
@@ -485,7 +574,9 @@ export default function PropGuardPage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Reset Timezone</label>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "منطقه زمانی ریست روزانه" : "Reset Timezone"}
+                  </label>
                   <Input
                     value={resetTz}
                     onChange={(e) => setResetTz(e.target.value)}
@@ -494,7 +585,9 @@ export default function PropGuardPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Allowed Start Hour (UTC)</label>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "ساعت شروع مجاز معامله (UTC)" : "Allowed Start Hour (UTC)"}
+                  </label>
                   <Input
                     type="number"
                     min={0}
@@ -505,7 +598,9 @@ export default function PropGuardPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Allowed End Hour (UTC)</label>
+                  <label className="block text-xs text-slate-400 mb-1.5">
+                    {locale === "fa" ? "ساعت پایان مجاز معامله (UTC)" : "Allowed End Hour (UTC)"}
+                  </label>
                   <Input
                     type="number"
                     min={0}
@@ -524,7 +619,7 @@ export default function PropGuardPage() {
               )}
 
               <Button type="submit" disabled={saving} className="w-full sm:w-auto">
-                {saving ? "..." : t.propGuard.saveProfile}
+                {saving ? (locale === "fa" ? "در حال ذخیره..." : "Saving...") : t.propGuard.saveProfile}
               </Button>
             </form>
           </Card>
@@ -541,13 +636,23 @@ export default function PropGuardPage() {
                     </div>
                     <div className="text-[11px] font-num text-slate-400">
                       {statusData.next_high_news_mins !== null
-                        ? `${locale === "fa" ? "فاصله زمانی" : "Countdown"}: ${statusData.next_high_news_mins} min (±${newsMins}m restriction)`
-                        : `Blackout window: ±${newsMins}m`}
+                        ? locale === "fa"
+                          ? `زمان باقی‌مانده: ${statusData.next_high_news_mins} دقیقه (±${newsMins} دقیقه محدودیت)`
+                          : `Countdown: ${statusData.next_high_news_mins} min (±${newsMins}m restriction)`
+                        : locale === "fa"
+                          ? `بازه احتیاط خبر: ±${newsMins} دقیقه`
+                          : `Blackout window: ±${newsMins}m`}
                     </div>
                   </div>
                 </div>
                 <Badge tone={statusData.in_news_blackout ? "crimson" : "emerald"}>
-                  {statusData.in_news_blackout ? "BLACKOUT ACTIVE" : "CLEAR"}
+                  {statusData.in_news_blackout
+                    ? locale === "fa"
+                      ? "محدودیت خبر فعال"
+                      : "Blackout Active"
+                    : locale === "fa"
+                      ? "وضعیت آزاد و ایمن"
+                      : "Clear"}
                 </Badge>
               </div>
 

@@ -79,8 +79,12 @@ export default function CommandCenterPage() {
         </div>
       </div>
 
-      <TraderHud summary={summary} loading={loadingData} />
-      <KpiGrid summary={summary} loading={loadingData} />
+      <div data-tour="hud-card">
+        <TraderHud summary={summary} loading={loadingData} />
+      </div>
+      <div data-tour="kpi-grid">
+        <KpiGrid summary={summary} loading={loadingData} />
+      </div>
 
       {summary && summary.total_trades === 0 ? (
         <SetupWizard />

@@ -306,6 +306,8 @@ async def evaluate_account_risk_and_tilt(
                         "points": 30,
                         "gap_seconds": int(gap_s),
                         "detail": f"Re-entered {int(gap_s)}s (<5m) after closed loss",
+                        "detail_fa": f"ورود مجدد تنها {int(gap_s)} ثانیه (<۵ دقیقه) پس از معامله زیان‌ده",
+                        "detail_en": f"Re-entered {int(gap_s)}s (<5m) after closed loss",
                     }
                 )
 
@@ -320,6 +322,8 @@ async def evaluate_account_risk_and_tilt(
                     "points": 30,
                     "ratio": ratio,
                     "detail": f"Lot size {ratio}x rolling average ({latest_vol:.2f} lots)",
+                    "detail_fa": f"جهش ناگهانی حجم به {ratio} برابر میانگین ({latest_vol:.2f} لات)",
+                    "detail_en": f"Lot size {ratio}x rolling average ({latest_vol:.2f} lots)",
                 }
             )
 
@@ -339,6 +343,8 @@ async def evaluate_account_risk_and_tilt(
                         "points": 20,
                         "hour_utc": hr,
                         "detail": f"Opened at {hr:02d}:00 UTC outside {int(sh):02d}:00-{int(eh):02d}:00",
+                        "detail_fa": f"ورود در ساعت {hr:02d}:00 UTC خارج از پنجره مجاز ({int(sh):02d}:00 تا {int(eh):02d}:00)",
+                        "detail_en": f"Opened at {hr:02d}:00 UTC outside {int(sh):02d}:00-{int(eh):02d}:00",
                     }
                 )
 
@@ -358,6 +364,8 @@ async def evaluate_account_risk_and_tilt(
                 "points": pts,
                 "count": widened_today,
                 "detail": f"Stop-loss widened {widened_today} time(s) today",
+                "detail_fa": f"عریض کردن حد ضرر به تعداد {widened_today} بار در روز جاری",
+                "detail_en": f"Stop-loss widened {widened_today} time(s) today",
             }
         )
 
@@ -376,6 +384,8 @@ async def evaluate_account_risk_and_tilt(
                 "points": 20,
                 "count": consec_losses,
                 "detail": f"{consec_losses} consecutive losing trades",
+                "detail_fa": f"{consec_losses} معامله زیان‌ده پیاپی",
+                "detail_en": f"{consec_losses} consecutive losing trades",
             }
         )
 

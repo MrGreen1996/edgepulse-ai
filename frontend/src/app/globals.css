@@ -36,6 +36,53 @@ body {
     radial-gradient(ellipse 50% 40% at 50% 105%, rgba(139, 92, 246, 0.1), transparent 70%);
 }
 
+@keyframes auroraDriftA {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(38px, 24px, 0) scale(1.08);
+  }
+}
+
+@keyframes auroraDriftB {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-42px, 30px, 0) scale(1.06);
+  }
+}
+
+@keyframes auroraDriftC {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(24px, -28px, 0) scale(1.1);
+  }
+}
+
+.aurora-orb-a {
+  animation: auroraDriftA 18s ease-in-out infinite;
+}
+
+.aurora-orb-b {
+  animation: auroraDriftB 22s ease-in-out infinite;
+}
+
+.aurora-orb-c {
+  animation: auroraDriftC 26s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aurora-orb-a,
+  .aurora-orb-b,
+  .aurora-orb-c {
+    animation: none;
+  }
+}
+
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }

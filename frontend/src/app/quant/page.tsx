@@ -26,6 +26,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { SegmentedControl } from "@/components/ui/SegmentedControl";
+import { StyledSelect } from "@/components/ui/StyledSelect";
 import {
   apiClient,
   EconomicEventItem,
@@ -216,12 +218,48 @@ export default function QuantLabPage() {
 
   const bt = overview?.backtest;
 
-  const tabs: Array<{ id: QuantTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-    { id: "overview", label: t.quant.tabs.overview, icon: TrendingUp },
-    { id: "mfe_mae", label: t.quant.tabs.mfeMae, icon: Crosshair },
-    { id: "what_if", label: t.quant.tabs.whatIf, icon: SlidersHorizontal },
-    { id: "post_exit_ghost", label: t.quant.tabs.postExitGhost, icon: Ghost },
-    { id: "calendar", label: t.quant.tabs.calendar, icon: CalendarDays },
+  const tabs: Array<{
+    id: QuantTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    tone: string;
+    iconBg: string;
+  }> = [
+    {
+      id: "overview",
+      label: t.quant.tabs.overview,
+      icon: TrendingUp,
+      tone: "border-cyan-500/50 bg-gradient-to-br from-cyan-500/20 via-cyan-500/10 to-slate-900/90 text-cyan-100 shadow-lg shadow-cyan-500/15",
+      iconBg: "bg-cyan-500/20 text-cyan-300 border-cyan-500/40",
+    },
+    {
+      id: "mfe_mae",
+      label: t.quant.tabs.mfeMae,
+      icon: Crosshair,
+      tone: "border-emerald-500/50 bg-gradient-to-br from-emerald-500/20 via-emerald-500/10 to-slate-900/90 text-emerald-100 shadow-lg shadow-emerald-500/15",
+      iconBg: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+    },
+    {
+      id: "what_if",
+      label: t.quant.tabs.whatIf,
+      icon: SlidersHorizontal,
+      tone: "border-violet-500/50 bg-gradient-to-br from-violet-500/20 via-violet-500/10 to-slate-900/90 text-violet-100 shadow-lg shadow-violet-500/15",
+      iconBg: "bg-violet-500/20 text-violet-300 border-violet-500/40",
+    },
+    {
+      id: "post_exit_ghost",
+      label: t.quant.tabs.postExitGhost,
+      icon: Ghost,
+      tone: "border-amber-500/50 bg-gradient-to-br from-amber-500/20 via-amber-500/10 to-slate-900/90 text-amber-100 shadow-lg shadow-amber-500/15",
+      iconBg: "bg-amber-500/20 text-amber-300 border-amber-500/40",
+    },
+    {
+      id: "calendar",
+      label: t.quant.tabs.calendar,
+      icon: CalendarDays,
+      tone: "border-rose-500/50 bg-gradient-to-br from-rose-500/20 via-rose-500/10 to-slate-900/90 text-rose-100 shadow-lg shadow-rose-500/15",
+      iconBg: "bg-rose-500/20 text-rose-300 border-rose-500/40",
+    },
   ];
 
   return (
@@ -236,70 +274,86 @@ export default function QuantLabPage() {
             <p className="text-xs text-slate-400 mt-1">{t.quant.subtitle}</p>
           </div>
 
-          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
-            <select
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:flex lg:flex-wrap items-center gap-2">
+            <StyledSelect
+              ariaLabel={t.quant.filters.allSymbols}
+              size="sm"
+              className="w-full lg:w-36"
               value={symbolFilter}
-              onChange={(e) => setSymbolFilter(e.target.value)}
-              className="h-9 w-full sm:w-auto min-w-0 rounded-xl border border-[#1E293B] bg-[#0B101C] px-2.5 sm:px-3 text-xs text-slate-200"
-            >
-              <option value="ALL">{t.quant.filters.allSymbols}</option>
-              {(overview?.symbols_available ?? []).map((sym) => (
-                <option key={sym} value={sym}>
-                  {sym}
-                </option>
-              ))}
-            </select>
+              onChange={(val) => setSymbolFilter(val)}
+              options={[
+                { value: "ALL", label: t.quant.filters.allSymbols },
+                ...(overview?.symbols_available ?? []).map((sym) => ({
+                  value: sym,
+                  label: sym,
+                })),
+              ]}
+            />
 
-            <select
+            <StyledSelect
+              ariaLabel={t.sourceScope.label}
+              size="sm"
+              className="w-full lg:w-44"
               value={sourceScope}
-              onChange={(e) => setSourceScope(e.target.value as "WEIGHTED" | "LIVE_ONLY" | "HISTORY_ONLY" | "ALL_UNWEIGHTED")}
-              className="h-9 rounded-xl border border-emerald-500/35 bg-[#0B101C] px-3 text-xs text-emerald-300"
-            >
-              <option value="WEIGHTED">{t.sourceScope.WEIGHTED}</option>
-              <option value="LIVE_ONLY">{t.sourceScope.LIVE_ONLY}</option>
-              <option value="HISTORY_ONLY">{t.sourceScope.HISTORY_ONLY}</option>
-              <option value="ALL_UNWEIGHTED">{t.sourceScope.ALL_UNWEIGHTED}</option>
-            </select>
+              onChange={(val) =>
+                setSourceScope(val as "WEIGHTED" | "LIVE_ONLY" | "HISTORY_ONLY" | "ALL_UNWEIGHTED")
+              }
+              options={[
+                { value: "WEIGHTED", label: t.sourceScope.WEIGHTED },
+                { value: "LIVE_ONLY", label: t.sourceScope.LIVE_ONLY },
+                { value: "HISTORY_ONLY", label: t.sourceScope.HISTORY_ONLY },
+                { value: "ALL_UNWEIGHTED", label: t.sourceScope.ALL_UNWEIGHTED },
+              ]}
+            />
 
-            <select
+            <StyledSelect
+              ariaLabel={t.quant.filters.allSessions}
+              size="sm"
+              className="w-full lg:w-40"
               value={sessionFilter}
-              onChange={(e) => setSessionFilter(e.target.value)}
-              className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
-            >
-              <option value="ALL">{t.quant.filters.allSessions}</option>
-              <option value="ASIA">{formatEnumLabel(locale, "session", "ASIA")}</option>
-              <option value="LONDON">{formatEnumLabel(locale, "session", "LONDON")}</option>
-              <option value="OVERLAP">{formatEnumLabel(locale, "session", "OVERLAP")}</option>
-              <option value="NY">{formatEnumLabel(locale, "session", "NY")}</option>
-            </select>
+              onChange={(val) => setSessionFilter(val)}
+              options={[
+                { value: "ALL", label: t.quant.filters.allSessions },
+                ...["ASIA", "LONDON", "OVERLAP", "NY"].map((code) => ({
+                  value: code,
+                  label: formatEnumLabel(locale, "session", code),
+                })),
+              ]}
+            />
 
-            <select
+            <StyledSelect
+              ariaLabel={t.quant.filters.allRegimes}
+              size="sm"
+              className="w-full lg:w-40"
               value={regimeFilter}
-              onChange={(e) => setRegimeFilter(e.target.value)}
-              className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
-            >
-              <option value="ALL">{t.quant.filters.allRegimes}</option>
-              <option value="TRENDING_UP">{formatEnumLabel(locale, "regime", "TRENDING_UP")}</option>
-              <option value="TRENDING_DOWN">{formatEnumLabel(locale, "regime", "TRENDING_DOWN")}</option>
-              <option value="RANGING">{formatEnumLabel(locale, "regime", "RANGING")}</option>
-              <option value="TRANSITION">{formatEnumLabel(locale, "regime", "TRANSITION")}</option>
-            </select>
+              onChange={(val) => setRegimeFilter(val)}
+              options={[
+                { value: "ALL", label: t.quant.filters.allRegimes },
+                ...["TRENDING_UP", "TRENDING_DOWN", "RANGING", "TRANSITION"].map((code) => ({
+                  value: code,
+                  label: formatEnumLabel(locale, "regime", code),
+                })),
+              ]}
+            />
 
-            <select
+            <StyledSelect
+              ariaLabel={t.quant.filters.allDays}
+              size="sm"
+              className="col-span-2 sm:col-span-1 w-full lg:w-40"
               value={newsFilter}
-              onChange={(e) => setNewsFilter(e.target.value)}
-              className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
-            >
-              <option value="ALL">{t.quant.filters.allDays}</option>
-              <option value="NEWS">{t.quant.filters.newsOnly}</option>
-              <option value="NORMAL">{t.quant.filters.normalOnly}</option>
-            </select>
+              onChange={(val) => setNewsFilter(val)}
+              options={[
+                { value: "ALL", label: t.quant.filters.allDays },
+                { value: "NEWS", label: t.quant.filters.newsOnly },
+                { value: "NORMAL", label: t.quant.filters.normalOnly },
+              ]}
+            />
           </div>
         </div>
 
-        {/* Navigation Tabs */}
-        <div className="flex flex-nowrap overflow-x-auto no-scrollbar gap-2 border-b border-[#1E293B] pb-3">
-          {tabs.map((tb) => {
+        {/* Responsive Multi-Column Visual Card Tabs (Zero Horizontal Scroll on Mobile) */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+          {tabs.map((tb, idx) => {
             const Icon = tb.icon;
             const active = tab === tb.id;
             return (
@@ -307,14 +361,22 @@ export default function QuantLabPage() {
                 key={tb.id}
                 type="button"
                 onClick={() => setTab(tb.id)}
-                className={`shrink-0 whitespace-nowrap px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 border cursor-pointer transition-colors ${
+                className={`rounded-2xl p-3 text-start border transition-all duration-200 cursor-pointer flex items-center gap-2.5 min-w-0 hover:scale-[1.01] active:scale-[0.98] ${
+                  idx === 4 ? "col-span-2 sm:col-span-1" : ""
+                } ${
                   active
-                    ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/40"
-                    : "bg-[#0B101C] text-slate-400 border-[#1E293B] hover:text-slate-200"
+                    ? tb.tone
+                    : "border-[#1E293B] bg-[#0B101C]/85 text-slate-400 hover:text-slate-200 hover:border-slate-700"
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{tb.label}</span>
+                <span
+                  className={`w-8 h-8 rounded-xl border flex items-center justify-center shrink-0 ${
+                    active ? tb.iconBg : "bg-slate-900/80 border-slate-800 text-slate-400"
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                </span>
+                <span className="text-xs font-semibold leading-snug line-clamp-2">{tb.label}</span>
               </button>
             );
           })}
@@ -356,9 +418,11 @@ export default function QuantLabPage() {
                   </Card>
                   <Card className="p-3.5">
                     <div className="text-[11px] text-slate-400">{t.quant.metrics.sqn}</div>
-                    <div className="text-base font-bold font-num text-emerald-300 mt-1 flex items-center gap-1.5">
+                    <div className="text-base font-bold font-num text-emerald-300 mt-1 flex flex-wrap items-center gap-1.5">
                       <span>{bt.sqn ?? "—"}</span>
-                      <Badge tone={bt.sqn && bt.sqn >= 2 ? "emerald" : "neutral"}>{bt.sqn_rating}</Badge>
+                      <Badge tone={bt.sqn && bt.sqn >= 2 ? "emerald" : "neutral"}>
+                        {formatEnumLabel(locale, "sqn_rating", bt.sqn_rating)}
+                      </Badge>
                     </div>
                   </Card>
                   <Card className="p-3.5">
@@ -371,17 +435,24 @@ export default function QuantLabPage() {
                     <div className="text-[11px] text-slate-400">{t.quant.metrics.winRateSplit}</div>
                     <div className="text-xs font-num text-slate-200 mt-1">
                       <div className="text-base font-bold text-slate-100">{bt.win_rate_pct}%</div>
-                      <span className="text-emerald-400">B:{bt.buy_win_rate_pct ?? "—"}%</span> /{" "}
-                      <span className="text-amber-300">S:{bt.sell_win_rate_pct ?? "—"}%</span>
+                      <span className="text-emerald-400">
+                        {locale === "fa" ? "خرید" : "B"}:{bt.buy_win_rate_pct ?? "—"}%
+                      </span>{" "}
+                      /{" "}
+                      <span className="text-amber-300">
+                        {locale === "fa" ? "فروش" : "S"}:{bt.sell_win_rate_pct ?? "—"}%
+                      </span>
                     </div>
                   </Card>
                   <Card className="p-3.5">
                     <div className="text-[11px] text-slate-400">{t.quant.metrics.disposition}</div>
-                    <div className="text-base font-bold font-num mt-1 flex items-center gap-1.5">
+                    <div className="text-base font-bold font-num mt-1 flex flex-wrap items-center gap-1.5">
                       <span className={bt.disposition_bias_flag ? "text-red-400" : "text-slate-100"}>
                         {bt.disposition_ratio ?? "—"}x
                       </span>
-                      {bt.disposition_bias_flag && <Badge tone="crimson">BIAS</Badge>}
+                      {bt.disposition_bias_flag && (
+                        <Badge tone="crimson">{locale === "fa" ? "سوگیری رفتاری" : "Bias"}</Badge>
+                      )}
                     </div>
                   </Card>
                 </div>
@@ -410,9 +481,13 @@ export default function QuantLabPage() {
                           key={s.session}
                           className="flex items-center justify-between rounded-xl border border-[#1E293B] bg-[#090D16]/70 px-3 py-2 text-xs"
                         >
-                          <div className="font-semibold text-slate-200">{s.session}</div>
+                          <div className="font-semibold text-slate-200">
+                            {formatEnumLabel(locale, "session", s.session)}
+                          </div>
                           <div className="font-num flex items-center gap-3">
-                            <span className="text-slate-400">{s.trades}T</span>
+                            <span className="text-slate-400">
+                              {s.trades} {locale === "fa" ? "معامله" : "T"}
+                            </span>
                             <span className="text-emerald-300">{s.win_rate_pct}%</span>
                             <span className={s.total_r >= 0 ? "text-emerald-400" : "text-red-400"}>
                               {formatR(s.total_r)}
@@ -431,13 +506,17 @@ export default function QuantLabPage() {
                           className="flex items-center justify-between rounded-xl border border-[#1E293B] bg-[#090D16]/70 px-3 py-2 text-xs"
                         >
                           <div>
-                            <div className="font-semibold text-cyan-300">{r.regime}</div>
+                            <div className="font-semibold text-cyan-300">
+                              {formatEnumLabel(locale, "regime", r.regime)}
+                            </div>
                             {r.avg_adx !== null && (
                               <div className="text-[10px] font-num text-slate-500">ADX {r.avg_adx}</div>
                             )}
                           </div>
                           <div className="font-num flex items-center gap-3">
-                            <span className="text-slate-400">{r.trades}T</span>
+                            <span className="text-slate-400">
+                              {r.trades} {locale === "fa" ? "معامله" : "T"}
+                            </span>
                             <span className="text-emerald-300">{r.win_rate_pct}%</span>
                             <span className={r.total_r >= 0 ? "text-emerald-400" : "text-red-400"}>
                               {formatR(r.total_r)}
@@ -452,24 +531,36 @@ export default function QuantLabPage() {
                     {overview?.news_vs_normal && (
                       <div className="space-y-3 text-xs">
                         <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 flex flex-wrap items-center justify-between gap-1.5">
-                          <span className="text-amber-300 font-semibold">News Window (±30m)</span>
+                          <span className="text-amber-300 font-semibold">
+                            {locale === "fa" ? "بازه اخبار مهم (±۳۰ دقیقه)" : "News Window (±30m)"}
+                          </span>
                           <span className="font-num text-slate-200">
-                            {overview.news_vs_normal.news_days.total_trades}T | WR{" "}
+                            {overview.news_vs_normal.news_days.total_trades}{" "}
+                            {locale === "fa" ? "معامله" : "T"} | {locale === "fa" ? "نرخ برد" : "WR"}{" "}
                             {overview.news_vs_normal.news_days.win_rate_pct}% |{" "}
                             {formatR(overview.news_vs_normal.news_days.total_r)}
                           </span>
                         </div>
                         <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 flex flex-wrap items-center justify-between gap-1.5">
-                          <span className="text-emerald-300 font-semibold">Normal Conditions</span>
+                          <span className="text-emerald-300 font-semibold">
+                            {locale === "fa" ? "شرایط عادی بازار" : "Normal Conditions"}
+                          </span>
                           <span className="font-num text-slate-200">
-                            {overview.news_vs_normal.normal_days.total_trades}T | WR{" "}
+                            {overview.news_vs_normal.normal_days.total_trades}{" "}
+                            {locale === "fa" ? "معامله" : "T"} | {locale === "fa" ? "نرخ برد" : "WR"}{" "}
                             {overview.news_vs_normal.normal_days.win_rate_pct}% |{" "}
                             {formatR(overview.news_vs_normal.normal_days.total_r)}
                           </span>
                         </div>
                         <div className="text-[11px] text-slate-400 font-num flex justify-between pt-1">
-                          <span>Δ Win Rate: {overview.news_vs_normal.delta_win_rate_pct}%</span>
-                          <span>Δ Expectancy: {overview.news_vs_normal.delta_expectancy_r ?? "—"}R</span>
+                          <span>
+                            {locale === "fa" ? "اختلاف نرخ برد:" : "Δ Win Rate:"}{" "}
+                            {overview.news_vs_normal.delta_win_rate_pct}%
+                          </span>
+                          <span>
+                            {locale === "fa" ? "اختلاف برآیند:" : "Δ Expectancy:"}{" "}
+                            {overview.news_vs_normal.delta_expectancy_r ?? "—"}R
+                          </span>
                         </div>
                       </div>
                     )}
@@ -516,7 +607,9 @@ export default function QuantLabPage() {
                   <Card className="p-4 border-amber-500/30">
                     <div className="text-xs font-semibold text-amber-300 mb-1 flex items-center gap-1.5">
                       <Target className="w-4 h-4" />
-                      <span>SL Calibration Diagnostic</span>
+                      <span>
+                        {locale === "fa" ? "پیشنهاد بهینه‌سازی حد ضرر" : "SL Calibration Diagnostic"}
+                      </span>
                     </div>
                     <p className="text-xs text-slate-200 leading-relaxed">
                       {locale === "fa" ? mfeMae.sl_recommendation_fa : mfeMae.sl_recommendation_en}
@@ -525,7 +618,9 @@ export default function QuantLabPage() {
                   <Card className="p-4 border-cyan-500/30">
                     <div className="text-xs font-semibold text-cyan-300 mb-1 flex items-center gap-1.5">
                       <Activity className="w-4 h-4" />
-                      <span>TP Calibration Diagnostic</span>
+                      <span>
+                        {locale === "fa" ? "پیشنهاد بهینه‌سازی حد سود" : "TP Calibration Diagnostic"}
+                      </span>
                     </div>
                     <p className="text-xs text-slate-200 leading-relaxed">
                       {locale === "fa" ? mfeMae.tp_recommendation_fa : mfeMae.tp_recommendation_en}
@@ -610,7 +705,9 @@ export default function QuantLabPage() {
                     <>
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                         <Card className="p-3.5">
-                          <div className="text-[11px] text-slate-400">Δ Net PnL</div>
+                          <div className="text-[11px] text-slate-400">
+                            {locale === "fa" ? "تفاوت سود خالص" : "Δ Net PnL"}
+                          </div>
                           <div
                             className={`text-lg font-bold font-num mt-1 ${
                               (whatIfResult.delta.net_pnl_usd ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"
@@ -621,27 +718,39 @@ export default function QuantLabPage() {
                           </div>
                         </Card>
                         <Card className="p-3.5">
-                          <div className="text-[11px] text-slate-400">Δ Total R</div>
+                          <div className="text-[11px] text-slate-400">
+                            {locale === "fa" ? "تفاوت برآیند (R)" : "Δ Total R"}
+                          </div>
                           <div className="text-lg font-bold font-num text-cyan-300 mt-1">
                             {(whatIfResult.delta.total_r ?? 0) >= 0 ? "+" : ""}
                             {whatIfResult.delta.total_r ?? 0}R
                           </div>
                         </Card>
                         <Card className="p-3.5">
-                          <div className="text-[11px] text-slate-400">Excluded / Modified</div>
+                          <div className="text-[11px] text-slate-400">
+                            {locale === "fa" ? "حذف‌شده / تعدیل‌شده" : "Excluded / Modified"}
+                          </div>
                           <div className="text-base font-bold font-num text-slate-100 mt-1">
                             {whatIfResult.excluded_trade_count} / {whatIfResult.modified_trade_count}
                           </div>
                         </Card>
                         <Card className="p-3.5">
-                          <div className="text-[11px] text-slate-400">Sim Win Rate</div>
+                          <div className="text-[11px] text-slate-400">
+                            {locale === "fa" ? "نرخ برد شبیه‌سازی" : "Sim Win Rate"}
+                          </div>
                           <div className="text-lg font-bold font-num text-emerald-300 mt-1">
                             {whatIfResult.simulated_stats.win_rate_pct}%
                           </div>
                         </Card>
                       </div>
 
-                      <Card title={`${t.quant.whatIf.realCurve} vs ${t.quant.whatIf.simCurve}`}>
+                      <Card
+                        title={
+                          locale === "fa"
+                            ? `${t.quant.whatIf.realCurve} در برابر ${t.quant.whatIf.simCurve}`
+                            : `${t.quant.whatIf.realCurve} vs ${t.quant.whatIf.simCurve}`
+                        }
+                      >
                         <WhatIfComparisonChart
                           data={whatIfResult}
                           realLabel={t.quant.whatIf.realCurve}
@@ -659,28 +768,31 @@ export default function QuantLabPage() {
               <div className="space-y-6">
                 {/* Ghost Summary + Log Form */}
                 <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
-                  <Card title={t.quant.ghost.logBtn}>
+                  <Card title={t.quant.ghost.logBtn} className="overflow-visible">
                     <form onSubmit={handleCreateGhost} className="space-y-3">
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <Input
                           value={ghostSym}
                           onChange={(e) => setGhostSym(e.target.value)}
                           placeholder="EURUSD"
+                          dir="ltr"
                         />
-                        <select
+                        <SegmentedControl
+                          layoutId="quant-ghost-dir"
+                          columns={2}
                           value={ghostDir}
-                          onChange={(e) => setGhostDir(e.target.value as "BUY" | "SELL")}
-                          className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
-                        >
-                          <option value="BUY">BUY</option>
-                          <option value="SELL">SELL</option>
-                        </select>
+                          onChange={(val) => setGhostDir(val as "BUY" | "SELL")}
+                          options={[
+                            { value: "BUY", label: formatEnumLabel(locale, "direction", "BUY"), tone: "emerald" },
+                            { value: "SELL", label: formatEnumLabel(locale, "direction", "SELL"), tone: "crimson" },
+                          ]}
+                        />
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         <Input
                           type="number"
                           step="any"
-                          placeholder="Entry"
+                          placeholder={locale === "fa" ? "ورود" : "Entry"}
                           value={ghostEntry}
                           onChange={(e) => setGhostEntry(e.target.value)}
                           required
@@ -688,7 +800,7 @@ export default function QuantLabPage() {
                         <Input
                           type="number"
                           step="any"
-                          placeholder="SL"
+                          placeholder={locale === "fa" ? "حد ضرر" : "SL"}
                           value={ghostSl}
                           onChange={(e) => setGhostSl(e.target.value)}
                           required
@@ -696,25 +808,29 @@ export default function QuantLabPage() {
                         <Input
                           type="number"
                           step="any"
-                          placeholder="TP"
+                          placeholder={locale === "fa" ? "حد سود" : "TP"}
                           value={ghostTp}
                           onChange={(e) => setGhostTp(e.target.value)}
                           required
                         />
                       </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <select
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <StyledSelect
+                          ariaLabel={locale === "fa" ? "احساس معامله فانتوم" : "Emotion trigger"}
                           value={ghostEmotion}
-                          onChange={(e) => setGhostEmotion(e.target.value)}
-                          className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-xs text-slate-100"
-                        >
-                          <option value="FEAR">FEAR</option>
-                          <option value="HESITATION">HESITATION</option>
-                          <option value="FOMO">FOMO</option>
-                          <option value="DISTRACTED">DISTRACTED</option>
-                        </select>
+                          onChange={(val) => setGhostEmotion(val)}
+                          options={[
+                            { value: "FEAR", label: formatEnumLabel(locale, "emotion", "FEAR") },
+                            { value: "HESITATION", label: formatEnumLabel(locale, "emotion", "HESITATION") },
+                            { value: "FOMO", label: formatEnumLabel(locale, "emotion", "FOMO") },
+                            {
+                              value: "DISTRACTED",
+                              label: locale === "fa" ? "حواس‌پرتی / عدم تمرکز" : "Distracted",
+                            },
+                          ]}
+                        />
                         <Input
-                          placeholder="Reason"
+                          placeholder={locale === "fa" ? "علت ورود نکردن..." : "Reason"}
                           value={ghostReason}
                           onChange={(e) => setGhostReason(e.target.value)}
                         />
@@ -750,22 +866,38 @@ export default function QuantLabPage() {
                     <Card title={t.quant.ghost.title}>
                       <div className="space-y-2 max-h-[260px] overflow-y-auto">
                         {(ghostData?.items ?? []).length === 0 ? (
-                          <div className="text-xs text-slate-500">No ghost trades logged yet.</div>
+                          <div className="text-xs text-slate-500">
+                            {locale === "fa"
+                              ? "هنوز معامله فانتوم (ازدست‌رفته‌ای) ثبت نشده است."
+                              : "No ghost trades logged yet."}
+                          </div>
                         ) : (
                           ghostData?.items.map((g) => (
                             <div
                               key={g.id}
                               className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#1E293B] bg-[#090D16]/70 px-3 py-2 text-xs"
                             >
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
                                 <Badge tone={g.direction === "BUY" ? "emerald" : "crimson"}>
-                                  {g.symbol} {g.direction}
+                                  {g.symbol} {formatEnumLabel(locale, "direction", g.direction)}
                                 </Badge>
                                 <Badge tone={g.status === "WON" ? "emerald" : g.status === "LOST" ? "crimson" : "amber"}>
-                                  {g.status}
+                                  {g.status === "WON"
+                                    ? locale === "fa"
+                                      ? "سود فرضی"
+                                      : "Won"
+                                    : g.status === "LOST"
+                                      ? locale === "fa"
+                                        ? "ضرر فرضی"
+                                        : "Lost"
+                                      : locale === "fa"
+                                        ? "در حال رصد"
+                                        : "Tracking"}
                                 </Badge>
                                 <span className="font-num text-slate-300">
-                                  E:{g.planned_entry} / SL:{g.planned_sl} / TP:{g.planned_tp}
+                                  {locale === "fa" ? "ورود" : "E"}:{g.planned_entry} /{" "}
+                                  {locale === "fa" ? "ضرر" : "SL"}:{g.planned_sl} /{" "}
+                                  {locale === "fa" ? "سود" : "TP"}:{g.planned_tp}
                                 </span>
                               </div>
                               <div className="flex items-center gap-1.5">
@@ -777,17 +909,17 @@ export default function QuantLabPage() {
                                 {g.status === "TRACKING" && (
                                   <>
                                     <Button size="sm" variant="secondary" onClick={() => handleResolveGhost(g.id, "WON")}>
-                                      WON
+                                      {locale === "fa" ? "ثبت سود" : "WON"}
                                     </Button>
                                     <Button size="sm" variant="secondary" onClick={() => handleResolveGhost(g.id, "LOST")}>
-                                      LOST
+                                      {locale === "fa" ? "ثبت ضرر" : "LOST"}
                                     </Button>
                                   </>
                                 )}
                                 <Button
                                   size="sm"
                                   variant="ghost"
-                                  aria-label="Delete ghost trade"
+                                  aria-label={locale === "fa" ? "حذف معامله فانتوم" : "Delete ghost trade"}
                                   onClick={() => handleDeleteGhost(g.id)}
                                 >
                                   <Trash2 className="w-3.5 h-3.5 text-red-400" />
@@ -805,7 +937,11 @@ export default function QuantLabPage() {
                   <Card title={t.quant.ghost.stopHuntsTitle}>
                     <div className="space-y-2 max-h-[280px] overflow-y-auto">
                       {(postExitNm?.stop_hunt_summary.items ?? []).length === 0 ? (
-                        <div className="text-xs text-slate-500">No post-exit bar packages analyzed yet.</div>
+                        <div className="text-xs text-slate-500">
+                          {locale === "fa"
+                            ? "هنوز بسته کندل‌های پس از خروج تحلیل نشده است."
+                            : "No post-exit bar packages analyzed yet."}
+                        </div>
                       ) : (
                         postExitNm?.stop_hunt_summary.items.map((pe) => (
                           <div
@@ -816,10 +952,12 @@ export default function QuantLabPage() {
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <Badge tone="neutral">#{pe.broker_ticket} {pe.symbol}</Badge>
                                 <Badge tone={pe.hit_tp_after_sl ? "crimson" : "cyan"}>{pe.window_type}</Badge>
-                                {pe.hit_tp_after_sl && <Badge tone="crimson">STOP HUNT</Badge>}
+                                {pe.hit_tp_after_sl && (
+                                  <Badge tone="crimson">{locale === "fa" ? "شکار حد ضرر" : "Stop Hunt"}</Badge>
+                                )}
                               </div>
                               <span className="font-num text-amber-300">
-                                LOT: {pe.left_on_table_r ?? 0}R
+                                {locale === "fa" ? "سود جاگذاشته:" : "LOT:"} {pe.left_on_table_r ?? 0}R
                               </span>
                             </div>
                             {pe.ai_micro_report && <p className="text-slate-300">{pe.ai_micro_report}</p>}
@@ -832,7 +970,11 @@ export default function QuantLabPage() {
                   <Card title={t.quant.ghost.nearMissTitle}>
                     <div className="space-y-2 max-h-[280px] overflow-y-auto">
                       {(postExitNm?.near_miss_summary.items ?? []).length === 0 ? (
-                        <div className="text-xs text-slate-500">No pending near-misses detected yet.</div>
+                        <div className="text-xs text-slate-500">
+                          {locale === "fa"
+                            ? "هنوز سفارش درانتظاری که با اختلاف اندک فعال نشده ثبت نشده است."
+                            : "No pending near-misses detected yet."}
+                        </div>
                       ) : (
                         postExitNm?.near_miss_summary.items.map((nm) => (
                           <div
@@ -840,10 +982,13 @@ export default function QuantLabPage() {
                             className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
                           >
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <Badge tone="amber">{nm.symbol} {nm.direction}</Badge>
+                              <Badge tone="amber">
+                                {nm.symbol} {formatEnumLabel(locale, "direction", nm.direction)}
+                              </Badge>
                               {nm.tag && <Badge tone="cyan">{nm.tag}</Badge>}
                               <span className="font-num text-slate-300">
-                                ΔATR: {nm.distance_to_atr_ratio ?? "—"} | Pts: {nm.distance_points ?? "—"}
+                                {locale === "fa" ? "نسبت به نوسان:" : "ΔATR:"} {nm.distance_to_atr_ratio ?? "—"} |{" "}
+                                {locale === "fa" ? "اختلاف (پوینت):" : "Pts:"} {nm.distance_points ?? "—"}
                               </span>
                             </div>
                             <span className="font-num text-emerald-300">
@@ -863,27 +1008,32 @@ export default function QuantLabPage() {
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-2">
-                    <select
+                    <StyledSelect
+                      ariaLabel={locale === "fa" ? "فیلتر شدت اثر خبر" : "Impact Filter"}
+                      size="sm"
+                      className="w-40"
                       value={calImpact}
-                      onChange={(e) => setCalImpact(e.target.value)}
-                      className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
-                    >
-                      <option value="ALL">Impact: ALL</option>
-                      <option value="HIGH">HIGH (Red)</option>
-                      <option value="MEDIUM">MEDIUM (Orange)</option>
-                    </select>
-                    <select
+                      onChange={(val) => setCalImpact(val)}
+                      options={[
+                        { value: "ALL", label: locale === "fa" ? "اهمیت: همه" : "Impact: ALL" },
+                        { value: "HIGH", label: locale === "fa" ? "بسیار مهم (قرمز)" : "HIGH (Red)" },
+                        { value: "MEDIUM", label: locale === "fa" ? "اهمیت متوسط (نارنجی)" : "MEDIUM (Orange)" },
+                      ]}
+                    />
+                    <StyledSelect
+                      ariaLabel={locale === "fa" ? "فیلتر ارز" : "Currency Filter"}
+                      size="sm"
+                      className="w-36"
                       value={calCurrency}
-                      onChange={(e) => setCalCurrency(e.target.value)}
-                      className="h-9 rounded-xl border border-[#1E293B] bg-[#0B101C] px-3 text-xs text-slate-200"
-                    >
-                      <option value="ALL">Currency: ALL</option>
-                      {["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"].map((ccy) => (
-                        <option key={ccy} value={ccy}>
-                          {ccy}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => setCalCurrency(val)}
+                      options={[
+                        { value: "ALL", label: locale === "fa" ? "ارز: همه" : "Currency: ALL" },
+                        ...["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"].map((ccy) => ({
+                          value: ccy,
+                          label: ccy,
+                        })),
+                      ]}
+                    />
                   </div>
 
                   <Button onClick={handleSyncCalendar} disabled={calSyncing} className="gap-2">
@@ -906,7 +1056,15 @@ export default function QuantLabPage() {
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2">
                                 <span className="font-bold text-slate-100">{ev.currency}</span>
-                                <Badge tone={ev.impact === "HIGH" ? "crimson" : "amber"}>{ev.impact}</Badge>
+                                <Badge tone={ev.impact === "HIGH" ? "crimson" : "amber"}>
+                                  {ev.impact === "HIGH"
+                                    ? locale === "fa"
+                                      ? "قوی"
+                                      : "HIGH"
+                                    : locale === "fa"
+                                      ? "متوسط"
+                                      : ev.impact}
+                                </Badge>
                               </div>
                               <span className="font-num text-[11px] text-slate-400">
                                 {formatDateTime(ev.event_time, locale)}
@@ -914,9 +1072,11 @@ export default function QuantLabPage() {
                             </div>
                             <div className="text-slate-200">{ev.title}</div>
                             <div className="font-num text-[11px] text-slate-400 flex flex-wrap gap-3">
-                              <span>F: {ev.forecast || "—"}</span>
-                              <span>P: {ev.previous || "—"}</span>
-                              <span className="text-cyan-300">A: {ev.actual || "—"}</span>
+                              <span>{locale === "fa" ? "پیش‌بینی" : "F"}: {ev.forecast || "—"}</span>
+                              <span>{locale === "fa" ? "قبلی" : "P"}: {ev.previous || "—"}</span>
+                              <span className="text-cyan-300">
+                                {locale === "fa" ? "واقعی" : "A"}: {ev.actual || "—"}
+                              </span>
                             </div>
                           </div>
                         ))}
@@ -925,13 +1085,13 @@ export default function QuantLabPage() {
                       <table className="w-full text-xs">
                         <thead>
                           <tr className="border-b border-[#1E293B] text-slate-400 text-start">
-                            <th className="py-2.5 px-3 text-start">Time</th>
-                            <th className="py-2.5 px-3 text-start">CCY</th>
-                            <th className="py-2.5 px-3 text-start">Impact</th>
-                            <th className="py-2.5 px-3 text-start">Event</th>
-                            <th className="py-2.5 px-3 text-start">Forecast</th>
-                            <th className="py-2.5 px-3 text-start">Previous</th>
-                            <th className="py-2.5 px-3 text-start">Actual</th>
+                            <th className="py-2.5 px-3 text-start">{locale === "fa" ? "زمان" : "Time"}</th>
+                            <th className="py-2.5 px-3 text-start">{locale === "fa" ? "ارز" : "CCY"}</th>
+                            <th className="py-2.5 px-3 text-start">{locale === "fa" ? "اهمیت" : "Impact"}</th>
+                            <th className="py-2.5 px-3 text-start">{locale === "fa" ? "رویداد" : "Event"}</th>
+                            <th className="py-2.5 px-3 text-start">{locale === "fa" ? "پیش‌بینی" : "Forecast"}</th>
+                            <th className="py-2.5 px-3 text-start">{locale === "fa" ? "قبلی" : "Previous"}</th>
+                            <th className="py-2.5 px-3 text-start">{locale === "fa" ? "واقعی" : "Actual"}</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#1E293B]/60">

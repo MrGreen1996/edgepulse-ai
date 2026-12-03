@@ -89,6 +89,26 @@ async def handle_outbound_event(
         )
         return
 
+    if event_type == "news.upcoming" and telegram_id:
+        mins = payload.get("minutes_away", 15)
+        ccy = html.escape(str(payload.get("currency") or "USD"))
+        impact = html.escape(str(payload.get("impact") or "HIGH"))
+        title = html.escape(str(payload.get("title") or "خبر اقتصادی"))
+        forecast = html.escape(str(payload.get("forecast") or "-"))
+        previous = html.escape(str(payload.get("previous") or "-"))
+        await bot.send_message(
+            chat_id=int(telegram_id),
+            text=(
+                f"⏰ <b>هشدار خبر اقتصادی مهم تا {mins} دقیقه دیگر</b>\n"
+                f"• ارز: <b>{ccy}</b> (<code>{impact}</code>)\n"
+                f"• عنوان: <b>{title}</b>\n"
+                f"• پیش‌بینی: <code>{forecast}</code> | قبلی: <code>{previous}</code>\n\n"
+                f"پیش از انتشار خبر، ریسک و معاملات باز خود را مدیریت کنید."
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     if event_type == "risk.hard_locked" and telegram_id:
         await bot.send_message(
             chat_id=int(telegram_id),

@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { apiClient, PlaybookChecklistItem, PlaybookItem } from "@/lib/api";
-import { dictionary } from "@/lib/i18n";
+import { dictionary, formatEnumLabel } from "@/lib/i18n";
 import { formatMoney, formatR } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
 
@@ -215,7 +215,7 @@ export default function PlaybookPage() {
                       <Input
                         value={item.label}
                         className="min-w-0 flex-1"
-                        placeholder="Checklist condition..."
+                        placeholder={locale === "fa" ? "شرط ورود یا قانون چک‌لیست..." : "Checklist condition..."}
                         onChange={(e) =>
                           setChecklist((prev) =>
                             prev.map((c, i) => (i === idx ? { ...c, label: e.target.value } : c)),
@@ -285,10 +285,17 @@ export default function PlaybookPage() {
                       {pb.style_category && <Badge tone="cyan">{pb.style_category}</Badge>}
                     </div>
                     <div className="flex items-center justify-between text-xs font-num text-slate-400 mt-2">
-                      <span>{pb.stats?.closed_trades ?? 0} trades</span>
-                      <span className="text-emerald-300">WR: {pb.stats?.win_rate_pct ?? 0}%</span>
+                      <span>
+                        {pb.stats?.closed_trades ?? 0} {locale === "fa" ? "معامله" : "trades"}
+                      </span>
+                      <span className="text-emerald-300">
+                        {locale === "fa" ? "نرخ برد:" : "WR:"} {pb.stats?.win_rate_pct ?? 0}%
+                      </span>
                       <span className="text-cyan-300">
-                        Exp: {pb.stats?.expectancy_r !== null && pb.stats?.expectancy_r !== undefined ? `${pb.stats.expectancy_r}R` : "—"}
+                        {locale === "fa" ? "برآیند:" : "Exp:"}{" "}
+                        {pb.stats?.expectancy_r !== null && pb.stats?.expectancy_r !== undefined
+                          ? `${pb.stats.expectancy_r}R`
+                          : "—"}
                       </span>
                     </div>
                   </button>
@@ -337,13 +344,17 @@ export default function PlaybookPage() {
                     <div className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3">
                       <div className="text-[11px] text-slate-400">{t.playbook.bestSession}</div>
                       <div className="text-sm font-bold text-slate-100 mt-1">
-                        {selected.stats?.best_session || "—"}
+                        {selected.stats?.best_session
+                          ? formatEnumLabel(locale, "session", selected.stats.best_session)
+                          : "—"}
                       </div>
                     </div>
                     <div className="rounded-xl border border-[#1E293B] bg-[#090D16]/70 p-3">
                       <div className="text-[11px] text-slate-400">{t.playbook.bestRegime}</div>
                       <div className="text-sm font-bold text-amber-300 mt-1">
-                        {selected.stats?.best_regime || "—"}
+                        {selected.stats?.best_regime
+                          ? formatEnumLabel(locale, "regime", selected.stats.best_regime)
+                          : "—"}
                       </div>
                     </div>
                   </div>
@@ -359,16 +370,22 @@ export default function PlaybookPage() {
                           className="flex items-center justify-between rounded-xl border border-[#1E293B] bg-[#090D16]/70 px-3 py-2 text-xs"
                         >
                           <span className="text-slate-200">{c.label}</span>
-                          <Badge tone="neutral">w:{c.weight}</Badge>
+                          <Badge tone="neutral">
+                            {locale === "fa" ? "وزن" : "wt"}: {c.weight}
+                          </Badge>
                         </div>
                       ))}
                     </div>
                   </Card>
 
-                  <Card title="Setup Grade Breakdown (A+ / A / B / C)">
+                  <Card title={locale === "fa" ? "تفکیک کیفیت اجرا (A+ / A / B / C)" : "Setup Grade Breakdown (A+ / A / B / C)"}>
                     <div className="space-y-2">
                       {(selected.stats?.grade_breakdown ?? []).length === 0 ? (
-                        <div className="text-xs text-slate-500">No graded trades yet.</div>
+                        <div className="text-xs text-slate-500">
+                          {locale === "fa"
+                            ? "هنوز معامله درجه‌بندی‌شده‌ای برای این استراتژی ثبت نشده است."
+                            : "No graded trades yet."}
+                        </div>
                       ) : (
                         selected.stats?.grade_breakdown.map((g) => (
                           <div
@@ -380,7 +397,8 @@ export default function PlaybookPage() {
                               <span className="font-bold text-slate-100">{g.grade}</span>
                             </div>
                             <span className="font-num text-slate-300">
-                              {g.trades}T | WR {g.win_rate_pct}% | Exp {g.expectancy_r ?? "—"}R
+                              {g.trades} {locale === "fa" ? "معامله" : "T"} | {locale === "fa" ? "نرخ برد" : "WR"}{" "}
+                              {g.win_rate_pct}% | {locale === "fa" ? "برآیند" : "Exp"} {g.expectancy_r ?? "—"}R
                             </span>
                           </div>
                         ))
@@ -402,7 +420,7 @@ export default function PlaybookPage() {
                         >
                           <span className="flex items-center gap-2 text-slate-200">
                             <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
-                            {tr.symbol} ({tr.direction})
+                            {tr.symbol} ({formatEnumLabel(locale, "direction", tr.direction)})
                           </span>
                           <span className="font-num text-emerald-300">
                             {formatR(tr.rr_realized)} • {formatMoney(tr.net_pnl)}
@@ -423,7 +441,7 @@ export default function PlaybookPage() {
                         >
                           <span className="flex items-center gap-2 text-slate-200">
                             <TrendingDown className="w-3.5 h-3.5 text-red-400" />
-                            {tr.symbol} ({tr.direction})
+                            {tr.symbol} ({formatEnumLabel(locale, "direction", tr.direction)})
                           </span>
                           <span className="font-num text-red-300">
                             {formatR(tr.rr_realized)} • {formatMoney(tr.net_pnl)}

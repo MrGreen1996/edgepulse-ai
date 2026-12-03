@@ -30,6 +30,7 @@ import { SpotlightTour } from "@/components/tour/SpotlightTour";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { AmbientBackdrop } from "@/components/ui/MotionPrimitives";
+import { StyledSelect } from "@/components/ui/StyledSelect";
 import { dictionary } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
@@ -87,10 +88,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   ];
 
   const bottomTabs = [
-    { href: "/", label: t.nav.commandCenter, icon: LayoutDashboard },
-    { href: "/journal", label: t.nav.journal, icon: NotebookPen },
-    { href: "/quant", label: t.nav.quantLab, icon: FlaskConical },
-    { href: "/copilot", label: t.nav.aiCopilot, icon: Bot },
+    { href: "/", label: t.nav.commandCenter, icon: LayoutDashboard, mobileTourId: "mobile-nav-dashboard" },
+    { href: "/journal", label: t.nav.journal, icon: NotebookPen, mobileTourId: "mobile-nav-journal" },
+    { href: "/quant", label: t.nav.quantLab, icon: FlaskConical, mobileTourId: "mobile-nav-quant" },
+    { href: "/copilot", label: t.nav.aiCopilot, icon: Bot, mobileTourId: "mobile-nav-copilot" },
   ];
 
   const wsTone =
@@ -213,20 +214,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Menu className="w-5 h-5" />
             </button>
 
-            <select
-              aria-label="Select trading account"
-              data-tour="account-switcher"
+            <StyledSelect
+              ariaLabel={locale === "fa" ? "انتخاب حساب معاملاتی" : "Select trading account"}
+              dataTour="account-switcher"
+              size="sm"
+              className="w-[155px] sm:w-[240px]"
               value={selectedAccountId || ""}
-              onChange={(e) => setSelectedAccountId(e.target.value || null)}
-              className="h-9 max-w-[140px] sm:max-w-[240px] truncate rounded-xl border border-[#1E293B] bg-[#111827] px-2.5 sm:px-3 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-cyan-500/30"
-            >
-              <option value="">{t.hud.allAccounts}</option>
-              {accounts.map((acc) => (
-                <option key={acc.id} value={acc.id}>
-                  {acc.broker_name} ({acc.account_number}) • {acc.platform}
-                </option>
-              ))}
-            </select>
+              onChange={(val) => setSelectedAccountId(val || null)}
+              options={[
+                { value: "", label: t.hud.allAccounts },
+                ...accounts.map((acc) => ({
+                  value: acc.id,
+                  label: `${acc.broker_name} (${acc.account_number})`,
+                  badge: acc.platform,
+                })),
+              ]}
+            />
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -305,6 +308,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Link
               key={item.href}
               href={item.href}
+              data-tour={item.mobileTourId}
               className={cn(
                 "flex flex-col items-center justify-center gap-1 py-1 rounded-xl text-[10px] transition-colors min-w-0",
                 active ? "text-emerald-300 bg-emerald-500/10 font-medium" : "text-slate-400",
@@ -317,6 +321,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         })}
         <button
           type="button"
+          data-tour="mobile-nav-more"
           onClick={() => setMobileNavOpen(true)}
           className="flex flex-col items-center justify-center gap-1 py-1 rounded-xl text-[10px] text-slate-400 cursor-pointer"
         >

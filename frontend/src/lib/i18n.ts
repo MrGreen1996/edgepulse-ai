@@ -829,6 +829,42 @@ const ENUM_LABELS: Record<Locale, Record<string, Record<string, string>>> = {
       TILT: "خارج از کنترل",
       FRUSTRATED: "کلافه",
       HESITATION: "تردید",
+      PATIENT: "صبور و منتظر تایید",
+      ANXIOUS: "مضطرب",
+      GREED: "طمع",
+      SATISFIED: "راضی از اجرا",
+      REGRET: "پشیمانی",
+      RELIEVED: "آسوده‌خاطر",
+    },
+    htf_bias: {
+      BULLISH: "صعودی",
+      BEARISH: "نزولی",
+      NEUTRAL: "خنثی",
+    },
+    error_category: {
+      NONE: "بدون خطای انسانی",
+      SYSTEMIC_STOP: "حد ضرر سیستمی (طبیعی)",
+      HUMAN_ERROR: "خطای رفتاری / انسانی",
+    },
+    dd_basis: {
+      higher_of_both: "بالاترین بالانس یا اکوییتی",
+      balance: "بر مبنای بالانس",
+      equity: "بر مبنای اکوییتی",
+      trailing_eod: "متحرک پایان روز",
+    },
+    enforcement_mode: {
+      SOFT_ALERT: "هشدار هوشمند",
+      HARD_LOCK: "قفل خودکار متاتریدر",
+    },
+    mentor_scope: {
+      FULL_JOURNAL: "کل ژورنال معاملات",
+      PLAYBOOK_ONLY: "فقط استراتژی‌ها",
+      VERIFIED_CARD: "فقط کارت عملکرد",
+    },
+    quest_status: {
+      ACTIVE: "فعال",
+      EARNED: "تکمیل‌شده",
+      EXPIRED: "منقضی‌شده",
     },
     intervention: {
       SL_WIDENED: "عریض کردن حد ضرر",
@@ -893,6 +929,8 @@ const ENUM_LABELS: Record<Locale, Record<string, Record<string, string>>> = {
       ALL: "همه کاربران",
       PLAN: "کاربران بسته مشخص",
       USER: "کاربر مشخص",
+      ACTIVE_ONLY: "فقط کاربران فعال",
+      EA_CONNECTED: "اکسپرت متصل (متاتریدر فعال)",
     },
   },
   en: {
@@ -948,6 +986,42 @@ const ENUM_LABELS: Record<Locale, Record<string, Record<string, string>>> = {
       TILT: "Impulsive Tilt",
       FRUSTRATED: "Frustrated",
       HESITATION: "Hesitation",
+      PATIENT: "Patient",
+      ANXIOUS: "Anxious",
+      GREED: "Greed",
+      SATISFIED: "Satisfied",
+      REGRET: "Regret",
+      RELIEVED: "Relieved",
+    },
+    htf_bias: {
+      BULLISH: "Bullish",
+      BEARISH: "Bearish",
+      NEUTRAL: "Neutral",
+    },
+    error_category: {
+      NONE: "No Behavioral Error",
+      SYSTEMIC_STOP: "Systemic Stop (Normal)",
+      HUMAN_ERROR: "Human / Behavioral Error",
+    },
+    dd_basis: {
+      higher_of_both: "Higher of Balance or Equity",
+      balance: "Balance Based",
+      equity: "Equity Based",
+      trailing_eod: "Trailing EOD",
+    },
+    enforcement_mode: {
+      SOFT_ALERT: "Smart Alert",
+      HARD_LOCK: "Auto MT Hard Lock",
+    },
+    mentor_scope: {
+      FULL_JOURNAL: "Full Journal",
+      PLAYBOOK_ONLY: "Playbooks Only",
+      VERIFIED_CARD: "Performance Card Only",
+    },
+    quest_status: {
+      ACTIVE: "Active",
+      EARNED: "Earned",
+      EXPIRED: "Expired",
     },
     intervention: {
       SL_WIDENED: "Widened Stop-Loss",
@@ -1012,6 +1086,8 @@ const ENUM_LABELS: Record<Locale, Record<string, Record<string, string>>> = {
       ALL: "All Users",
       PLAN: "Specific Plan",
       USER: "Single User",
+      ACTIVE_ONLY: "Active Users Only",
+      EA_CONNECTED: "EA Connected Traders",
     },
   },
 };

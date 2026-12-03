@@ -31,6 +31,7 @@ from app.services.cold_start import (
     upsert_daily_readiness,
 )
 from app.services.gemini_ai import GeminiService
+from app.services.notification_hub import NotificationDispatcher
 from app.services.quant_engine import ensure_utc
 
 router = APIRouter(prefix="/ai", tags=["AI Co-Pilot & Trader DNA"])
@@ -140,12 +141,23 @@ async def post_generate_debrief(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     gemini: GeminiService = Depends(get_gemini_service),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     result = await gemini.generate_debrief(
         db=db,
         user=current_user,
         period_days=body.period_days,
         channel="WEB",
+    )
+    dispatcher = NotificationDispatcher(redis_mgr)
+    await dispatcher.dispatch_risk_event(
+        db=db,
+        user_id=current_user.id,
+        event_type="debrief.ready",
+        payload={
+            "period_type": result.get("period_type", "DAILY"),
+            "biggest_leak_title": result.get("biggest_leak_title"),
+        },
     )
     return api_success(result)
 

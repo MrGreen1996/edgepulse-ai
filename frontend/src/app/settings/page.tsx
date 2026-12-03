@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { apiClient, NotificationPrefs, TradingAccount } from "@/lib/api";
 import { dictionary } from "@/lib/i18n";
 import { useAppStore } from "@/stores/appStore";
@@ -252,14 +253,16 @@ export default function SettingsPage() {
             required
             dir="ltr"
           />
-          <select
+          <SegmentedControl
+            layoutId="settings-platform"
+            columns={2}
             value={platform}
-            onChange={(e) => setPlatform(e.target.value)}
-            className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-200"
-          >
-            <option value="MT5">MT5</option>
-            <option value="MT4">MT4</option>
-          </select>
+            onChange={(val) => setPlatform(val)}
+            options={[
+              { value: "MT5", label: "MT5", tone: "cyan" },
+              { value: "MT4", label: "MT4", tone: "emerald" },
+            ]}
+          />
           <Button type="submit" variant="secondary">
             <Plus className="w-4 h-4" />
             <span>{t.settings.createAccount}</span>

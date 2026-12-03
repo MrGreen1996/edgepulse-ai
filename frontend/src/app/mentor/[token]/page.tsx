@@ -8,8 +8,9 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { StyledSelect } from "@/components/ui/StyledSelect";
 import { apiClient, MentorPublicView } from "@/lib/api";
-import { dictionary } from "@/lib/i18n";
+import { dictionary, formatEnumLabel } from "@/lib/i18n";
 import { formatDateTime, formatR } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
 
@@ -40,11 +41,17 @@ export default function PublicMentorPortalPage() {
         setTradeId(res.data.trades[0].id);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Share link not found or expired");
+      setError(
+        err instanceof Error
+          ? err.message
+          : locale === "fa"
+            ? "لینک اشتراک‌گذاری یافت نشد یا منقضی شده است."
+            : "Share link not found or expired",
+      );
     } finally {
       setLoading(false);
     }
-  }, [token, tradeId]);
+  }, [token, tradeId, locale]);
 
   useEffect(() => {
     void loadView();
@@ -63,7 +70,13 @@ export default function PublicMentorPortalPage() {
       setCommentText("");
       await loadView();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to submit comment");
+      setError(
+        err instanceof Error
+          ? err.message
+          : locale === "fa"
+            ? "ثبت نظر ناموفق بود."
+            : "Failed to submit comment",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -94,9 +107,13 @@ export default function PublicMentorPortalPage() {
       </div>
 
       {loading ? (
-        <Card className="py-12 text-center text-sm text-slate-400">Loading...</Card>
+        <Card className="py-12 text-center text-sm text-slate-400">
+          {locale === "fa" ? "در حال بارگذاری..." : "Loading..."}
+        </Card>
       ) : error || !data ? (
-        <Card className="py-12 text-center text-sm text-red-400">{error || "Invalid link"}</Card>
+        <Card className="py-12 text-center text-sm text-red-400">
+          {error || (locale === "fa" ? "لینک نامعتبر یا منقضی‌شده است." : "Invalid link")}
+        </Card>
       ) : (
         <div className="space-y-6">
           {data.share.hide_balance && (
@@ -109,36 +126,40 @@ export default function PublicMentorPortalPage() {
           {/* Process & R Metrics */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
             <Card className="p-3.5">
-              <div className="text-[11px] text-slate-400">Trader</div>
+              <div className="text-[11px] text-slate-400">{locale === "fa" ? "معامله‌گر" : "Trader"}</div>
               <div className="text-sm font-bold text-slate-100 mt-1 truncate">{data.metrics.username}</div>
-              <div className="text-[11px] text-cyan-300">{data.metrics.level_rank}</div>
+              <div className="text-[11px] text-cyan-300">
+                {formatEnumLabel(locale, "level_rank", data.metrics.level_rank)}
+              </div>
             </Card>
             <Card className="p-3.5">
-              <div className="text-[11px] text-slate-400">Avg Discipline</div>
+              <div className="text-[11px] text-slate-400">
+                {locale === "fa" ? "میانگین انضباط" : "Avg Discipline"}
+              </div>
               <div className="text-lg font-bold font-num text-emerald-400 mt-1">
                 {data.metrics.avg_discipline_score ?? "—"}/100
               </div>
             </Card>
             <Card className="p-3.5">
-              <div className="text-[11px] text-slate-400">Win Rate</div>
+              <div className="text-[11px] text-slate-400">{t.kpi.winRate}</div>
               <div className="text-lg font-bold font-num text-slate-100 mt-1">
                 {data.metrics.win_rate_pct}%
               </div>
             </Card>
             <Card className="p-3.5">
-              <div className="text-[11px] text-slate-400">Total R</div>
+              <div className="text-[11px] text-slate-400">{locale === "fa" ? "مجموع R" : "Total R"}</div>
               <div className="text-lg font-bold font-num text-cyan-300 mt-1">
                 {formatR(data.metrics.total_r)}
               </div>
             </Card>
             <Card className="p-3.5">
-              <div className="text-[11px] text-slate-400">Expectancy</div>
+              <div className="text-[11px] text-slate-400">{t.kpi.expectancy}</div>
               <div className="text-lg font-bold font-num text-slate-100 mt-1">
                 {formatR(data.metrics.expectancy_r)}
               </div>
             </Card>
             <Card className="p-3.5">
-              <div className="text-[11px] text-slate-400">Profit Factor</div>
+              <div className="text-[11px] text-slate-400">{t.kpi.profitFactor}</div>
               <div className="text-lg font-bold font-num text-amber-300 mt-1">
                 {data.metrics.profit_factor ?? "—"}
               </div>
@@ -147,7 +168,7 @@ export default function PublicMentorPortalPage() {
 
           {/* Shared Trades */}
           {data.trades.length > 0 && (
-            <Card title="Recent Closed Trades (R-Normalized)">
+            <Card title={locale === "fa" ? "معاملات بسته‌شده اخیر (بر مبنای R)" : "Recent Closed Trades (R-Normalized)"}>
               <div className="space-y-2.5">
                 {data.trades.map((tr) => (
                   <div
@@ -157,8 +178,14 @@ export default function PublicMentorPortalPage() {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <span className="font-semibold text-slate-100">{tr.symbol}</span>
-                        <Badge tone={tr.direction === "BUY" ? "emerald" : "crimson"}>{tr.direction}</Badge>
-                        {tr.setup_grade && <Badge tone="cyan">Grade {tr.setup_grade}</Badge>}
+                        <Badge tone={tr.direction === "BUY" ? "emerald" : "crimson"}>
+                          {formatEnumLabel(locale, "direction", tr.direction)}
+                        </Badge>
+                        {tr.setup_grade && (
+                          <Badge tone="cyan">
+                            {locale === "fa" ? `درجه ${tr.setup_grade}` : `Grade ${tr.setup_grade}`}
+                          </Badge>
+                        )}
                       </div>
                       <div className="flex items-center gap-2 font-num">
                         <span className="text-cyan-300">{formatR(tr.rr_realized)}</span>
@@ -179,30 +206,30 @@ export default function PublicMentorPortalPage() {
           {/* Mentor Comments Form & History */}
           {data.trades.length > 0 && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <Card title={t.mentor.addComment}>
+              <Card title={t.mentor.addComment} className="overflow-visible">
                 <form onSubmit={handleSubmitComment} className="space-y-3">
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1">{t.mentor.mentorName}</label>
+                    <label className="block text-xs text-slate-400 mb-1.5">{t.mentor.mentorName}</label>
                     <Input
                       value={mentorName}
                       onChange={(e) => setMentorName(e.target.value)}
                       required
-                      placeholder="Coach Alex"
+                      placeholder={locale === "fa" ? "مثلاً استاد رامین" : "Coach Alex"}
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1">{t.mentor.selectTrade}</label>
-                    <select
+                    <label className="block text-xs text-slate-400 mb-1.5">{t.mentor.selectTrade}</label>
+                    <StyledSelect
+                      ariaLabel={t.mentor.selectTrade}
+                      searchable={data.trades.length > 5}
                       value={tradeId}
-                      onChange={(e) => setTradeId(e.target.value)}
-                      className="h-10 w-full rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-100"
-                    >
-                      {data.trades.map((tr) => (
-                        <option key={tr.id} value={tr.id}>
-                          {tr.symbol} {tr.direction} ({formatR(tr.rr_realized)})
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => setTradeId(val)}
+                      options={data.trades.map((tr) => ({
+                        value: tr.id,
+                        label: `${tr.symbol} ${formatEnumLabel(locale, "direction", tr.direction)}`,
+                        badge: formatR(tr.rr_realized),
+                      }))}
+                    />
                   </div>
                   <div>
                     <label className="block text-xs text-slate-400 mb-1">{t.mentor.commentText}</label>

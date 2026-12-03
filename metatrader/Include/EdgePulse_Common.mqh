@@ -84,6 +84,19 @@ datetime EP_BrokerTimeToUtc(datetime brokerTime)
    return (datetime)((long)brokerTime - effectiveOffset);
 }
 
+datetime EP_UtcToBrokerTime(datetime utcTime)
+{
+   if(utcTime <= 0) return TimeCurrent();
+   long rawOffset = (long)TimeCurrent() - (long)TimeGMT();
+   if(rawOffset >= -43200 && rawOffset <= 50400)
+   {
+      g_epCachedBrokerOffsetSec = (long)(MathRound((double)rawOffset / 900.0) * 900.0);
+      g_epHasBrokerOffset = true;
+   }
+   long effectiveOffset = g_epHasBrokerOffset ? g_epCachedBrokerOffsetSec : 0;
+   return (datetime)((long)utcTime + effectiveOffset);
+}
+
 //+------------------------------------------------------------------+
 //| Format UTC datetime to ISO-8601 string                           |
 //+------------------------------------------------------------------+
@@ -596,61 +609,394 @@ bool EP_MoveLocalShotToCommon(string localRelPath, string commonRelPath)
 }
 
 //+------------------------------------------------------------------+
-//| Capture Entry TF (symbol-accurate) + non-flickering HTF shot     |
+//| Clean dark institutional chart style for dedicated shot charts   |
 //+------------------------------------------------------------------+
-void EP_CaptureAndUploadScreenshots(string baseUrl, string token, long ticket, string symbol, ENUM_TIMEFRAMES entryTf, ENUM_TIMEFRAMES htfTf, string phasePrefix)
+void EP_ShotCreateRect(long chartId, string name, int x, int y, int w, int h, color bg, color border)
 {
-   FolderCreate(EP_TEMP_SNAP_DIR, 0);
-   datetime now = TimeGMT();
-   string stamp = IntegerToString(ticket) + "_" + IntegerToString((long)now);
+   if(ObjectFind(chartId, name) < 0)
+      ObjectCreate(chartId, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+   ObjectSetInteger(chartId, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(chartId, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(chartId, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(chartId, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(chartId, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(chartId, name, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(chartId, name, OBJPROP_COLOR, border);
+   ObjectSetInteger(chartId, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(chartId, name, OBJPROP_BACK, false);
+   ObjectSetInteger(chartId, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(chartId, name, OBJPROP_HIDDEN, true);
+   ObjectSetInteger(chartId, name, OBJPROP_ZORDER, 20);
+}
 
-   string entryLocal  = StringFormat("%s\\%s_entry_%s.png", EP_TEMP_SNAP_DIR, phasePrefix, stamp);
-   string entryCommon = StringFormat("%s\\%s_entry_%s.png", EP_MEDIA_DIR, phasePrefix, stamp);
+void EP_ShotCreateLabel(long chartId, string name, int x, int y, string text, color clr, int fontSize, string font = "Segoe UI")
+{
+   if(ObjectFind(chartId, name) < 0)
+      ObjectCreate(chartId, name, OBJ_LABEL, 0, 0, 0);
+   ObjectSetInteger(chartId, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(chartId, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(chartId, name, OBJPROP_YDISTANCE, y);
+   ObjectSetString(chartId, name, OBJPROP_TEXT, text);
+   ObjectSetInteger(chartId, name, OBJPROP_COLOR, clr);
+   ObjectSetInteger(chartId, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetString(chartId, name, OBJPROP_FONT, font);
+   ObjectSetInteger(chartId, name, OBJPROP_BACK, false);
+   ObjectSetInteger(chartId, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(chartId, name, OBJPROP_HIDDEN, true);
+   ObjectSetInteger(chartId, name, OBJPROP_ZORDER, 21);
+}
 
-   string entryMediaType = (phasePrefix == "EA_POST_EXIT") ? "EA_POST_EXIT" : (phasePrefix + "_ENTRY_TF");
+void EP_ShotSetNonRay(long chartId, string name)
+{
+#ifdef __MQL5__
+   ObjectSetInteger(chartId, name, OBJPROP_RAY_RIGHT, false);
+#else
+   ObjectSetInteger(chartId, name, OBJPROP_RAY, false);
+   ObjectSetInteger(chartId, name, OBJPROP_RAY_RIGHT, false);
+#endif
+}
 
-   if(symbol == _Symbol)
+void EP_ApplyCleanChartStyle(long chartId)
+{
+   if(chartId <= 0) return;
+   ChartSetInteger(chartId, CHART_MODE, CHART_CANDLES);
+   ChartSetInteger(chartId, CHART_COLOR_BACKGROUND, C'11,15,25');
+   ChartSetInteger(chartId, CHART_COLOR_FOREGROUND, C'148,163,184');
+   ChartSetInteger(chartId, CHART_COLOR_GRID, C'24,33,49');
+   ChartSetInteger(chartId, CHART_SHOW_GRID, false);
+   ChartSetInteger(chartId, CHART_SHOW_PERIOD_SEP, false);
+   ChartSetInteger(chartId, CHART_SHOW_OHLC, false);
+   ChartSetInteger(chartId, CHART_SHOW_ASK_LINE, false);
+   ChartSetInteger(chartId, CHART_SHOW_BID_LINE, true);
+   ChartSetInteger(chartId, CHART_SHOW_TRADE_LEVELS, false);
+   ChartSetInteger(chartId, CHART_SHOW_VOLUMES, CHART_VOLUME_HIDE);
+   ChartSetInteger(chartId, CHART_COLOR_CANDLE_BULL, C'16,185,129');
+   ChartSetInteger(chartId, CHART_COLOR_CHART_UP, C'16,185,129');
+   ChartSetInteger(chartId, CHART_COLOR_CANDLE_BEAR, C'239,68,68');
+   ChartSetInteger(chartId, CHART_COLOR_CHART_DOWN, C'239,68,68');
+   ChartSetInteger(chartId, CHART_SCALE, 3);
+   ChartSetInteger(chartId, CHART_SHIFT, true);
+   ChartSetDouble(chartId, CHART_SHIFT_SIZE, 18.0);
+   ChartSetInteger(chartId, CHART_AUTOSCROLL, false);
+}
+
+//+------------------------------------------------------------------+
+//| Position dedicated background chart cleanly over target trade    |
+//+------------------------------------------------------------------+
+void EP_NavigateChartToTrade(long chartId, string symbol, ENUM_TIMEFRAMES tf, datetime anchorBrokerTime, int barsAfterAnchor = 14)
+{
+   if(chartId <= 0) return;
+   ChartSetInteger(chartId, CHART_AUTOSCROLL, false);
+   datetime warm = iTime(symbol, tf, 0);
+   int anchorShift = EP_FindBarShiftByTime(symbol, tf, anchorBrokerTime);
+   if(anchorShift < 0 || anchorBrokerTime <= 0)
    {
-      if(ChartScreenShot(0, entryLocal, 1280, 720, ALIGN_RIGHT))
-      {
-         if(EP_MoveLocalShotToCommon(entryLocal, entryCommon))
-            EP_SendMultipartImage(baseUrl, token, ticket, entryMediaType, EP_TimeframeToString(entryTf), now, entryCommon, true);
-      }
+      ChartNavigate(chartId, CHART_END, 0);
    }
    else
    {
-      long entryChart = ChartOpen(symbol, entryTf);
-      if(entryChart > 0)
+      int targetRightShift = MathMax(0, anchorShift - barsAfterAnchor);
+      ChartNavigate(chartId, CHART_END, -targetRightShift);
+   }
+   ChartRedraw(chartId);
+   Sleep(120);
+}
+
+//+------------------------------------------------------------------+
+//| Draw TradingView-style Long/Short boxes, lines, arrows & card    |
+//+------------------------------------------------------------------+
+void EP_DrawTradingViewTradeOverlay(
+   long chartId,
+   string symbol,
+   ENUM_TIMEFRAMES tf,
+   string direction,
+   datetime openBrokerTime,
+   datetime closeBrokerTime,
+   double entryPrice,
+   double exitPrice,
+   double sl,
+   double tp,
+   double volume,
+   double netPnl,
+   double pnlPct,
+   double rrRealized,
+   string phaseLabel
+)
+{
+   if(chartId <= 0) return;
+   string prefix = "EP_SHOT_";
+   ObjectsDeleteAll(chartId, prefix);
+
+   int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   if(digits <= 0) digits = 5;
+
+   int periodSec = PeriodSeconds(tf);
+   if(periodSec <= 0) periodSec = 900;
+
+   datetime safeOpen = (openBrokerTime > 0) ? openBrokerTime : iTime(symbol, tf, MathMin(10, MathMax(0, Bars(symbol, tf) - 1)));
+   datetime boxEndTime = (closeBrokerTime > safeOpen) ? closeBrokerTime : (safeOpen + (datetime)(periodSec * 10));
+   bool isClosed = (closeBrokerTime > 0 && exitPrice > 0.0);
+
+   // 1. Background Profit & Risk shaded zones (behind bright candles)
+   if(tp > 0.0 && entryPrice > 0.0)
+   {
+      string tpBox = prefix + "TP_BOX";
+      if(ObjectCreate(chartId, tpBox, OBJ_RECTANGLE, 0, safeOpen, entryPrice, boxEndTime, tp))
       {
-         ChartSetInteger(entryChart, CHART_MODE, CHART_CANDLES);
-         ChartSetInteger(entryChart, CHART_AUTOSCROLL, true);
-         ChartRedraw(entryChart);
-         if(ChartScreenShot(entryChart, entryLocal, 1280, 720, ALIGN_RIGHT))
-         {
-            if(EP_MoveLocalShotToCommon(entryLocal, entryCommon))
-               EP_SendMultipartImage(baseUrl, token, ticket, entryMediaType, EP_TimeframeToString(entryTf), now, entryCommon, true);
-         }
-         ChartClose(entryChart);
+         ObjectSetInteger(chartId, tpBox, OBJPROP_COLOR, C'14,56,46');
+         ObjectSetInteger(chartId, tpBox, OBJPROP_FILL, true);
+         ObjectSetInteger(chartId, tpBox, OBJPROP_BACK, true);
+         ObjectSetInteger(chartId, tpBox, OBJPROP_WIDTH, 1);
+         ObjectSetInteger(chartId, tpBox, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(chartId, tpBox, OBJPROP_HIDDEN, true);
       }
    }
 
+   if(sl > 0.0 && entryPrice > 0.0)
+   {
+      string slBox = prefix + "SL_BOX";
+      if(ObjectCreate(chartId, slBox, OBJ_RECTANGLE, 0, safeOpen, entryPrice, boxEndTime, sl))
+      {
+         ObjectSetInteger(chartId, slBox, OBJPROP_COLOR, C'66,22,34');
+         ObjectSetInteger(chartId, slBox, OBJPROP_FILL, true);
+         ObjectSetInteger(chartId, slBox, OBJPROP_BACK, true);
+         ObjectSetInteger(chartId, slBox, OBJPROP_WIDTH, 1);
+         ObjectSetInteger(chartId, slBox, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(chartId, slBox, OBJPROP_HIDDEN, true);
+      }
+   }
+
+   // 2. Precision non-ray trendlines: Entry, SL, TP & Execution Path
+   if(entryPrice > 0.0)
+   {
+      string entryLn = prefix + "ENTRY_LN";
+      if(ObjectCreate(chartId, entryLn, OBJ_TREND, 0, safeOpen, entryPrice, boxEndTime, entryPrice))
+      {
+         EP_ShotSetNonRay(chartId, entryLn);
+         ObjectSetInteger(chartId, entryLn, OBJPROP_COLOR, C'6,182,212');
+         ObjectSetInteger(chartId, entryLn, OBJPROP_WIDTH, 2);
+         ObjectSetInteger(chartId, entryLn, OBJPROP_STYLE, STYLE_SOLID);
+         ObjectSetInteger(chartId, entryLn, OBJPROP_BACK, false);
+         ObjectSetInteger(chartId, entryLn, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(chartId, entryLn, OBJPROP_HIDDEN, true);
+      }
+   }
+
+   if(sl > 0.0)
+   {
+      string slLn = prefix + "SL_LN";
+      if(ObjectCreate(chartId, slLn, OBJ_TREND, 0, safeOpen, sl, boxEndTime, sl))
+      {
+         EP_ShotSetNonRay(chartId, slLn);
+         ObjectSetInteger(chartId, slLn, OBJPROP_COLOR, C'239,68,68');
+         ObjectSetInteger(chartId, slLn, OBJPROP_WIDTH, 1);
+         ObjectSetInteger(chartId, slLn, OBJPROP_STYLE, STYLE_DASH);
+         ObjectSetInteger(chartId, slLn, OBJPROP_BACK, false);
+         ObjectSetInteger(chartId, slLn, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(chartId, slLn, OBJPROP_HIDDEN, true);
+      }
+   }
+
+   if(tp > 0.0)
+   {
+      string tpLn = prefix + "TP_LN";
+      if(ObjectCreate(chartId, tpLn, OBJ_TREND, 0, safeOpen, tp, boxEndTime, tp))
+      {
+         EP_ShotSetNonRay(chartId, tpLn);
+         ObjectSetInteger(chartId, tpLn, OBJPROP_COLOR, C'16,185,129');
+         ObjectSetInteger(chartId, tpLn, OBJPROP_WIDTH, 1);
+         ObjectSetInteger(chartId, tpLn, OBJPROP_STYLE, STYLE_DASH);
+         ObjectSetInteger(chartId, tpLn, OBJPROP_BACK, false);
+         ObjectSetInteger(chartId, tpLn, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(chartId, tpLn, OBJPROP_HIDDEN, true);
+      }
+   }
+
+   if(isClosed && entryPrice > 0.0)
+   {
+      string pathLn = prefix + "EXEC_PATH";
+      if(ObjectCreate(chartId, pathLn, OBJ_TREND, 0, safeOpen, entryPrice, closeBrokerTime, exitPrice))
+      {
+         EP_ShotSetNonRay(chartId, pathLn);
+         ObjectSetInteger(chartId, pathLn, OBJPROP_COLOR, C'245,158,11');
+         ObjectSetInteger(chartId, pathLn, OBJPROP_WIDTH, 2);
+         ObjectSetInteger(chartId, pathLn, OBJPROP_STYLE, STYLE_DOT);
+         ObjectSetInteger(chartId, pathLn, OBJPROP_BACK, false);
+         ObjectSetInteger(chartId, pathLn, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(chartId, pathLn, OBJPROP_HIDDEN, true);
+      }
+   }
+
+   // 3. Entry & Exit Arrows
+   if(entryPrice > 0.0)
+   {
+      string entArr = prefix + "ENTRY_ARR";
+      ENUM_OBJECT arrType = (direction == "BUY") ? OBJ_ARROW_BUY : OBJ_ARROW_SELL;
+      if(ObjectCreate(chartId, entArr, arrType, 0, safeOpen, entryPrice))
+      {
+         ObjectSetInteger(chartId, entArr, OBJPROP_COLOR, (direction == "BUY") ? C'16,185,129' : C'239,68,68');
+         ObjectSetInteger(chartId, entArr, OBJPROP_WIDTH, 2);
+         ObjectSetInteger(chartId, entArr, OBJPROP_BACK, false);
+         ObjectSetInteger(chartId, entArr, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(chartId, entArr, OBJPROP_HIDDEN, true);
+      }
+   }
+
+   if(isClosed)
+   {
+      string exArr = prefix + "EXIT_ARR";
+      if(ObjectCreate(chartId, exArr, OBJ_ARROW, 0, closeBrokerTime, exitPrice))
+      {
+         ObjectSetInteger(chartId, exArr, OBJPROP_ARROWCODE, 252);
+         ObjectSetInteger(chartId, exArr, OBJPROP_COLOR, C'245,158,11');
+         ObjectSetInteger(chartId, exArr, OBJPROP_WIDTH, 2);
+         ObjectSetInteger(chartId, exArr, OBJPROP_BACK, false);
+         ObjectSetInteger(chartId, exArr, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(chartId, exArr, OBJPROP_HIDDEN, true);
+      }
+   }
+
+   // 4. Compact Top-Left Summary Card
+   int cardH = isClosed ? 96 : 74;
+   EP_ShotCreateRect(chartId, prefix + "CARD", 16, 16, 470, cardH, C'15,23,42', C'51,65,85');
+
+   string slStr = (sl > 0.0) ? DoubleToString(sl, digits) : "-";
+   string tpStr = (tp > 0.0) ? DoubleToString(tp, digits) : "-";
+   string exStr = isClosed ? DoubleToString(exitPrice, digits) : "OPEN";
+   string rStr  = isClosed ? StringFormat("%+.2fR", rrRealized) : "--";
+
+   EP_ShotCreateLabel(
+      chartId, prefix + "L1", 28, 24,
+      StringFormat("EDGEPULSE AI  |  %s  %s  (%s)  |  %s", symbol, direction, EP_TimeframeToString(tf), phaseLabel),
+      C'226,232,240', 10
+   );
+   EP_ShotCreateLabel(
+      chartId, prefix + "L2", 28, 44,
+      StringFormat("Lot: %.2f  |  Entry: %s  |  Exit: %s", volume, DoubleToString(entryPrice, digits), exStr),
+      C'148,163,184', 9
+   );
+   EP_ShotCreateLabel(
+      chartId, prefix + "L3", 28, 63,
+      StringFormat("SL: %s  |  TP: %s  |  R: %s", slStr, tpStr, rStr),
+      C'6,182,212', 9
+   );
+   if(isClosed)
+   {
+      color pnlClr = (netPnl >= 0.0) ? C'16,185,129' : C'239,68,68';
+      string signPrefix = (netPnl >= 0.0) ? "+" : "-";
+      EP_ShotCreateLabel(
+         chartId, prefix + "L4", 28, 82,
+         StringFormat("PnL: %s$%.2f (%+.2f%%)", signPrefix, MathAbs(netPnl), pnlPct),
+         pnlClr, 9
+      );
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Capture a single clean annotated chart screenshot via temp chart |
+//+------------------------------------------------------------------+
+bool EP_CaptureAnnotatedShot(
+   string baseUrl,
+   string token,
+   long ticket,
+   string symbol,
+   ENUM_TIMEFRAMES tf,
+   string mediaType,
+   string phaseLabel,
+   string direction,
+   datetime openBrokerTime,
+   datetime closeBrokerTime,
+   double entryPrice,
+   double exitPrice,
+   double sl,
+   double tp,
+   double volume,
+   double netPnl,
+   double pnlPct,
+   double rrRealized,
+   string templateName = ""
+)
+{
+   FolderCreate(EP_TEMP_SNAP_DIR, 0);
+   long bgChart = ChartOpen(symbol, tf);
+   if(bgChart <= 0) return false;
+
+   if(StringLen(templateName) > 0)
+      ChartApplyTemplate(bgChart, templateName);
+   else
+      EP_ApplyCleanChartStyle(bgChart);
+
+   datetime anchor = (closeBrokerTime > 0 && phaseLabel == "CLOSE")
+                     ? closeBrokerTime
+                     : ((phaseLabel == "POST_EXIT") ? TimeCurrent() : openBrokerTime);
+   int barsAfter = (closeBrokerTime > openBrokerTime) ? 12 : 16;
+   EP_NavigateChartToTrade(bgChart, symbol, tf, anchor, barsAfter);
+
+   EP_DrawTradingViewTradeOverlay(
+      bgChart, symbol, tf, direction,
+      openBrokerTime, closeBrokerTime,
+      entryPrice, exitPrice, sl, tp, volume,
+      netPnl, pnlPct, rrRealized, phaseLabel
+   );
+   ChartRedraw(bgChart);
+   Sleep(80);
+
+   datetime now = TimeGMT();
+   string stamp = IntegerToString(ticket) + "_" + mediaType + "_" + IntegerToString((long)now);
+   string localPath  = StringFormat("%s\\ep_%s.png", EP_TEMP_SNAP_DIR, stamp);
+   string commonPath = StringFormat("%s\\ep_%s.png", EP_MEDIA_DIR, stamp);
+
+   bool ok = false;
+   if(ChartScreenShot(bgChart, localPath, 1440, 810, ALIGN_RIGHT))
+   {
+      if(EP_MoveLocalShotToCommon(localPath, commonPath))
+         ok = EP_SendMultipartImage(baseUrl, token, ticket, mediaType, EP_TimeframeToString(tf), now, commonPath, true);
+   }
+   ChartClose(bgChart);
+   return ok;
+}
+
+//+------------------------------------------------------------------+
+//| Capture Entry/Close/Post-Exit & HTF shots strictly on bg charts  |
+//+------------------------------------------------------------------+
+void EP_CaptureAndUploadScreenshots(
+   string baseUrl,
+   string token,
+   long ticket,
+   string symbol,
+   ENUM_TIMEFRAMES entryTf,
+   ENUM_TIMEFRAMES htfTf,
+   string phasePrefix,
+   string direction = "BUY",
+   datetime openBrokerTime = 0,
+   datetime closeBrokerTime = 0,
+   double entryPrice = 0.0,
+   double exitPrice = 0.0,
+   double sl = 0.0,
+   double tp = 0.0,
+   double volume = 0.0,
+   double netPnl = 0.0,
+   double pnlPct = 0.0,
+   double rrRealized = 0.0,
+   string templateName = ""
+)
+{
+   string entryMediaType = (phasePrefix == "EA_POST_EXIT") ? "EA_POST_EXIT" : (phasePrefix + "_ENTRY_TF");
+   string phaseLabel = (phasePrefix == "EA_CLOSE") ? "CLOSE" : ((phasePrefix == "EA_POST_EXIT") ? "POST_EXIT" : "OPEN");
+
+   EP_CaptureAnnotatedShot(
+      baseUrl, token, ticket, symbol, entryTf, entryMediaType, phaseLabel,
+      direction, openBrokerTime, closeBrokerTime, entryPrice, exitPrice,
+      sl, tp, volume, netPnl, pnlPct, rrRealized, templateName
+   );
+
    if(htfTf != entryTf && phasePrefix == "EA_OPEN")
    {
-      long bgChart = ChartOpen(symbol, htfTf);
-      if(bgChart > 0)
-      {
-         ChartSetInteger(bgChart, CHART_MODE, CHART_CANDLES);
-         ChartSetInteger(bgChart, CHART_AUTOSCROLL, true);
-         ChartRedraw(bgChart);
-         string htfLocal  = StringFormat("%s\\%s_htf_%s.png", EP_TEMP_SNAP_DIR, phasePrefix, stamp);
-         string htfCommon = StringFormat("%s\\%s_htf_%s.png", EP_MEDIA_DIR, phasePrefix, stamp);
-         if(ChartScreenShot(bgChart, htfLocal, 1280, 720, ALIGN_RIGHT))
-         {
-            if(EP_MoveLocalShotToCommon(htfLocal, htfCommon))
-               EP_SendMultipartImage(baseUrl, token, ticket, "EA_OPEN_HTF", EP_TimeframeToString(htfTf), now, htfCommon, true);
-         }
-         ChartClose(bgChart);
-      }
+      EP_CaptureAnnotatedShot(
+         baseUrl, token, ticket, symbol, htfTf, "EA_OPEN_HTF", "OPEN HTF",
+         direction, openBrokerTime, closeBrokerTime, entryPrice, exitPrice,
+         sl, tp, volume, netPnl, pnlPct, rrRealized, templateName
+      );
    }
 }
 
@@ -951,6 +1297,53 @@ string EP_BuildHistorySliceCandlesJson(string symbol, ENUM_TIMEFRAMES tf, int ne
 }
 
 //+------------------------------------------------------------------+
+//| Pick optimal OHLC timeframe by trade duration (fallback M15/H1)  |
+//+------------------------------------------------------------------+
+ENUM_TIMEFRAMES EP_OptimalHistoryTimeframe(string symbol, datetime openBrokerTime, datetime closeBrokerTime)
+{
+   long durSec = MathMax((long)0, (long)closeBrokerTime - (long)openBrokerTime);
+   ENUM_TIMEFRAMES candidates[4];
+   if(durSec <= 1800)
+   {
+      candidates[0] = PERIOD_M1;
+      candidates[1] = PERIOD_M5;
+      candidates[2] = PERIOD_M15;
+      candidates[3] = PERIOD_H1;
+   }
+   else if(durSec <= 14400)
+   {
+      candidates[0] = PERIOD_M5;
+      candidates[1] = PERIOD_M15;
+      candidates[2] = PERIOD_H1;
+      candidates[3] = PERIOD_M1;
+   }
+   else if(durSec <= 86400)
+   {
+      candidates[0] = PERIOD_M15;
+      candidates[1] = PERIOD_H1;
+      candidates[2] = PERIOD_M5;
+      candidates[3] = PERIOD_H4;
+   }
+   else
+   {
+      candidates[0] = PERIOD_H1;
+      candidates[1] = PERIOD_M15;
+      candidates[2] = PERIOD_H4;
+      candidates[3] = PERIOD_D1;
+   }
+
+   for(int i = 0; i < 4; i++)
+   {
+      ENUM_TIMEFRAMES tf = candidates[i];
+      if(Bars(symbol, tf) < 5) continue;
+      if(EP_FindBarShiftByTime(symbol, tf, openBrokerTime) >= 0 &&
+         EP_FindBarShiftByTime(symbol, tf, closeBrokerTime) >= 0)
+         return tf;
+   }
+   return PERIOD_H1;
+}
+
+//+------------------------------------------------------------------+
 //| Build enriched JSON trade object with OHLC MFE/MAE, ATR & bars   |
 //+------------------------------------------------------------------+
 string EP_BuildEnrichedHistoryItemJson(
@@ -973,9 +1366,15 @@ string EP_BuildEnrichedHistoryItemJson(
    if(digits <= 0) digits = 5;
    double netPnl = grossPnl + commission + swap;
 
-   ENUM_TIMEFRAMES scanTf = PERIOD_M15;
+   ENUM_TIMEFRAMES scanTf = EP_OptimalHistoryTimeframe(symbol, openBrokerTime, closeBrokerTime);
    int openShift  = EP_FindBarShiftByTime(symbol, scanTf, openBrokerTime);
    int closeShift = EP_FindBarShiftByTime(symbol, scanTf, closeBrokerTime);
+   if(openShift < 0 || closeShift < 0)
+   {
+      scanTf     = PERIOD_M15;
+      openShift  = EP_FindBarShiftByTime(symbol, scanTf, openBrokerTime);
+      closeShift = EP_FindBarShiftByTime(symbol, scanTf, closeBrokerTime);
+   }
    if(openShift < 0 || closeShift < 0)
    {
       scanTf     = PERIOD_H1;
@@ -989,7 +1388,8 @@ string EP_BuildEnrichedHistoryItemJson(
    double mfePips = 0.0;
    double maePips = 0.0;
    double atrEntry = 0.0;
-   string preBarsJson = "[]";
+   string preBarsJson  = "[]";
+   string inBarsJson   = "[]";
    string postBarsJson = "[]";
 
    if(openShift >= 0 && closeShift >= 0)
@@ -1033,47 +1433,53 @@ string EP_BuildEnrichedHistoryItemJson(
                symbol, scanTf, startSh + 1, MathMin(avail - 2, startSh + 50), digits
             );
          }
+         inBarsJson = EP_BuildHistorySliceCandlesJson(
+            symbol, scanTf, MathMax(1, endSh), MathMin(startSh, endSh + 119), digits
+         );
          if(endSh >= 2)
          {
             postBarsJson = EP_BuildHistorySliceCandlesJson(
-               symbol, scanTf, MathMax(1, endSh - 20), endSh - 1, digits
+               symbol, scanTf, MathMax(1, endSh - 25), endSh - 1, digits
             );
          }
       }
    }
 
-   string ohlcFields = "";
+   string ohlcFields = StringFormat(",\"entry_tf\":\"%s\"", EP_TimeframeToString(scanTf));
    if(hasOhlc)
    {
       string atrPart = (atrEntry > 0.0) ? StringFormat(",\"atr_entry\":%s", DoubleToString(atrEntry, digits + 1)) : "";
-      ohlcFields = StringFormat(
+      ohlcFields += StringFormat(
          ",\"data_source\":\"MT_HISTORY_ENRICHED\",\"mfe_precision\":\"BAR_OHLC\""
          ",\"mfe_pips\":%.2f,\"mae_pips\":%.2f"
-         ",\"mfe_price_distance\":%s,\"mae_price_distance\":%s%s"
-         ",\"pre_entry_bars\":%s,\"post_exit_bars\":%s",
+         ",\"mfe_price_distance\":%s,\"mae_price_distance\":%s%s",
          mfePips, maePips,
          DoubleToString(mfeDist, digits + 1), DoubleToString(maeDist, digits + 1),
-         atrPart, preBarsJson, postBarsJson
-      );
+         atrPart
+      )
+      + ",\"pre_entry_bars\":" + preBarsJson
+      + ",\"in_trade_bars\":" + inBarsJson
+      + ",\"post_exit_bars\":" + postBarsJson;
    }
    else
    {
-      ohlcFields = ",\"data_source\":\"MT_HISTORY_BASIC\",\"mfe_precision\":\"NONE\"";
+      ohlcFields += ",\"data_source\":\"MT_HISTORY_BASIC\",\"mfe_precision\":\"NONE\"";
    }
 
-   return StringFormat(
+   string baseJson = StringFormat(
       "{\"broker_ticket\":%I64d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"MARKET\","
       "\"open_time\":\"%s\",\"close_time\":\"%s\",\"volume_lots\":%.4f,"
       "\"actual_entry_price\":%s,\"exit_price\":%s,\"initial_sl\":%s,\"initial_tp\":%s,"
-      "\"commission\":%.2f,\"swap\":%.2f,\"gross_pnl\":%.2f,\"net_pnl\":%.2f%s}",
+      "\"commission\":%.2f,\"swap\":%.2f,\"gross_pnl\":%.2f,\"net_pnl\":%.2f",
       ticket, EP_JsonEscape(symbol), EP_JsonEscape(direction),
       EP_TimeToIso8601(EP_BrokerTimeToUtc(openBrokerTime)),
       EP_TimeToIso8601(EP_BrokerTimeToUtc(closeBrokerTime)),
       MathMax(0.01, volume),
       DoubleToString(entryPrice, digits), DoubleToString(exitPrice, digits),
       DoubleToString(sl, digits), DoubleToString(tp, digits),
-      commission, swap, grossPnl, netPnl, ohlcFields
+      commission, swap, grossPnl, netPnl
    );
+   return baseJson + ohlcFields + "}";
 }
 
 #endif // __EDGEPULSE_COMMON_MQH__

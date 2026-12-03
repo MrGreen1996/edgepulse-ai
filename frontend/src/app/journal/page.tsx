@@ -9,8 +9,9 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { StyledSelect } from "@/components/ui/StyledSelect";
 import { apiClient, TradeSummary } from "@/lib/api";
-import { dictionary } from "@/lib/i18n";
+import { dictionary, formatEnumLabel } from "@/lib/i18n";
 import { formatDateTime, formatMoney, formatPrice, formatR } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
 
@@ -66,7 +67,7 @@ export default function JournalPage() {
         </Button>
       </div>
 
-      <Card className="p-4">
+      <Card className="p-4 overflow-visible">
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <Input
             placeholder={t.journal.filtersSymbol}
@@ -74,26 +75,30 @@ export default function JournalPage() {
             onChange={(e) => setSymbol(e.target.value)}
             dir="ltr"
           />
-          <select
+          <StyledSelect
+            ariaLabel={t.journal.allStatuses}
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-200"
-          >
-            <option value="">{t.journal.allStatuses}</option>
-            <option value="OPEN">OPEN</option>
-            <option value="CLOSED">CLOSED</option>
-            <option value="PENDING">PENDING</option>
-            <option value="CANCELLED">CANCELLED</option>
-          </select>
-          <select
+            onChange={(val) => setStatusFilter(val)}
+            options={[
+              { value: "", label: t.journal.allStatuses },
+              ...["OPEN", "CLOSED", "PENDING", "CANCELLED"].map((code) => ({
+                value: code,
+                label: formatEnumLabel(locale, "status", code),
+              })),
+            ]}
+          />
+          <StyledSelect
+            ariaLabel={t.journal.allDirections}
             value={directionFilter}
-            onChange={(e) => setDirectionFilter(e.target.value)}
-            className="h-10 rounded-xl border border-[#1E293B] bg-[#090D16] px-3 text-sm text-slate-200"
-          >
-            <option value="">{t.journal.allDirections}</option>
-            <option value="BUY">BUY</option>
-            <option value="SELL">SELL</option>
-          </select>
+            onChange={(val) => setDirectionFilter(val)}
+            options={[
+              { value: "", label: t.journal.allDirections },
+              ...["BUY", "SELL"].map((code) => ({
+                value: code,
+                label: formatEnumLabel(locale, "direction", code),
+              })),
+            ]}
+          />
         </div>
       </Card>
 
@@ -113,8 +118,12 @@ export default function JournalPage() {
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="font-semibold text-sm text-slate-100">{tr.symbol}</span>
-                      <Badge tone={tr.direction === "BUY" ? "emerald" : "crimson"}>{tr.direction}</Badge>
-                      <Badge tone={tr.status === "OPEN" ? "cyan" : "neutral"}>{tr.status}</Badge>
+                      <Badge tone={tr.direction === "BUY" ? "emerald" : "crimson"}>
+                        {formatEnumLabel(locale, "direction", tr.direction)}
+                      </Badge>
+                      <Badge tone={tr.status === "OPEN" ? "cyan" : "neutral"}>
+                        {formatEnumLabel(locale, "status", tr.status)}
+                      </Badge>
                     </div>
                     <span
                       className={`font-num text-sm font-bold shrink-0 ${
@@ -164,11 +173,13 @@ export default function JournalPage() {
                     </td>
                     <td className="py-3 px-4">
                       <Badge tone={tr.direction === "BUY" ? "emerald" : "crimson"}>
-                        {tr.direction}
+                        {formatEnumLabel(locale, "direction", tr.direction)}
                       </Badge>
                     </td>
                     <td className="py-3 px-4">
-                      <Badge tone={tr.status === "OPEN" ? "cyan" : "neutral"}>{tr.status}</Badge>
+                      <Badge tone={tr.status === "OPEN" ? "cyan" : "neutral"}>
+                        {formatEnumLabel(locale, "status", tr.status)}
+                      </Badge>
                     </td>
                     <td className="py-3 px-4 font-num text-slate-300">
                       {formatPrice(tr.actual_entry_price)} → {formatPrice(tr.exit_price)}
@@ -208,7 +219,7 @@ export default function JournalPage() {
             disabled={loading}
             onClick={() => void fetchTrades(nextCursor, true)}
           >
-            Load More
+            {locale === "fa" ? "بارگذاری معاملات بیشتر" : "Load More"}
           </Button>
         </div>
       )}
