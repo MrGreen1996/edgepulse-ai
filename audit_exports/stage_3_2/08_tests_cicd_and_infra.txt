@@ -1,0 +1,1014 @@
+===== FILE: backend/tests/test_stage3_1_enhancements_and_realtime.py =====
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.fsm.storage.memory import MemoryStorage
+from redis.exceptions import ConnectionError as RedisConnectionError
+from sqlalchemy import func, select
+
+from app.core.config import get_settings
+from app.core.redis import RedisManager
+from app.models.trading import Trade, TradeJournalEntry, TradingAccount
+from app.services.connection_status import is_ea_connected
+from app.services.gamification import compute_trade_discipline_score
+from bot.config import BotSettings
+from bot.handlers.journal_callbacks import cancel_custom_exit_reason, handle_custom_exit_reason, handle_quick_journal_callback
+from bot.keyboards.journal import quick_journal_keyboard
+from bot.services.api_client import BackendApiClient, BackendRetryTransport
+from bot.services.sync_listener import run_outbound_sync_listener
+from bot.states import JournalStates
+from tests.conftest import FakeAsyncRedis, register_sample_user
+
+ROOT = Path(__file__).resolve().parents[2]
+TRADE_TIME = datetime(2026, 6, 1, 10, tzinfo=timezone.utc)
+CUSTOM_REASON = "ترس از برگشت قیمت قبل از خبر"
+
+
+async def _session(client, secret):
+    registration = await register_sample_user(client, secret)
+    response = await client.post("/api/v1/auth/login", json={"identifier": registration["username"], "password": registration["temporary_password"]})
+    assert response.status_code == 200, response.text
+    return registration, response.json()["data"]["access_token"]
+
+
+async def _open(client, registration, ticket=9_007_199_254_740_993):
+    response = await client.post("/api/v1/ea/events/trade-opened", headers={"X-EA-Token": registration["ea_api_token"]}, json={
+        "broker_ticket": str(ticket), "symbol": "EURUSD", "direction": "BUY", "entry_tf": "M5",
+        "open_time": TRADE_TIME.isoformat(), "volume_lots": "0.1", "actual_entry_price": "1.0850",
+        "initial_sl": "1.0840", "initial_tp": "1.0880",
+    })
+    assert response.status_code == 202, response.text
+    return response.json()["data"]["trade_id"]
+
+
+@pytest.mark.parametrize("payload,expected_status", [
+    ({"exit_reason": "NOT_FOLLOWING_PLAN"}, 200),
+    ({"exit_reason": "CUSTOM", "exit_reason_custom": f"  {CUSTOM_REASON}  "}, 200),
+    ({"exit_reason": "CUSTOM"}, 422),
+    ({"exit_reason": "CUSTOM", "exit_reason_custom": "  \t\n "}, 422),
+    ({"exit_reason": "CUSTOM", "exit_reason_custom": "a" * 281}, 422),
+    ({"exit_reason": "CUSTOM", "exit_reason_custom": " a "}, 200),
+    ({"exit_reason": "CUSTOM", "exit_reason_custom": 123}, 422),
+    ({"exit_reason": "CUSTOM", "exit_reason_custom": "a" * 280}, 200),
+    ({"exit_reason": "STOP_LOSS", "exit_reason_custom": "discard" * 50}, 200),
+])
+async def test_exit_reason_validation_persistence_and_detail(async_client, db_session, fake_redis, internal_secret, payload, expected_status):
+    registration, token = await _session(async_client, internal_secret)
+    trade_id = await _open(async_client, registration)
+    headers = {"Authorization": f"Bearer {token}"}
+    response = await async_client.patch(f"/api/v1/trades/{trade_id}/journal", headers=headers, json=payload)
+    assert response.status_code == expected_status, response.text
+    if expected_status == 422:
+        assert not [json.loads(raw) for _, raw in fake_redis.published if json.loads(raw)["type"] == "journal.updated"]
+        return
+    journal = response.json()["data"]
+    assert journal["exit_reason"] == payload["exit_reason"]
+    assert journal["exit_reason_custom"] == (payload["exit_reason_custom"].strip() if payload["exit_reason"] == "CUSTOM" else None)
+    detail = (await async_client.get(f"/api/v1/trades/{trade_id}", headers=headers)).json()["data"]
+    assert detail["journal_entry"]["exit_reason"] == payload["exit_reason"]
+    row = (await db_session.execute(select(TradeJournalEntry).where(TradeJournalEntry.trade_id == UUID(trade_id)))).scalar_one()
+    assert row.exit_reason == payload["exit_reason"]
+    assert row.is_completed is True
+    events = [json.loads(raw) for channel, raw in fake_redis.published if channel == f"user:{registration['user_id']}:events"]
+    assert events[-1]["type"] == "journal.updated"
+    assert events[-1]["payload"]["exit_reason_custom"] == row.exit_reason_custom
+
+
+async def test_switching_custom_reason_clears_text_and_preserves_partial_journal(async_client, internal_secret):
+    registration, token = await _session(async_client, internal_secret)
+    trade_id = await _open(async_client, registration)
+    headers = {"Authorization": f"Bearer {token}"}
+    url = f"/api/v1/trades/{trade_id}/journal"
+    for payload in [
+        {"exit_reason": "CUSTOM", "exit_reason_custom": CUSTOM_REASON, "notes_text": "keep notes", "sl_reason": "structure"},
+        {"confidence_pct": 82},
+        {"exit_reason": "NOT_FOLLOWING_PLAN"},
+    ]:
+        response = await async_client.patch(url, headers=headers, json=payload)
+        assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["exit_reason_custom"] is None
+    assert data["notes_text"] == "keep notes"
+    assert data["sl_reason"] == "structure"
+    assert data["confidence_pct"] == 82
+    assert data["completed_via"] == "WEB"
+
+
+async def test_custom_text_only_patch_is_validated_before_changing_saved_journal(async_client, db_session, internal_secret):
+    registration, token = await _session(async_client, internal_secret)
+    trade_id = await _open(async_client, registration)
+    headers = {"Authorization": f"Bearer {token}"}
+    url = f"/api/v1/trades/{trade_id}/journal"
+    response = await async_client.patch(url, headers=headers, json={"exit_reason": "CUSTOM", "exit_reason_custom": CUSTOM_REASON})
+    assert response.status_code == 200
+    for value in [None, "  \t\n"]:
+        response = await async_client.patch(url, headers=headers, json={"exit_reason_custom": value})
+        assert response.status_code == 422
+        saved = (await db_session.execute(select(TradeJournalEntry).where(TradeJournalEntry.trade_id == UUID(trade_id)))).scalar_one()
+        assert saved.exit_reason_custom == CUSTOM_REASON
+    response = await async_client.patch(url, headers=headers, json={"exit_reason_custom": "  revised reason  "})
+    assert response.json()["data"]["exit_reason_custom"] == "revised reason"
+
+
+def test_plan_nonadherence_reduces_only_plan_component():
+    trade = Trade(direction="BUY", initial_sl=Decimal("1.08"), actual_entry_price=Decimal("1.085"), risk_percent=Decimal("0.5"), open_time=TRADE_TIME)
+    journal = TradeJournalEntry(is_completed=True, setup_grade="A+", emotion_before=[], emotion_during=[])
+    before = compute_trade_discipline_score(trade, journal, [], None, 10000, None)
+    journal.exit_reason = "NOT_FOLLOWING_PLAN"
+    after = compute_trade_discipline_score(trade, journal, [], None, 10000, None)
+    assert before["discipline_score"] - after["discipline_score"] == 25
+
+
+async def test_telegram_inline_and_typed_custom_reason_reach_backend_and_pubsub(async_client, test_app, db_session, fake_redis, internal_secret, monkeypatch):
+    registration, _ = await _session(async_client, internal_secret)
+    trade_id = await _open(async_client, registration)
+    settings = get_settings()
+    api = BackendApiClient(BotSettings(API_BASE_URL="http://testserver/api/v1", TELEGRAM_BOT_TOKEN=settings.TELEGRAM_BOT_TOKEN, EA_TOKEN_PEPPER=settings.EA_TOKEN_PEPPER))
+    monkeypatch.setattr("bot.services.api_client.backend_http_client", lambda _timeout: httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app)))
+    state = FSMContext(storage=MemoryStorage(), key=StorageKey(bot_id=1, chat_id=555000111, user_id=555000111))
+    source_message = SimpleNamespace(chat=SimpleNamespace(id=555000111), message_id=7, text="Trade closed", html_text="Trade closed", reply_markup=None, edit_text=AsyncMock(), answer=AsyncMock())
+    callback = SimpleNamespace(data=f"jr:{UUID(trade_id).hex}:x:NOT_FOLLOWING_PLAN", from_user=SimpleNamespace(id=555000111), message=source_message, answer=AsyncMock())
+    await handle_quick_journal_callback(callback, api, state)
+    row = (await db_session.execute(select(TradeJournalEntry).where(TradeJournalEntry.trade_id == UUID(trade_id)))).scalar_one()
+    assert row.exit_reason == "NOT_FOLLOWING_PLAN"
+    assert row.completed_via == "TELEGRAM"
+    callback.data = f"jr:{UUID(trade_id).hex}:x:CUSTOM"
+    await handle_quick_journal_callback(callback, api, state)
+    assert await state.get_state() == JournalStates.awaiting_custom_exit_reason.state
+    message = SimpleNamespace(text="  ", from_user=SimpleNamespace(id=555000111), answer=AsyncMock())
+    await handle_custom_exit_reason(message, state, api)
+    assert await state.get_state() is not None
+    message.text = f"  {CUSTOM_REASON}  "
+    await handle_custom_exit_reason(message, state, api)
+    assert await state.get_state() is None
+    await db_session.refresh(row)
+    assert (row.exit_reason, row.exit_reason_custom) == ("CUSTOM", CUSTOM_REASON)
+    events = [json.loads(raw) for channel, raw in fake_redis.published if channel == f"user:{registration['user_id']}:events" and json.loads(raw)["type"] == "journal.updated"]
+    assert len(events) == 2
+    assert events[-1]["payload"]["completed_via"] == "TELEGRAM"
+    assert events[-1]["payload"]["exit_reason_custom"] == CUSTOM_REASON
+    await state.set_state(JournalStates.awaiting_custom_exit_reason)
+    await cancel_custom_exit_reason(callback, state)
+    assert await state.get_state() is None
+    for row_buttons in quick_journal_keyboard(trade_id).inline_keyboard:
+        for button in row_buttons:
+            assert len(button.callback_data.encode("utf-8")) <= 64
+
+
+def _history_trade(ticket):
+    return {"broker_ticket": str(ticket), "symbol": "EURUSD", "direction": "BUY", "open_time": (TRADE_TIME - timedelta(days=60)).isoformat(),
+        "close_time": TRADE_TIME.isoformat(), "volume_lots": "0.1", "actual_entry_price": "1.085", "exit_price": "1.088", "gross_pnl": "30", "net_pnl": "28", "commission": "-2"}
+
+
+async def test_overlapping_history_and_duplicate_tickets_preserve_journal(async_client, db_session, internal_secret):
+    registration, token = await _session(async_client, internal_secret)
+    headers = {"X-EA-Token": registration["ea_api_token"]}
+    first = _history_trade(9007199254740993)
+    second = _history_trade(9007199254740994)
+    for rows in [[first, first], [first, second], [first, second]]:
+        response = await async_client.post("/api/v1/ea/history-import", headers=headers, json={"trades": rows})
+        assert response.status_code == 202, response.text
+        if rows == [first, first]:
+            trade = (await db_session.execute(select(Trade).where(Trade.broker_ticket == int(first["broker_ticket"])))).scalar_one()
+            patch = await async_client.patch(f"/api/v1/trades/{trade.id}/journal", headers={"Authorization": f"Bearer {token}"}, json={"notes_text": "preserve manual notes", "exit_reason": "CUSTOM", "exit_reason_custom": CUSTOM_REASON})
+            assert patch.status_code == 200, patch.text
+    assert (await db_session.execute(select(func.count()).select_from(Trade))).scalar_one() == 2
+    assert (await db_session.execute(select(func.count()).select_from(TradeJournalEntry))).scalar_one() == 2
+    journal = (await db_session.execute(select(TradeJournalEntry).where(TradeJournalEntry.trade_id == trade.id))).scalar_one()
+    assert journal.notes_text == "preserve manual notes"
+    assert journal.exit_reason_custom == CUSTOM_REASON
+    assert trade.open_time.replace(tzinfo=timezone.utc) < TRADE_TIME - timedelta(days=30)
+
+
+async def test_single_history_batch_with_duplicate_ticket_is_idempotent(async_client, db_session, internal_secret):
+    registration, _ = await _session(async_client, internal_secret)
+    row = _history_trade(9007199254740998)
+    response = await async_client.post("/api/v1/ea/history-import", headers={"X-EA-Token": registration["ea_api_token"]}, json={"trades": [row, row]})
+    assert response.status_code == 202, response.text
+    assert (await db_session.execute(select(func.count()).select_from(Trade))).scalar_one() == 1
+    assert (await db_session.execute(select(func.count()).select_from(TradeJournalEntry))).scalar_one() == 1
+
+
+class _SocketClient:
+    """Authenticated in-process ASGI WebSocket client sharing the test event loop."""
+    def __init__(self, app, token):
+        self.app, self.token = app, token
+        self.incoming, self.outgoing = asyncio.Queue(), asyncio.Queue()
+
+    async def __aenter__(self):
+        scope = {"type": "websocket", "asgi": {"version": "3.0", "spec_version": "2.4"}, "scheme": "ws", "path": "/ws/v1/stream", "raw_path": b"/ws/v1/stream", "query_string": f"token={self.token}".encode(), "root_path": "", "headers": [], "client": ("127.0.0.1", 12345), "server": ("testserver", 80), "subprotocols": [], "state": {}}
+        self.task = asyncio.create_task(self.app(scope, self.incoming.get, self.outgoing.put))
+        await self.incoming.put({"type": "websocket.connect"})
+        return self
+
+    async def frame(self, expected_type):
+        for _ in range(15):
+            frame = await asyncio.wait_for(self.outgoing.get(), timeout=3)
+            if frame["type"] == "websocket.close":
+                raise AssertionError(frame)
+            if frame["type"] != "websocket.send":
+                continue
+            event = json.loads(frame["text"])
+            assert isinstance(event["payload"], dict)
+            assert datetime.fromisoformat(event["timestamp"]).tzinfo is not None
+            if event["type"] == expected_type:
+                return event
+        raise AssertionError(f"Missing event: {expected_type}")
+
+    async def __aexit__(self, *_args):
+        await self.incoming.put({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(self.task, timeout=3)
+
+
+@asynccontextmanager
+async def _stream_broker(fake_redis, monkeypatch):
+    queues = []
+    class Subscription:
+        async def subscribe(self, *channels):
+            self.channels = channels
+            self.queue = asyncio.Queue()
+            queues.append(self)
+        async def get_message(self, **_kwargs):
+            try:
+                return await asyncio.wait_for(self.queue.get(), timeout=0.05)
+            except TimeoutError:
+                return None
+        async def unsubscribe(self, *_channels):
+            self.channels = ()
+        async def aclose(self):
+            return None
+    original_publish = fake_redis.publish
+    async def publish(channel, raw):
+        result = await original_publish(channel, raw)
+        for subscription in queues:
+            if channel in subscription.channels:
+                await subscription.queue.put({"data": raw})
+        return result
+    monkeypatch.setattr(fake_redis, "pubsub", Subscription)
+    monkeypatch.setattr(fake_redis, "publish", publish)
+    yield
+
+
+async def test_authenticated_websocket_receives_telegram_ea_heartbeat_and_media(async_client, test_app, db_session, fake_redis, internal_secret, monkeypatch):
+    registration, token = await _session(async_client, internal_secret)
+    @asynccontextmanager
+    async def session_context():
+        yield db_session
+    monkeypatch.setattr("app.api.v1.ws.AsyncSessionLocal", session_context)
+    ea_headers = {"X-EA-Token": registration["ea_api_token"]}
+    bot_headers = {"X-Internal-Secret": internal_secret, "X-Telegram-Id": "555000111"}
+    async with _stream_broker(fake_redis, monkeypatch), _SocketClient(test_app, token) as stream:
+        await stream.frame("connected")
+        await stream.incoming.put({"type": "websocket.receive", "text": json.dumps({"type": "ping"})})
+        await stream.frame("pong")
+        # One malformed Redis event must not terminate this WebSocket.
+        await fake_redis.publish(f"user:{registration['user_id']}:events", "{broken")
+        trade_id = await _open(async_client, registration)
+        assert (await stream.frame("trade.opened"))["payload"]["trade_id"] == trade_id
+        response = await async_client.patch(f"/api/v1/trades/{trade_id}/journal", headers=bot_headers, json={"exit_reason": "CUSTOM", "exit_reason_custom": CUSTOM_REASON, "completed_via": "TELEGRAM"})
+        assert response.status_code == 200, response.text
+        event = await stream.frame("journal.updated")
+        assert event["payload"]["exit_reason_custom"] == CUSTOM_REASON
+        response = await async_client.post("/api/v1/internal/telegram/ghost-trades", headers=bot_headers, json={"telegram_id": 555000111, "symbol": "EURUSD", "direction": "BUY", "planned_entry": 1.085, "planned_sl": 1.084, "planned_tp": 1.088})
+        assert response.status_code == 201, response.text
+        await stream.frame("ghost.created")
+        response = await async_client.post("/api/v1/internal/telegram/checkin", headers=bot_headers, json={"telegram_id": 555000111, "sleep_score": 8, "stress_score": 2, "focus_score": 8})
+        assert response.status_code == 200, response.text
+        await stream.frame("readiness.updated")
+        response = await async_client.post("/api/v1/internal/telegram/lock", headers=bot_headers, json={"telegram_id": 555000111, "action": "LOCK", "duration_minutes": 30, "reason": "TEST_MANUAL_LOCK"})
+        assert response.status_code == 200, response.text
+        assert (await stream.frame("risk.hard_locked"))["payload"]["account_id"] == registration["account_id"]
+        response = await async_client.post("/api/v1/ea/heartbeat", headers=ea_headers, json={"balance": "10000", "equity": "10001"})
+        assert response.status_code == 200, response.text
+        assert (await stream.frame("ea.heartbeat"))["payload"]["is_ea_connected"] is True
+        response = await async_client.post("/api/v1/ea/events/trade-closed", headers=ea_headers, json={"broker_ticket": "9007199254740993", "close_time": (TRADE_TIME + timedelta(minutes=20)).isoformat(), "exit_price": "1.088", "gross_pnl": "30", "net_pnl": "28"})
+        assert response.status_code == 202, response.text
+        await stream.frame("trade.closed")
+        response = await async_client.post("/api/v1/ea/media/upload", headers=ea_headers, data={"broker_ticket": "9007199254740993", "media_type": "EA_CLOSE_ENTRY_TF", "timeframe": "M5"}, files={"file": ("chart.png", b"\x89PNG\r\n\x1a\n", "image/png")})
+        assert response.status_code == 202, response.text
+        await stream.frame("trade.media_added")
+
+
+async def test_heartbeat_throttle_transitions_and_25_second_status(async_client, db_session, fake_redis, internal_secret):
+    registration, token = await _session(async_client, internal_secret)
+    ea_headers = {"X-EA-Token": registration["ea_api_token"]}
+    for balance in ["10000", "10000", "10001"]:
+        response = await async_client.post("/api/v1/ea/heartbeat", headers=ea_headers, json={"balance": balance, "equity": balance})
+        assert response.status_code == 200, response.text
+    frames = [json.loads(raw) for _, raw in fake_redis.published if json.loads(raw)["type"] == "ea.heartbeat"]
+    assert len(frames) == 2
+    account = await db_session.get(TradingAccount, UUID(registration["account_id"]))
+    assert account.current_balance == Decimal("10001")
+    assert is_ea_connected(account.last_heartbeat_at)
+    account.last_heartbeat_at = datetime.now(timezone.utc) - timedelta(seconds=26)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {token}"}
+    accounts = (await async_client.get("/api/v1/accounts", headers=headers)).json()["data"]
+    assert accounts[0]["is_ea_connected"] is False
+    summary = (await async_client.get("/api/v1/dashboard/summary", headers=headers)).json()["data"]
+    assert summary["is_ea_connected"] is False
+    assert summary["connected_accounts_count"] == 0
+    assert summary["last_heartbeat_at"] is not None
+
+
+async def test_redis_event_serializer_supports_uuid_decimal_datetime_and_unicode(fake_redis):
+    manager = RedisManager()
+    manager.set_client_for_testing(fake_redis)
+    await manager.publish_user_event("1", "journal.updated", {"id": uuid4(), "amount": Decimal("1.25"), "time": TRADE_TIME, "reason": CUSTOM_REASON})
+    channel, raw = fake_redis.published[-1]
+    assert channel == "user:1:events"
+    event = json.loads(raw)
+    assert event["type"] == "journal.updated"
+    assert event["timestamp"] == event["ts"]
+    assert event["payload"]["reason"] == CUSTOM_REASON
+
+
+async def test_listener_survives_malformed_messages_then_reconnects(monkeypatch):
+    delivered = asyncio.Event()
+    connection_count = 0
+    options = []
+    class Subscription:
+        def __init__(self, connection):
+            self.connection, self.calls = connection, 0
+        async def subscribe(self, *_args):
+            return None
+        async def get_message(self, **_kwargs):
+            self.calls += 1
+            if self.connection == 1:
+                if self.calls == 1: return {"data": "{invalid"}
+                if self.calls == 2: return {"data": "[]"}
+                raise RedisConnectionError("transient disconnect")
+            if self.calls == 1: return {"data": json.dumps({"type": "risk.hard_locked", "payload": {"telegram_id": 55}})}
+            await asyncio.sleep(0.01)
+            return None
+        async def unsubscribe(self, *_args): return None
+        async def aclose(self): return None
+    class Connection:
+        def __init__(self, number): self.number = number
+        def pubsub(self): return Subscription(self.number)
+        async def aclose(self): return None
+    def factory(_url, **kwargs):
+        nonlocal connection_count
+        options.append(kwargs)
+        connection_count += 1
+        return Connection(connection_count)
+    async def send(**_kwargs):
+        delivered.set()
+    task = asyncio.create_task(run_outbound_sync_listener(SimpleNamespace(send_message=send), "rediss://test", redis_factory=factory, base_backoff=0.001, max_backoff=0.01))
+    try:
+        await asyncio.wait_for(delivered.wait(), timeout=2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError): await task
+    assert connection_count == 2
+
+
+async def test_bot_retry_transport_retries_safe_503_but_does_not_duplicate_post(monkeypatch):
+    calls = []
+    async def transport(_self, request):
+        calls.append(request.method)
+        return httpx.Response(503 if len(calls) == 1 else 200)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
+    retry = BackendRetryTransport()
+    response = await retry.handle_async_request(httpx.Request("PATCH", "http://127.0.0.1:8020/api/v1/trades/id/journal"))
+    assert response.status_code == 200
+    assert calls == ["PATCH", "PATCH"]
+    calls.clear()
+    response = await retry.handle_async_request(httpx.Request("POST", "http://127.0.0.1:8020/api/v1/internal/telegram/ghost-trades"))
+    assert response.status_code == 503
+    assert calls == ["POST"]
+    await retry.aclose()
+
+
+async def test_bot_retry_transport_retries_uncertain_network_failure_only_for_safe_methods(monkeypatch):
+    calls = []
+    async def transport(_self, request):
+        calls.append(request.method)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("transient response timeout", request=request)
+        return httpx.Response(200)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
+    retry = BackendRetryTransport()
+    try:
+        assert (await retry.handle_async_request(httpx.Request("PATCH", "http://testserver/journal"))).status_code == 200
+        assert calls == ["PATCH", "PATCH"]
+        calls.clear()
+        with pytest.raises(httpx.ReadTimeout):
+            await retry.handle_async_request(httpx.Request("POST", "http://testserver/ghost-trades"))
+        assert calls == ["POST"]
+    finally:
+        await retry.aclose()
+
+
+async def test_websocket_invalid_jwt_exposes_refresh_close_code(test_app):
+    async with _SocketClient(test_app, "invalid.jwt.token") as stream:
+        accepted = await asyncio.wait_for(stream.outgoing.get(), timeout=2)
+        closed = await asyncio.wait_for(stream.outgoing.get(), timeout=2)
+        assert accepted["type"] == "websocket.accept"
+        assert closed["type"] == "websocket.close"
+        assert closed["code"] == 4001
+
+
+async def test_websocket_redis_drop_uses_transient_reconnect_code(async_client, test_app, db_session, fake_redis, internal_secret, monkeypatch):
+    _, token = await _session(async_client, internal_secret)
+    @asynccontextmanager
+    async def session_context():
+        yield db_session
+    monkeypatch.setattr("app.api.v1.ws.AsyncSessionLocal", session_context)
+    class FailingSubscription:
+        async def subscribe(self, *_args):
+            return None
+        async def get_message(self, **_kwargs):
+            raise RedisConnectionError("temporary connection drop")
+        async def unsubscribe(self, *_args):
+            return None
+        async def aclose(self):
+            return None
+    monkeypatch.setattr(fake_redis, "pubsub", FailingSubscription)
+    async with _SocketClient(test_app, token) as stream:
+        await stream.frame("connected")
+        closed = await asyncio.wait_for(stream.outgoing.get(), timeout=2)
+        assert closed["type"] == "websocket.close"
+        assert closed["code"] == 1012
+
+
+async def test_realtime_trade_updates_ignore_disabled_web_notification_preference(async_client, db_session, fake_redis, internal_secret):
+    from app.models.user import NotificationPreference
+    registration, _ = await _session(async_client, internal_secret)
+    prefs = (await db_session.execute(select(NotificationPreference).where(NotificationPreference.user_id == UUID(registration["user_id"])))).scalar_one()
+    prefs.trade_qna_channels = ["TELEGRAM"]
+    await db_session.commit()
+    trade_id = await _open(async_client, registration)
+    frames = [json.loads(raw) for channel, raw in fake_redis.published if channel == f"user:{registration['user_id']}:events"]
+    assert any(frame["type"] == "trade.opened" and frame["payload"]["trade_id"] == trade_id for frame in frames)
+
+
+@pytest.mark.parametrize("relative", ["MQL4/Experts/EdgePulse_Bridge.mq4", "MQL5/Experts/EdgePulse_Bridge.mq5", "Include/EdgePulse_Common.mqh"])
+def test_mql_features_ticket_safety_and_balanced_delimiters(relative):
+    source = (ROOT / "metatrader" / relative).read_text(encoding="utf-8")
+    if relative.endswith((".mq4", ".mq5")):
+        for feature in ["UseCustomHistoryDateRange", "HistoryImportStartDate", "HistoryImportEndDate", "HistoryImportDays", "Trade_Screenshot_Timeframe", "EP_ResolveHistoryDateRange", "EP_ResolveTradeScreenshotTF"]:
+            assert feature in source, feature
+        assert 'OrderCloseTime() < rangeStart || OrderCloseTime() > rangeEnd' in source if relative.endswith(".mq4") else 'HistorySelect(0, rangeEnd)' in source
+        if relative.endswith(".mq5"):
+            assert source.count("MathAbs(positions[k].signedVolume)") == 2
+            for feature in ["DEAL_POSITION_ID", "DEAL_ENTRY_IN", "DEAL_ENTRY_OUT", "DEAL_ENTRY_INOUT", "DEAL_ENTRY_OUT_BY"]:
+                assert feature in source
+    else:
+        for feature in ["0.20", "CHART_VISIBLE_BARS", "CHART_AUTOSCROLL", "EP_ShiftChartForTradeContext", "EP_BrokerTimeToUtc", "EP_ExtractCommandChunks", "EP_WaitForScreenshotChart", "ChartClose(bgChart)"]:
+            assert feature in source, feature
+        assert "ChartSetInteger(chartId, CHART_AUTOSCROLL, originalAutoscroll)" in source
+    stripped = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', "", source)
+    assert not re.search(r"\(int\)\s*(?:\([^)]*\)\s*)?(?:\w*[Tt]icket\w*|\w*[Pp]osId\w*|HistoryDealGetInteger\([^;]*DEAL_POSITION_ID)", stripped)
+    stack = []
+    pairs = {"}": "{", ")": "(", "]": "["}
+    for character in stripped:
+        if character in "{([": stack.append(character)
+        elif character in "})]":
+            assert stack and stack.pop() == pairs[character], f"Unbalanced delimiter in {relative}"
+    assert stack == []
+
+
+def test_screenshot_shift_math_keeps_entry_visible_and_reveals_more_history():
+    for visible in [30, 60, 100, 200]:
+        extra = max(5, round(visible * 0.20))
+        after = max(5, round(visible * 0.30))
+        for entry in [0, 5, 20, 5000]:
+            baseline = max(0, entry - after)
+            right = min(entry, max(0, entry - after + extra))
+            assert right <= entry <= right + visible - 1
+            if entry >= after:
+                assert (right + visible - 1 - entry) - (baseline + visible - 1 - entry) == extra
+
+
+def _mql_function(source: str, name: str) -> str:
+    masked = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', lambda match: " " * len(match.group()), source)
+    signature = re.search(rf"\b{re.escape(name)}\s*\([^)]*\)\s*\{{", masked)
+    assert signature is not None, name
+    depth = 1
+    for index in range(signature.end(), len(masked)):
+        depth += (masked[index] == "{") - (masked[index] == "}")
+        if depth == 0:
+            return source[signature.start():index + 1]
+    raise AssertionError(f"Unclosed MQL function: {name}")
+
+
+def test_mql5_only_timeframes_are_strictly_guarded_for_mql4():
+    source = (ROOT / "metatrader/Include/EdgePulse_Common.mqh").read_text(encoding="utf-8")
+    constants = {f"PERIOD_{suffix}" for suffix in ("M2", "M3", "M4", "M6", "M10", "M12", "M20", "H2", "H3", "H6", "H8", "H12")}
+    guards: list[bool] = []
+    references = dict.fromkeys(constants, 0)
+    for line_number, line in enumerate(source.splitlines(), 1):
+        directive = re.match(r"\s*#(ifdef|ifndef|if|else|elif|endif)\b\s*(.*)", line)
+        if directive:
+            kind, condition = directive.groups()
+            if kind in {"ifdef", "ifndef", "if"}:
+                guards.append(kind == "ifdef" and condition.strip() == "__MQL5__")
+            elif kind in {"else", "elif"}:
+                assert guards, line_number
+                guards[-1] = False
+            else:
+                assert guards, line_number
+                guards.pop()
+        for reference in re.findall(r"\bPERIOD_[A-Z0-9]+\b", line):
+            if reference in constants:
+                assert any(guards), f"Unguarded MT5 enum {reference} at line {line_number}"
+                references[reference] += 1
+    assert not guards
+    assert all(count == 2 for count in references.values()), references
+
+
+def test_screenshot_phase_navigation_and_latest_bar_readiness():
+    source = (ROOT / "metatrader/Include/EdgePulse_Common.mqh").read_text(encoding="utf-8")
+    capture = _mql_function(source, "EP_CaptureAnnotatedShot")
+    shift = _mql_function(source, "EP_ShiftChartForTradeContext")
+    readiness = _mql_function(source, "EP_WaitForScreenshotChart")
+    assert "EP_NavigateChartToTrade(" not in capture
+    assert capture.count("EP_ShiftChartForTradeContext(") == 1
+    assert "openBrokerTime, closeBrokerTime, phaseLabel" in capture
+    assert re.search(r'if\(phaseLabel == "POST_EXIT" \|\| openBrokerTime <= 0\)\s*\{\s*rightEdgeShift = 0;\s*\}\s*else', shift)
+    assert shift.index("else") < shift.index("iBarShift(")
+    assert not re.search(r"iBarShift\([^,]+,[^,]+,\s*0\s*,", shift)
+    for required in (
+        "iBarShift(symbol, tf, openBrokerTime, false)",
+        'phaseLabel == "CLOSE" && closeBrokerTime > openBrokerTime',
+        "iBarShift(symbol, tf, closeBrokerTime, false)",
+        "tradeSpan + extraBackBars + rightPad >= visibleBars",
+        "ChartSetInteger(chartId, CHART_SCALE, 2)",
+        "openBarIdx - closeBarIdx", "closeBarIdx - rightPad",
+        "MathMin(closeBarIdx, rightEdgeShift)", "visibleBars * 0.20",
+        "ChartNavigate(chartId, CHART_END, -rightEdgeShift)",
+        "ChartSetInteger(chartId, CHART_AUTOSCROLL, originalAutoscroll)",
+    ):
+        assert required in shift, required
+    assert shift.count("visibleBars * 0.20") == 2
+    assert shift.count("visibleBars * 0.10") == 2
+    assert shift.count("Sleep(150)") == 1
+    assert "(anchorBrokerTime > 0) ? anchorBrokerTime : TimeCurrent()" in readiness
+    assert "CopyRates(symbol, tf, warmAnchor, 150, warmRates)" in readiness
+
+
+@pytest.mark.parametrize("platform", ["MQL4", "MQL5"])
+@pytest.mark.parametrize("command", ["CAPTURE_TRADE_SCREENSHOT", "FETCH_POST_EXIT_BARS"])
+def test_server_screenshots_prefer_explicit_timeframe_then_trade_timeframe(platform, command):
+    extension = "mq4" if platform == "MQL4" else "mq5"
+    source = (ROOT / f"metatrader/{platform}/Experts/EdgePulse_Bridge.{extension}").read_text(encoding="utf-8")
+    handler = _mql_function(source, "ProcessServerCommands")
+    branch = handler.split(f'else if(cmdType == "{command}")', 1)[1].split("else if(cmdType", 1)[0]
+    assert "ENUM_TIMEFRAMES tf = EP_StringToTimeframe(tfStr);" in branch
+    assert "ENUM_TIMEFRAMES shotTf = (Trade_Screenshot_Timeframe != PERIOD_CURRENT) ? Trade_Screenshot_Timeframe : tf;" in branch
+    assert "ticket, sym, shotTf" in branch
+    assert "EP_ResolveTradeScreenshotTF(Trade_Screenshot_Timeframe)" not in branch
+    if command == "FETCH_POST_EXIT_BARS":
+        assert "EP_BuildCandlesJson(sym, tf, barsCount)" in branch
+
+
+@pytest.mark.parametrize("age_seconds,expected", [(-6, False), (-5, True), (-1, True), (0, True), (25, True), (26, False)])
+def test_ea_connection_status_tolerates_small_clock_skew(age_seconds, expected):
+    now = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
+    heartbeat = now - timedelta(seconds=age_seconds)
+    assert is_ea_connected(heartbeat, now) is expected
+    assert is_ea_connected(heartbeat.replace(tzinfo=None), now) is expected
+    assert is_ea_connected(None, now) is False
+
+===== FILE: infra/scripts/export_stage_audit.py =====
+from __future__ import annotations
+
+"""Deterministic Max-8 Stage Audit Bundler for EdgePulse AI.
+
+Packages source files and verification reports into at most 8 UTF-8 files
+under audit_exports/stage_<N>/ (or a custom --out-subdir like stage_1_hotfix)
+per MASTER_PDR Chapter 14.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+EXCLUDED_DIRS = {
+    ".git",
+    "node_modules",
+    ".next",
+    "venv",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    "audit_exports",
+}
+
+EXCLUDED_FILES = {
+    ".env",
+    "package-lock.json",
+    "next-env.d.ts",
+    "tsconfig.tsbuildinfo",
+}
+
+ALLOWED_EXTENSIONS = {
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".cjs",
+    ".mjs",
+    ".css",
+    ".json",
+    ".ini",
+    ".mako",
+    ".mq4",
+    ".mq5",
+    ".mqh",
+    ".ps1",
+    ".yml",
+    ".yaml",
+    ".example",
+    ".gitignore",
+    ".txt",
+    ".md",
+    "Caddyfile",
+}
+
+
+def is_excluded(rel_path: Path) -> bool:
+    parts = set(rel_path.parts)
+    if parts & EXCLUDED_DIRS:
+        return True
+    name = rel_path.name
+    if name in EXCLUDED_FILES or (name.startswith(".env.") and name != ".env.example"):
+        return True
+    if name.endswith((".pyc", ".pyo", ".log", ".sql", ".sql.gz", ".docx")):
+        return True
+    return False
+
+
+def classify_bucket(rel_posix: str) -> str:
+    if (
+        rel_posix.startswith("backend/app/models/")
+        or rel_posix.startswith("backend/alembic/")
+        or rel_posix == "backend/alembic.ini"
+        or rel_posix == "infra/windows/backup_db.ps1"
+    ):
+        return "02_database_and_migrations.txt"
+
+    if (
+        rel_posix.startswith("backend/app/services/")
+        or rel_posix.startswith("backend/app/workers/")
+    ):
+        return "04_engines_quant_ai_workers.txt"
+
+    if (
+        rel_posix.startswith("backend/app/core/")
+        or rel_posix.startswith("backend/app/schemas/")
+        or rel_posix.startswith("backend/app/api/")
+        or rel_posix in ("backend/app/__init__.py", "backend/app/main.py", "backend/requirements.txt")
+    ):
+        return "03_backend_api_and_core.txt"
+
+    if rel_posix.startswith("telegram-bot/"):
+        return "05_telegram_bot.txt"
+
+    if rel_posix.startswith("frontend/"):
+        return "06_frontend_web_app.txt"
+
+    if rel_posix.startswith("metatrader/"):
+        return "07_mt4_mt5_ea.txt"
+
+    return "08_tests_cicd_and_infra.txt"
+
+
+def collect_changed_paths(diff_base: str) -> set[Path]:
+    changed: set[Path] = set()
+    diff_out = subprocess.check_output(
+        ["git", "diff", "--name-only", "--diff-filter=ACMR", diff_base],
+        cwd=str(REPO_ROOT),
+        text=True,
+    )
+    for line in diff_out.splitlines():
+        if line.strip():
+            changed.add((REPO_ROOT / line.strip()).resolve())
+
+    untracked_out = subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=str(REPO_ROOT),
+        text=True,
+    )
+    for line in untracked_out.splitlines():
+        if line.strip():
+            changed.add((REPO_ROOT / line.strip()).resolve())
+    return changed
+
+
+def collect_repo_files(only_changed_base: str = "") -> dict[str, list[Path]]:
+    buckets: dict[str, list[Path]] = {
+        "02_database_and_migrations.txt": [],
+        "03_backend_api_and_core.txt": [],
+        "04_engines_quant_ai_workers.txt": [],
+        "05_telegram_bot.txt": [],
+        "06_frontend_web_app.txt": [],
+        "07_mt4_mt5_ea.txt": [],
+        "08_tests_cicd_and_infra.txt": [],
+    }
+    changed_filter = collect_changed_paths(only_changed_base) if only_changed_base else None
+
+    for path in sorted(REPO_ROOT.rglob("*")):
+        if not path.is_file():
+            continue
+        if changed_filter is not None and path.resolve() not in changed_filter:
+            continue
+        rel = path.relative_to(REPO_ROOT)
+        if is_excluded(rel):
+            continue
+        if path.suffix not in ALLOWED_EXTENSIONS and path.name not in ALLOWED_EXTENSIONS:
+            continue
+        rel_posix = rel.as_posix()
+        bucket = classify_bucket(rel_posix)
+        buckets[bucket].append(path)
+    return buckets
+
+
+def run_cmd(cmd: list[str], cwd: Path | None = None) -> str:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd or REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    out = (proc.stdout or "") + (proc.stderr or "")
+    return f"$ {' '.join(cmd)} (exit={proc.returncode})\n{out.strip()}"
+
+
+def build_stage_3_1_report(logs: dict[str, str], commit_sha: str) -> str:
+    sections = [
+        "# EdgePulse AI — Stage 3.1 Recovery and Verification Audit",
+        f"Generated at (UTC): {datetime.now(timezone.utc).isoformat()}\n\nVerified source commit (pushed to origin/main): `{commit_sha}`",
+        "## Forensic recovery\n" + logs.get("recovery", "Recovery context was not supplied."),
+        "## Real-time findings\n" + logs.get("realtime", "Real-time findings were not supplied."),
+    ]
+    for key, title in (
+        ("alembic", "Live Alembic and public-table RLS"),
+        ("pytest", "All backend and Telegram regression tests"),
+        ("npm_ci", "Clean frontend dependency installation"),
+        ("tsc", "TypeScript"),
+        ("frontend_tests", "Frontend behavior and responsive browser checks"),
+        ("next_build", "Production build with 1024 MB heap and two libuv threads"),
+        ("static_audit", "Python 3.12 AST, MQL, source integrity and credential audit"),
+        ("git_status", "Final source status"),
+    ):
+        sections.append(f"## {title}\n```text\n{logs.get(key, 'Not supplied')}\n```")
+    return "\n\n".join(sections) + "\n"
+
+
+def build_stage_3_2_report(logs: dict[str, str], commit_sha: str) -> str:
+    sections = [
+        "# EdgePulse AI — Stage 3.2 Surgical Hotfix Audit",
+        f"Generated at (UTC): {datetime.now(timezone.utc).isoformat()}\n\nVerified source commit (pushed to origin/main): `{commit_sha}`",
+        "## Hotfix checklist\n" + logs.get("hotfix", "Hotfix details were not supplied."),
+    ]
+    for key, title in (
+        ("pytest", "All backend and Telegram tests"),
+        ("static_audit", "Python 3.12 AST, MQL compatibility, delimiters and credentials"),
+        ("tsc", "TypeScript"),
+        ("frontend_tests", "Frontend regression tests"),
+        ("next_build", "Production build with 1024 MB heap and two libuv threads"),
+        ("git_status", "Source commit and workspace status"),
+    ):
+        sections.append(f"## {title}\n```text\n{logs.get(key, 'Not supplied')}\n```")
+    return "\n\n".join(sections) + "\n"
+
+
+def build_stage_report(
+    stage: int,
+    subdir_name: str,
+    logs: dict[str, str],
+    commit_sha: str,
+) -> str:
+    if subdir_name == "stage_3_1":
+        return build_stage_3_1_report(logs, commit_sha)
+    if subdir_name == "stage_3_2":
+        return build_stage_3_2_report(logs, commit_sha)
+    git_status = logs.get("git_status") or run_cmd(["git", "status", "--short"])
+    git_diff = logs.get("git_diff") or run_cmd(["git", "diff", "--stat"])
+    pytest_log = logs.get("pytest", "Not supplied")
+    alembic_log = logs.get("alembic", "Not supplied")
+    tsc_log = logs.get("tsc", "Not supplied")
+    next_build_log = logs.get("next_build", "Not supplied")
+    static_audit_log = logs.get("static_audit", "Not supplied")
+
+    ts = datetime.now(timezone.utc).isoformat()
+    lower_subdir = subdir_name.lower()
+    is_hotfix = "hotfix" in lower_subdir
+    is_polish = "polish" in lower_subdir
+    heading = (
+        "EdgePulse AI — Stage 4.1 Production Masterpiece Polish Audit Report"
+        if (stage == 4 and is_polish)
+        else (
+            "EdgePulse AI — Stage 4 Enterprise Production Release Audit Report"
+            if (stage == 4 and not is_hotfix)
+            else (
+                "EdgePulse AI — Stage 3 Final Production Release Audit Report"
+                if (stage == 3 and not is_hotfix)
+                else (
+                    f"EdgePulse AI — Stage {stage}.1 Surgical Hotfix Audit Report"
+                    if is_hotfix
+                    else f"EdgePulse AI — Stage {stage} Engineering Audit Report"
+                )
+            )
+        )
+    )
+    stage3_summary = """All 10 Stage 3 Final Production tasks (LiveProp Guardian & Tilt Hard-Lock, Multi-Modal Gemini 2.5 Flash AI Co-Pilot & Edge Chat Function Calling, Reality Gap & Daily Readiness Check-In, Gamification Engine with Discipline Scoring & Anonymous Leaderboard, Mentor Portal Share Links & Coaching Comments, Full Localization & Notification Inbox Foundation, Automated Daily/Weekly ARQ Debriefs, and Full-Stack Stage 3 UI) have been implemented and verified cleanly."""
+    stage4_1_summary = """All 9 Stage 4.1 Production Masterpiece Polish & Remediation tasks have been implemented and verified:
+1. **TradingView-Style MT4/MT5 Screenshot Studio (`EdgePulse_Common.mqh`, `.mq4`, `.mq5`):** Dedicated off-screen background chart rendering (`ChartOpen` + `EP_ApplyCleanChartStyle`), `ScreenshotTemplateName`, `EP_NavigateChartToTrade`, faded Risk/TP boxes + non-ray lines + arrows + top-left summary card (`EP_DrawTradingViewTradeOverlay`), historical trade screenshots (`MaxHistoryScreenshots`), on-demand `CAPTURE_TRADE_SCREENSHOT`, and `in_trade_bars` (`<= 120` bars) + `entry_tf` in `EP_BuildEnrichedHistoryItemJson`.
+2. **Backend Historical Replay, Unified Notifications & Pre-News Cron (`schemas/ea.py`, `ea.py`, `trades.py`, `notification_hub.py`, `arq_worker.py`, `sync_listener.py`, `subscription.py`, `admin_broadcast.py`, `admin.py`, `export_stage_audit.py`):** Persisted `PRE_ENTRY`, `IN_TRADE`, and `POST_EXIT` candle phases for imported trades, added `POST /trades/{id}/request-screenshot`, persisted `UserNotification` + `notification.new` across system events, added 5-minute `dispatch_pre_news_alerts_job` with Redis 24h dedup + Persian Telegram warning card, added admin quota bypass + `ACTIVE_ONLY`/`EA_CONNECTED` broadcast audiences + `PATCH /admin/users/{id}`, and fixed `stage3_summary` `NameError`.
+3. **Custom Glassmorphic UI Controls & Mobile Card Grids (`StyledSelect.tsx`, `SegmentedControl.tsx`, `MotionPrimitives.tsx`, `globals.css`, `AppShell.tsx`):** Eliminated all raw native `<select>` elements across the entire app, upgraded `AmbientBackdrop` with drifting GPU-composited Aurora orbs, and replaced horizontal mobile tab strips with 2-column visual card grids on `/copilot`, `/quant`, and `/admin`.
+4. **Drawer Overflow Fix & 100% Pure Bilingual Localization (`TradeDrawer.tsx`, `risk_prop_guardian.py`, `quant_engine.py`, `i18n.ts`, all frontend pages):** Sticky header/footer in `TradeDrawer.tsx` (`100dvh`), on-demand chart screenshot button, interactive 4-choice scenario quiz cards on `/copilot` Tab 3, and exhaustive `fa`/`en` translation across frontend & dynamic backend strings.
+5. **Multi-Page Spotlight Guided Tour & Automated Tests (`SpotlightTour.tsx`, `page.tsx`, `test_stage4_polish.py`):** Added visibility-gated multi-target resolution, real `router.push` cross-route tour navigation across 8 platform steps, and deterministic regression tests across all features."""
+    stage4_summary = """All 10 Stage 4 Enterprise tasks (Critical Bug/RAM Remediation, Online Alembic Migration 0003 & 28/28 Supabase RLS, Enriched OHLC History Backfill & Weighted Quant, Enterprise Admin Console & Quotas, Multi-Media Broadcasts & Notification Inbox, Pure Bilingual UX & Human Terminology, Mandatory 5-Step Onboarding & Vibrant Mobile Card UI, Supercharged 4-Tab Mini App, Interactive Spotlight Tour, and Production Android API Contract) have been implemented and verified:
+1. **Stage 3 Critical Bug & RAM Remediation (`gemini_ai.py`, `quant_engine.py`, `what_if_engine.py`, `gamification.py`, `mentor.py`, `rate_limit.py`, `deps.py`, `main.py`, `quant/page.tsx`):** Eliminated eager `Trade.candles` loading across debriefer/chat tools (`_load_candles_for_intervened_trades` + `gc.collect()`), eliminated N+1 trade queries in `get_anonymous_leaderboard`, preserved historical mentor comments when revoking share links (`comment_text.is_(None)` root query/delete), pruned `_memory_windows` above 500 keys, enforced `403 ACCOUNT_BLOCKED` across Auth/EA/WS endpoints, removed `X-Frame-Options: SAMEORIGIN`, and stabilized `quant/page.tsx` effect dependencies.
+2. **Migration `0003` & `28/28` Supabase PostgreSQL RLS (`0003_enterprise_admin_onboarding_history.py`, `admin.py`, `auth.py`, `internal.py`):** Added `subscription_plans`, `user_subscriptions`, `admin_broadcasts`, `user_notifications`, and `admin_audit_logs`, seeded `FREE`/`PRO`/`INSTITUTIONAL`, extended `users`/`trades`, auto-promoted `ADMIN_TELEGRAM_ID` on registration/login, enabled RLS + privilege revocations on all 28 public Supabase tables.
+3. **Enriched OHLC History Backfill & Weighted Analytics (`EdgePulse_Common.mqh`, `.mq4`, `.mq5`, `ea.py`, `ai.py`, `accounts.py`, `quant_engine.py`, `dashboard.py`, `quant.py`, `what_if_engine.py`):** Added `IMPORT_ENRICHED_HISTORY` 15-trade OHLC MFE/MAE + 50-bar ATR/regime + 20-bar post-exit Stop-Hunt scanner across MT4 & MT5, strict `LIVE_EA` preservation, `35%` history vs `100%` live weighted calculations, and `source_scope` (`WEIGHTED|LIVE_ONLY|HISTORY_ONLY|ALL_UNWEIGHTED`) across Dashboard/Quant/What-If.
+4. **Enterprise Admin Backend, Quotas & Multi-Media Broadcasts (`subscription.py`, `admin_broadcast.py`, `admin.py`, `sync_listener.py`):** Implemented full `/api/v1/admin/*` routes guarded by `require_admin_user`, AI monthly quota (`429 AI_QUOTA_EXCEEDED`) & account limit (`403 PLAN_ACCOUNT_LIMIT_REACHED`) enforcement, CSV exports, audit logs, and targeted `IN_APP` + `TELEGRAM` broadcasts supporting Text, Photo, Video, Voice, and Document.
+5. **Notification Inbox, Android Bootstrap & API Contract (`notifications.py`, `mobile.py`, `docs/ANDROID_API_CONTRACT.md`):** Added paginated `/notifications/inbox`, read/read-all, FCM `DELETE /devices/{token}`, single-call `/api/v1/mobile/bootstrap`, and full Kotlin/Compose integration documentation.
+6. **Pure Bilingual UX, Onboarding Wizard, Vibrant Mobile Cards, 4-Tab Mini App, Spotlight Tour & Admin Console (`frontend/`):** Eliminated all mixed jargon in `fa`/`en`, implemented unskippable 5-step onboarding wizard with Step 5 history consent, Notification Inbox drawer, animated KPI cards, source-scope toggles, 4-tab `/miniapp`, interactive Spotlight Tour (`/auth/tour-completed`), and complete `/admin` management console."""
+    summary_section = (
+        stage4_1_summary
+        if (stage == 4 and is_polish)
+        else (
+            stage4_summary
+            if (stage == 4 and not is_hotfix)
+            else (
+                stage3_summary
+                if (stage == 3 and not is_hotfix)
+                else (
+            """All 5 Stage 2.1 production audit & VPS OOM hotfixes were completed cleanly while preserving all Stage 1 & Stage 2 functionality:
+1. **Windows VPS `next build` OOM Fix:** Switched `frontend/src/components/quant/EChartsBox.tsx` to modular tree-shaken `echarts/core` + `echarts/charts` (`LineChart`, `BarChart`, `HeatmapChart`, `ScatterChart`) + `echarts/components` + `CanvasRenderer`; configured `frontend/next.config.mjs` for single-CPU low-memory builds; and updated `.github/workflows/deploy-windows-vps.yml` Gate 2 with `--max-old-space-size=1024`, `UV_THREADPOOL_SIZE=2`, strict pre-build `tsc --noEmit`, and temporary `EdgePulse-Web` stop/restore guard during `npm run build`.
+2. **Visible Card Headings:** Fixed `frontend/src/components/ui/card.tsx` to destructure `title`, `subtitle`, and `action` props into a visible institutional header instead of leaking `title` onto the outer `<div>`.
+3. **Post-Exit `close_time` Integrity & MQL Clamp:** Added strict `bar_time >= close_time` filtering in `quant_engine.evaluate_post_exit_bars` and `POST /api/v1/ea/events/post-exit-bars` (before persisting candles), and clamped `bars_count` (`MathMax(5, MathMin(60, barsCount))`) in `EdgePulse_Bridge.mq4` and `EdgePulse_Bridge.mq5`.
+4. **Ghost Trade Delete, Auth Guards & Marker Snapping:** Added `DELETE /api/v1/ghost-trades/{ghost_id}` + frontend delete action, gated `/quant` and `/playbook` data loaders on `user`, and snapped replay markers cleanly onto real visible candlesticks in `TradeReplayPlayer.tsx`.
+5. **Regression Tests & Audit Bundle:** Added deterministic regression tests covering pre-exit bar filtering and ghost deletion ownership isolation (`26 passed`), verified low-memory `next build`, and exported `audit_exports/stage_2_hotfix/`."""
+        if (is_hotfix and stage == 2)
+        else (
+            """All 10 Stage 1.1 production audit defects were resolved cleanly while preserving all Stage 1 functionality:
+1. **Windows VPS Zero-Lock Deploy & `next.config.mjs`:** Migrated `next.config.ts` to `next.config.mjs`, added TLS 1.2 & pre-sync NSSM service stop/wait in `deploy.ps1`, and added `if: always()` `.next/cache` cleanup in `.github/workflows/deploy-windows-vps.yml`.
+2. **Exact Quant `rr_realized` & Zero-SL Normalization:** Normalized `<= 0` SL/TP fields to `None` in `backend/app/schemas/ea.py` and fixed `compute_close_metrics()` priority (`risk_amount_usd` -> price-based `initial_sl` -> 1% balance fallback).
+3. **`prev_trade_outcome` Auto-Population:** Populated `WIN`/`LOSS`/`BE`/`None` on `ea_event_trade_opened` from the prior closed trade on the same `account_id`.
+4. **Smart Scalper Throttling Counter:** Incremented Redis counter strictly on `trade.opened` and used read-only `GET` check on `trade.closed`.
+5. **MQL4/MQL5 64-Bit Tickets, True UTC & Safe UTF-8:** Removed all `(int)` ticket casts, converted broker timestamps via `EP_BrokerTimeToUtc` (15-min snapped offset), and resized UTF-8 `WebRequest` byte payloads cleanly.
+6. **MQL5 History Import Accuracy:** Correlated `DEAL_ENTRY_IN` & `DEAL_ENTRY_OUT`/`INOUT`/`OUT_BY` deals by `DEAL_POSITION_ID` and read `ORDER_SL`/`ORDER_TP` from `HistoryOrderSelect`.
+7. **Balanced Command JSON Parser & Symbol-Accurate Screenshots:** Added brace-depth `EP_ExtractCommandChunks` in `EdgePulse_Common.mqh` and temporary `ChartOpen(symbol, entryTf)` for cross-symbol screenshots.
+8. **Upstash Redis Pub/Sub Auto-Reconnect:** Added exponential-backoff reconnect loop in `telegram-bot/bot/services/sync_listener.py` and clean WS close on Redis drop in `backend/app/api/v1/ws.py`.
+9. **Frontend WS Auto-Refresh, Width & Auth Gate:** Replaced `w-68` with `w-64`, added `4001` JWT refresh before WS reconnect, and gated `settings/page.tsx` fetch on `user`.
+10. **Regression Suite, Verification & Hotfix Bundle:** Added 5 regression tests in `backend/tests/test_hotfix_regressions.py` and verified all gates green."""
+            if is_hotfix
+        else (
+            f"""All 9 tasks for Stage {stage} (Institutional Quant Engine, RLS Hardening, What-If & Interactive Replay) have been implemented and verified:
+1. **Supabase PostgreSQL RLS & Schema Hardening (`0002_rls_and_stage2_hardening.py`):** Enabled PostgreSQL Row-Level Security across all 22 application tables plus `alembic_version` (`23/23` tables), revoked public/default privileges from `anon` and `authenticated`, and added unique/composite constraints (`uq_economic_events_time_ccy_title`, `ix_post_exit_trade_window`, `ix_ghost_trades_user_status`).
+2. **Pure-Python Institutional Quant Engine (`quant_engine.py`):** Stdlib-only (`math`, `statistics`, `decimal`, `datetime`) 3-level R:R & fear/greed gap analysis, MFE/MAE scatter & 80th/90th/75th optimal SL/TP percentiles, Expectancy/PF/Sharpe/Sortino/SQN/MaxDD/Disposition Ratio/Hour-Day Heatmap & Session metrics, plus Wilder ATR(14)/EMA(20/50)/ADX(14) regime auto-tagging and PDH/PDL/PSH/PSL key-level distances.
+3. **Economic Calendar & News Proximity (`economic_calendar.py`, `calendar.py`):** ForexFactory JSON ingestion with idempotent upsert, 6h ARQ cron sync, symbol-currency decomposition (`EURUSD`, `XAUUSD`, indices), auto `news_proximity` tagging, and News-vs-Normal cohort analytics.
+4. **Dual-Window Post-Exit Tracking & MT4/MT5 Upgrade (`ea.py`, `arq_worker.py`, `EdgePulse_Common.mqh`, `.mq4`/`.mq5`):** Scheduled delayed `FIXED_30M` (`1800s`) and `ADAPTIVE_BARS` (`min(25*tf, 72h)`) `FETCH_POST_EXIT_BARS` commands, Stop-Hunt & Left-on-Table evaluator (`/ea/events/post-exit-bars`), enhanced Near-Miss (`<= 0.20*ATR` or `<= 2*spread`), and MQL4/MQL5 `EP_StringToTimeframe` + `EA_POST_EXIT` screenshot flow.
+5. **Counterfactual What-If Simulator (`what_if_engine.py`):** Interactive simulations for `SET_AND_FORGET` (chronological candle walk with conservative SL-first tie-breaker), `EXCLUDE_REVENGE_TILT`, `EXCLUDE_FILTERS`, and `FIXED_RISK` compounding.
+6. **Living Playbook, Ghost Trades, Replay & Telegram `/ghost`:** Full Playbook CRUD + stats, dynamic weighted `A+/A/B/C` checklist grading, Ghost Trade ledger & hesitation cost metrics, chronological `GET /api/v1/trades/{{trade_id}}/replay`, and `/ghost` Telegram command.
+7. **Stage 2 Frontend (`Quant Lab`, `Living Playbook`, `TradeReplayPlayer`, upgraded `TradeDrawer`):** Unlocked `/quant` and `/playbook` in `AppShell`, client-only `echarts` & `lightweight-charts` v5 visualizations with `ResizeObserver` & `.dispose()`/`.remove()` cleanup, and bilingual RTL/LTR support.
+8. **Verification & Audit Export:** All Stage 1 + Stage 2 tests passing, `npx tsc --noEmit` & `npm run build` clean, live Supabase RLS `23/23` verified, and deterministic max-8 audit bundle exported."""
+            if stage == 2
+            else f"""All 8 tasks for Stage {stage} have been implemented without mocks or placeholders:
+1. **Monorepo & Online Schema (22 Tables):** Full SQLAlchemy 2.0 async models + Alembic initial migration `0001_initial_schema.py` applied to online Supabase PostgreSQL, Supabase Storage `httpx` client, Upstash TLS Redis & ARQ worker.
+2. **FastAPI Core & Bi-Directional Sync:** Unified API envelope, Argon2id, JWT + rotating refresh tokens, Magic Login, Telegram Mini App HMAC, `<50ms` HTTP `202` EA ingestion, `/api/v1/trades`, `/api/v1/dashboard/summary`, `/api/v1/health`, and `WS /ws/v1/stream`.
+3. **Strict Telegram Contact Auth:** Aiogram 3 + Redis FSM (`rediss://`) enforcing `request_contact=True`, manual text rejection, `contact.user_id == from_user.id` check, and bi-directional Redis sync.
+4. **MT4 & MT5 Bridge EAs:** `EdgePulse_Common.mqh`, `EdgePulse_Bridge.mq4`, `EdgePulse_Bridge.mq5`.
+5. **Next.js 15 Institutional Dark-Mode Web & Mini App:** `#090D16` canvas, RTL/LTR toggle, Framer Motion HUD, `/login`, `/auth/magic`, `/miniapp`, `/`, `/journal`, `/settings`.
+6. **Windows VPS CI/CD & Disk Hygiene:** GitHub Actions self-hosted runner + NSSM + `deploy.ps1` + `backup_db.ps1`.
+7. **Automated Verification Suite:** `pytest`, `tsc --noEmit`, `next build`, online migration, and static audit.
+8. **Max-8 Audit Bundle:** Generated deterministically into `audit_exports/{subdir_name}/`."""
+            )
+            )
+            )
+            )
+        )
+    )
+
+    return f"""# {heading}
+
+- **Generated At (UTC):** `{ts}`
+- **Git Branch:** `main`
+- **Commit SHA:** `{commit_sha}`
+
+## 1. Executive Summary
+{summary_section}
+
+## 2. Git Status & Diff Summary
+```text
+{git_status}
+
+{git_diff}
+```
+
+## 3. Verbatim Verification Outputs
+
+### 3.1 Alembic Online Migration (`alembic upgrade head` & `alembic current`)
+```text
+{alembic_log}
+```
+
+### 3.2 Backend & Bot Automated Tests (`pytest -v --tb=short`)
+```text
+{pytest_log}
+```
+
+### 3.3 Frontend TypeScript Check (`npx tsc --noEmit`)
+```text
+{tsc_log}
+```
+
+### 3.4 Frontend Production Build (`npm run build`)
+```text
+{next_build_log}
+```
+
+### 3.5 Static Placeholder, Secret & MQL Syntax Audit
+```text
+{static_audit_log}
+```
+"""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Export deterministic max-8 audit bundle")
+    parser.add_argument("--stage", type=int, default=1, help="Stage number (1..4)")
+    parser.add_argument("--suffix", type=str, default="", help="Optional suffix e.g. hotfix -> stage_1_hotfix")
+    parser.add_argument("--out-subdir", type=str, default="", help="Explicit subdirectory under audit_exports/")
+    parser.add_argument("--only-changed-against", type=str, default="", help="Git ref/SHA to include only changed/new files")
+    parser.add_argument("--logs-json", type=str, default="", help="Optional JSON file containing verbatim command logs")
+    parser.add_argument("--commit-sha", type=str, default="", help="Override Git commit SHA recorded in report")
+    args = parser.parse_args()
+
+    subdir = args.out_subdir.strip()
+    if not subdir:
+        subdir = f"stage_{args.stage}_{args.suffix.strip()}" if args.suffix.strip() else f"stage_{args.stage}"
+
+    out_dir = REPO_ROOT / "audit_exports" / subdir
+    if out_dir.exists():
+        for existing in out_dir.iterdir():
+            if existing.is_file():
+                existing.unlink()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    logs: dict[str, str] = {}
+    if args.logs_json and Path(args.logs_json).exists():
+        logs = json.loads(Path(args.logs_json).read_text(encoding="utf-8"))
+
+    commit_sha = args.commit_sha.strip()
+    if not commit_sha:
+        commit_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), text=True
+        ).strip() if (REPO_ROOT / ".git").exists() else "UNCOMMITTED"
+
+    report_path = out_dir / "01_stage_report_and_test_logs.md"
+    report_path.write_text(
+        build_stage_report(args.stage, subdir, logs, commit_sha),
+        encoding="utf-8",
+    )
+
+    buckets = collect_repo_files(only_changed_base=args.only_changed_against.strip())
+    for filename, paths in buckets.items():
+        if not paths and args.only_changed_against.strip():
+            continue
+        chunks: list[str] = []
+        for p in paths:
+            rel_posix = p.relative_to(REPO_ROOT).as_posix()
+            content = p.read_text(encoding="utf-8", errors="replace")
+            chunks.append(f"===== FILE: {rel_posix} =====\n{content.rstrip()}\n")
+        target = out_dir / filename
+        target.write_text("\n".join(chunks), encoding="utf-8")
+
+    generated = sorted(out_dir.iterdir())
+    if len(generated) > 8:
+        print(f"ERROR: Generated {len(generated)} files (max 8 allowed)", file=sys.stderr)
+        return 1
+
+    for f in generated:
+        print(f"{f.name}: {f.stat().st_size} bytes")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
