@@ -1,0 +1,916 @@
+===== FILE: telegram-bot/bot/config.py =====
+from __future__ import annotations
+
+import hashlib
+import hmac
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import urlparse
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+ENV_FILE = PROJECT_ROOT / ".env"
+
+
+def normalize_redis_url(url: str) -> str:
+    cleaned = url.strip()
+    if cleaned.startswith("redis://"):
+        parsed = urlparse(cleaned)
+        if parsed.hostname and "upstash.io" in parsed.hostname.lower():
+            return "rediss://" + cleaned[len("redis://"):]
+    return cleaned
+
+
+class BotSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(ENV_FILE) if ENV_FILE.exists() else None,
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=True,
+    )
+
+    APP_DOMAIN: str = "https://journal.samogroup.company"
+    BACKEND_PORT: int = 8020
+    API_BASE_URL: str = ""
+    REDIS_URL: str = "redis://127.0.0.1:6379/0"
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_BOT_USERNAME: str = "Edge_Pulse_AI_bot"
+    EA_TOKEN_PEPPER: str = "dev-only-ea-pepper-change-me-in-production-64chars"
+
+    @property
+    def redis_tls_url(self) -> str:
+        return normalize_redis_url(self.REDIS_URL)
+
+    @property
+    def internal_api_base_url(self) -> str:
+        base = self.API_BASE_URL.strip().rstrip("/")
+        if base:
+            return base if base.endswith("/api/v1") else f"{base}/api/v1"
+        return f"http://127.0.0.1:{self.BACKEND_PORT}/api/v1"
+
+    @property
+    def miniapp_url(self) -> str:
+        return f"{self.APP_DOMAIN.rstrip('/')}/miniapp"
+
+    @property
+    def internal_secret(self) -> str:
+        msg = f"edgepulse-internal-tg:{self.TELEGRAM_BOT_TOKEN}".encode("utf-8")
+        return hmac.new(
+            self.EA_TOKEN_PEPPER.encode("utf-8"),
+            msg,
+            hashlib.sha256,
+        ).hexdigest()
+
+
+@lru_cache
+def get_bot_settings() -> BotSettings:
+    return BotSettings()
+
+===== FILE: telegram-bot/bot/handlers/journal_callbacks.py =====
+from __future__ import annotations
+
+import logging
+import html
+from uuid import UUID
+
+from aiogram import F, Router
+from aiogram.enums import ParseMode
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message, InlineKeyboardMarkup, InlineKeyboardButton
+
+from bot.services.api_client import BackendApiClient
+from bot.states import JournalStates
+
+logger = logging.getLogger(__name__)
+router = Router(name="journal_callbacks")
+
+
+@router.callback_query(F.data.startswith("jr:"))
+async def handle_quick_journal_callback(
+    callback: CallbackQuery,
+    api_client: BackendApiClient | None = None,
+    state: FSMContext | None = None,
+) -> None:
+    if callback.data is None or callback.from_user is None:
+        return
+
+    parts = callback.data.split(":")
+    if len(parts) != 4:
+        await callback.answer("داده نامعتبر", show_alert=False)
+        return
+
+    _, trade_hex, field_code, value = parts
+    try:
+        trade_id = str(UUID(hex=trade_hex))
+    except ValueError:
+        await callback.answer("شناسه معامله نامعتبر", show_alert=False)
+        return
+
+    patch_payload: dict = {}
+    label = ""
+    if field_code == "x" and value == "CUSTOM":
+        if state is None or callback.message is None:
+            await callback.answer("لطفاً دوباره تلاش کنید", show_alert=True)
+            return
+        await state.set_state(JournalStates.awaiting_custom_exit_reason)
+        await state.update_data(custom_exit_trade_id=trade_id, custom_exit_chat_id=callback.message.chat.id, custom_exit_message_id=callback.message.message_id)
+        await callback.message.answer(
+            "✍️ دلیل شخصی خروج را بنویسید (۱ تا ۲۸۰ نویسه).\nType your exit reason (1–280 characters).",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="انصراف / Cancel", callback_data="exit-reason:cancel")]]),
+        )
+        await callback.answer()
+        return
+    if field_code == "x" and value == "NOT_FOLLOWING_PLAN":
+        patch_payload["exit_reason"] = value
+        label = "🚫 عدم پایبندی به برنامه"
+    elif field_code == "h" and value in ("BULLISH", "BEARISH", "NEUTRAL"):
+        patch_payload["htf_bias"] = value
+        label = f"بایاس HTF: {value}"
+    elif field_code == "c" and value.isdigit():
+        patch_payload["confidence_pct"] = int(value)
+        label = f"اطمینان: {value}٪"
+    elif field_code == "e":
+        patch_payload["emotion_before"] = [value]
+        label = f"حس لحظه‌ای: {value}"
+    else:
+        await callback.answer("گزینه نامعتبر", show_alert=False)
+        return
+
+    client = api_client or BackendApiClient()
+    try:
+        await client.patch_trade_journal(
+            telegram_id=callback.from_user.id,
+            trade_id=trade_id,
+            patch_payload=patch_payload,
+        )
+    except Exception as exc:
+        logger.error("Failed patching journal from callback: %s", exc)
+        await callback.answer("❌ خطا در ثبت ژورنال", show_alert=True)
+        return
+
+    await callback.answer(f"✅ {label} ثبت و با وب سینک شد", show_alert=False)
+    if callback.message is not None and hasattr(callback.message, "text"):
+        current_text = callback.message.html_text or callback.message.text or ""
+        sync_line = f"\n✅ <b>ثبت‌شده در تلگرام:</b> {label}"
+        if sync_line not in current_text:
+            try:
+                await callback.message.edit_text(
+                    text=current_text + sync_line,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=callback.message.reply_markup,
+                )
+            except Exception:
+                pass
+
+
+@router.callback_query(F.data == "exit-reason:cancel")
+async def cancel_custom_exit_reason(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.answer("لغو شد / Cancelled")
+    if callback.message:
+        await callback.message.edit_text("ثبت دلیل شخصی لغو شد. / Custom reason cancelled.", reply_markup=None)
+
+
+@router.message(JournalStates.awaiting_custom_exit_reason)
+async def handle_custom_exit_reason(message: Message, state: FSMContext, api_client: BackendApiClient | None = None) -> None:
+    reason = (message.text or "").strip()
+    if reason.casefold() in ("/cancel", "انصراف", "cancel"):
+        await state.clear()
+        await message.answer("لغو شد / Cancelled")
+        return
+    if not reason or len(reason) > 280:
+        await message.answer("دلیل خروج باید بین ۱ تا ۲۸۰ نویسه باشد. / Enter 1–280 characters.")
+        return
+    data = await state.get_data()
+    trade_id = data.get("custom_exit_trade_id")
+    if not trade_id or message.from_user is None:
+        await state.clear()
+        await message.answer("جلسه منقضی شد؛ دوباره از کارت معامله شروع کنید. / Session expired; reopen the trade card.")
+        return
+    try:
+        await (api_client or BackendApiClient()).patch_trade_journal(
+            telegram_id=message.from_user.id, trade_id=trade_id,
+            patch_payload={"exit_reason": "CUSTOM", "exit_reason_custom": reason},
+        )
+    except Exception as exc:
+        logger.warning("Custom exit reason save failed: %s", exc)
+        await message.answer("ذخیره نشد؛ دوباره تلاش کنید یا انصراف بزنید. / Save failed; retry or cancel.")
+        return
+    await state.clear()
+    await message.answer(f"✅ دلیل خروج ذخیره و با وب همگام شد:\n{html.escape(reason)}", parse_mode=ParseMode.HTML)
+
+
+@router.callback_query(F.data.startswith("cooldown:"))
+async def handle_risk_cooldown_callback(
+    callback: CallbackQuery,
+    api_client: BackendApiClient | None = None,
+) -> None:
+    if callback.data is None or callback.from_user is None:
+        return
+    parts = callback.data.split(":", 1)
+    mins = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 30
+    client = api_client or BackendApiClient()
+    try:
+        await client.control_lock(
+            telegram_id=callback.from_user.id,
+            action="LOCK",
+            duration_minutes=mins,
+            reason=f"TELEGRAM_COOLDOWN_{mins}M",
+        )
+    except Exception as exc:
+        logger.error("Failed activating cooldown lock: %s", exc)
+        await callback.answer("❌ خطا در فعال‌سازی قفل", show_alert=True)
+        return
+
+    await callback.answer(f"❄️ قفل سخت {mins} دقیقه‌ای در متاتریدر فعال شد", show_alert=True)
+    if callback.message is not None and hasattr(callback.message, "edit_text"):
+        cur = callback.message.html_text or callback.message.text or ""
+        try:
+            await callback.message.edit_text(
+                text=cur + f"\n\n🔒 <b>Cool-Down {mins} دقیقه‌ای فعال شد.</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+
+===== FILE: telegram-bot/bot/keyboards/journal.py =====
+from __future__ import annotations
+
+from uuid import UUID
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+
+def quick_journal_keyboard(trade_id: str | UUID) -> InlineKeyboardMarkup:
+    trade_hex = UUID(str(trade_id)).hex
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🚫 عدم پایبندی به برنامه", callback_data=f"jr:{trade_hex}:x:NOT_FOLLOWING_PLAN"),
+                InlineKeyboardButton(text="✍️ دلیل شخصی", callback_data=f"jr:{trade_hex}:x:CUSTOM"),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📈 صعودی",
+                    callback_data=f"jr:{trade_hex}:h:BULLISH",
+                ),
+                InlineKeyboardButton(
+                    text="📉 نزولی",
+                    callback_data=f"jr:{trade_hex}:h:BEARISH",
+                ),
+                InlineKeyboardButton(
+                    text="⚖️ خنثی",
+                    callback_data=f"jr:{trade_hex}:h:NEUTRAL",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🎯 اطمینان ۶۰٪",
+                    callback_data=f"jr:{trade_hex}:c:60",
+                ),
+                InlineKeyboardButton(
+                    text="🎯 ۸۰٪",
+                    callback_data=f"jr:{trade_hex}:c:80",
+                ),
+                InlineKeyboardButton(
+                    text="🎯 ۹۵٪",
+                    callback_data=f"jr:{trade_hex}:c:95",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🧘 آرام",
+                    callback_data=f"jr:{trade_hex}:e:CALM",
+                ),
+                InlineKeyboardButton(
+                    text="⚡ عجله برای ورود",
+                    callback_data=f"jr:{trade_hex}:e:FOMO",
+                ),
+                InlineKeyboardButton(
+                    text="😰 ترس",
+                    callback_data=f"jr:{trade_hex}:e:FEAR",
+                ),
+                InlineKeyboardButton(
+                    text="🛡 منظم",
+                    callback_data=f"jr:{trade_hex}:e:DISCIPLINED",
+                ),
+            ],
+        ]
+    )
+
+
+def risk_cooldown_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="❄️ توقف موقت (۳۰ دقیقه)",
+                    callback_data="cooldown:30",
+                ),
+                InlineKeyboardButton(
+                    text="🔒 قفل حساب (۶۰ دقیقه)",
+                    callback_data="cooldown:60",
+                ),
+            ]
+        ]
+    )
+
+===== FILE: telegram-bot/bot/services/api_client.py =====
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import httpx
+
+from bot.config import BotSettings, get_bot_settings
+
+
+class BackendRetryTransport(httpx.AsyncHTTPTransport):
+    """Bounded retries; never replay a non-idempotent request after uncertain delivery."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        safe_replay = request.method in {"GET", "HEAD", "PUT", "PATCH"}
+        for attempt in range(3):
+            try:
+                response = await super().handle_async_request(request)
+                if response.status_code not in {502, 503, 504} or not safe_replay or attempt == 2:
+                    return response
+                await response.aclose()
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if attempt == 2:
+                    raise
+            except (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout, httpx.RemoteProtocolError, httpx.PoolTimeout):
+                if not safe_replay or attempt == 2:
+                    raise
+            await asyncio.sleep(0.2 * (2 ** attempt))
+        raise RuntimeError("Backend retry budget exhausted")
+
+
+def backend_http_client(timeout: float) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=3.0, pool=3.0), transport=BackendRetryTransport(), trust_env=False)
+
+
+class BackendApiClient:
+    """Async HTTP client communicating with the FastAPI core."""
+
+    def __init__(self, settings: BotSettings | None = None) -> None:
+        self.settings = settings or get_bot_settings()
+
+    def _headers(self, telegram_id: int | None = None, json_content: bool = True) -> dict[str, str]:
+        headers = {
+            "X-Internal-Secret": self.settings.internal_secret,
+        }
+        if json_content:
+            headers["Content-Type"] = "application/json"
+        if telegram_id is not None:
+            headers["X-Telegram-Id"] = str(telegram_id)
+        return headers
+
+    async def register_contact(
+        self,
+        telegram_id: int,
+        contact_user_id: int,
+        phone_number: str,
+        full_name: str | None,
+        telegram_username: str | None,
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/register-contact"
+        payload = {
+            "telegram_id": telegram_id,
+            "contact_user_id": contact_user_id,
+            "phone_number": phone_number,
+            "full_name": full_name,
+            "telegram_username": telegram_username,
+            "locale": "fa",
+        }
+        async with backend_http_client(15.0) as client:
+            resp = await client.post(url, json=payload, headers=self._headers())
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Backend error {resp.status_code}"))
+            return data["data"]
+
+    async def get_user_status(self, telegram_id: int) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/user/{telegram_id}/status"
+        async with backend_http_client(10.0) as client:
+            resp = await client.get(url, headers=self._headers())
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                return {"registered": False}
+            return data["data"]
+
+    async def patch_trade_journal(
+        self,
+        telegram_id: int,
+        trade_id: str,
+        patch_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/trades/{trade_id}/journal"
+        body = {**patch_payload, "completed_via": "TELEGRAM"}
+        async with backend_http_client(10.0) as client:
+            resp = await client.patch(
+                url,
+                json=body,
+                headers=self._headers(telegram_id=telegram_id),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Journal update error {resp.status_code}"))
+            return data["data"]
+
+    async def create_ghost_trade(
+        self,
+        telegram_id: int,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/ghost-trades"
+        body = {"telegram_id": telegram_id, **payload}
+        async with backend_http_client(10.0) as client:
+            resp = await client.post(url, json=body, headers=self._headers())
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Ghost trade error {resp.status_code}"))
+            return data["data"]
+
+    async def voice_to_journal(
+        self,
+        telegram_id: int,
+        audio_bytes: bytes,
+        mime_type: str = "audio/ogg",
+        trade_id: str | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/voice-journal"
+        form_data = {"telegram_id": str(telegram_id)}
+        if trade_id:
+            form_data["trade_id"] = trade_id
+        async with backend_http_client(25.0) as client:
+            resp = await client.post(
+                url,
+                data=form_data,
+                files={"file": ("voice.ogg", audio_bytes, mime_type)},
+                headers=self._headers(json_content=False),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Voice journal error {resp.status_code}"))
+            return data["data"]
+
+    async def flight_check(
+        self,
+        telegram_id: int,
+        symbol: str,
+        direction: str,
+        idea_text: str | None = None,
+        image_bytes: bytes | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/flight-check"
+        form_data = {
+            "telegram_id": str(telegram_id),
+            "symbol": symbol,
+            "direction": direction,
+        }
+        if idea_text:
+            form_data["idea_text"] = idea_text
+        files = {"file": ("chart.png", image_bytes, "image/png")} if image_bytes else None
+        async with backend_http_client(25.0) as client:
+            resp = await client.post(
+                url,
+                data=form_data,
+                files=files,
+                headers=self._headers(json_content=False),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Flight check error {resp.status_code}"))
+            return data["data"]
+
+    async def edge_chat(self, telegram_id: int, question: str) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/edge-chat"
+        async with backend_http_client(30.0) as client:
+            resp = await client.post(
+                url,
+                json={"telegram_id": telegram_id, "question": question},
+                headers=self._headers(),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Edge chat error {resp.status_code}"))
+            return data["data"]
+
+    async def daily_checkin(
+        self,
+        telegram_id: int,
+        sleep_score: int,
+        stress_score: int,
+        focus_score: int,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/checkin"
+        async with backend_http_client(10.0) as client:
+            resp = await client.post(
+                url,
+                json={
+                    "telegram_id": telegram_id,
+                    "sleep_score": sleep_score,
+                    "stress_score": stress_score,
+                    "focus_score": focus_score,
+                    "notes": notes,
+                },
+                headers=self._headers(),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Check-in error {resp.status_code}"))
+            return data["data"]
+
+    async def get_hud(self, telegram_id: int) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/hud/{telegram_id}"
+        async with backend_http_client(10.0) as client:
+            resp = await client.get(url, headers=self._headers())
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"HUD error {resp.status_code}"))
+            return data["data"]
+
+    async def control_lock(
+        self,
+        telegram_id: int,
+        action: str = "LOCK",
+        duration_minutes: int = 30,
+        reason: str = "TELEGRAM_COMMAND",
+    ) -> dict[str, Any]:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/lock"
+        async with backend_http_client(10.0) as client:
+            resp = await client.post(
+                url,
+                json={
+                    "telegram_id": telegram_id,
+                    "action": action,
+                    "duration_minutes": duration_minutes,
+                    "reason": reason,
+                },
+                headers=self._headers(),
+            )
+            data = resp.json()
+            if resp.status_code >= 400 or not data.get("success"):
+                err = data.get("error") or {}
+                raise RuntimeError(err.get("message", f"Lock control error {resp.status_code}"))
+            return data["data"]
+
+    async def get_verified_card_png(self, telegram_id: int) -> bytes:
+        url = f"{self.settings.internal_api_base_url}/internal/telegram/verified-card/{telegram_id}?format=png"
+        async with backend_http_client(15.0) as client:
+            resp = await client.get(url, headers=self._headers(json_content=False))
+            if resp.status_code >= 400:
+                try:
+                    err = resp.json().get("error") or {}
+                    msg = err.get("message", f"Verified card error {resp.status_code}")
+                except Exception:
+                    msg = f"Verified card error {resp.status_code}"
+                raise RuntimeError(msg)
+            return resp.content
+
+===== FILE: telegram-bot/bot/services/sync_listener.py =====
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import logging
+from collections.abc import Callable
+from typing import Any
+
+import redis.asyncio as aioredis
+from redis.exceptions import RedisError
+from aiogram import Bot
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import URLInputFile
+
+from bot.keyboards.journal import quick_journal_keyboard, risk_cooldown_keyboard
+
+logger = logging.getLogger(__name__)
+TG_MSG_TTL_SECONDS = 7 * 24 * 3600
+
+
+def _format_trade_card(event_type: str, p: dict[str, Any]) -> str:
+    symbol = p.get("symbol", "-")
+    direction = p.get("direction", "-")
+    dir_badge = "🟢 خرید (BUY)" if direction == "BUY" else "🔴 فروش (SELL)"
+
+    if event_type == "trade.opened":
+        return (
+            f"⚡ <b>معامله جدید باز شد</b>\n"
+            f"• نماد: <b>{symbol}</b> | {dir_badge}\n"
+            f"• حجم: <code>{p.get('volume_lots', '-')}</code> لات\n"
+            f"• قیمت ورود: <code>{p.get('actual_entry_price', '-')}</code>\n"
+            f"• حد ضرر / سود: <code>{p.get('initial_sl', '-')}</code> / <code>{p.get('initial_tp', '-')}</code>\n"
+            f"• سشن: <b>{p.get('session', '-')}</b>\n\n"
+            f"👇 ژورنال سریع تک‌کلیکی:"
+        )
+
+    if event_type == "trade.modified":
+        itype = p.get("intervention_type", "MODIFIED")
+        warn = "⚠️ <b>هشدار مداخله (بزرگ‌شدن استاپ!)</b>" if itype == "SL_WIDENED" else "🛠 <b>تغییر در معامله باز</b>"
+        return (
+            f"{warn}\n"
+            f"• نماد: <b>{symbol}</b> | نوع: <code>{itype}</code>\n"
+            f"• SL قبلی ← جدید: <code>{p.get('old_sl', '-')}</code> ← <code>{p.get('new_sl', '-')}</code>\n"
+            f"• R لحظه‌ای: <code>{p.get('r_at_event', '-')}</code>\n\n"
+            f"👇 وضعیت ذهنی الان را ثبت کنید:"
+        )
+
+    # trade.closed
+    net_pnl = p.get("net_pnl", 0)
+    pnl_icon = "✅" if float(net_pnl or 0) >= 0 else "❌"
+    return (
+        f"{pnl_icon} <b>معامله بسته شد</b>\n"
+        f"• نماد: <b>{symbol}</b> | {dir_badge}\n"
+        f"• سود/زیان خالص: <code>{net_pnl}</code>\n"
+        f"• R محقق‌شده / پتانسیل: <code>{p.get('rr_realized', '-')}R</code> / <code>{p.get('rr_max_potential', '-')}R</code>\n"
+        f"• MFE / MAE (پیپ): <code>{p.get('mfe_pips', '-')}</code> / <code>{p.get('mae_pips', '-')}</code>\n\n"
+        f"👇 جمع‌بندی احساسی و بایاس HTF:"
+    )
+
+
+async def handle_outbound_event(
+    bot: Bot,
+    redis_client: aioredis.Redis,
+    envelope: dict[str, Any],
+) -> None:
+    event_type = envelope.get("type", "")
+    payload = envelope.get("payload") or {}
+    if not isinstance(payload, dict):
+        return
+    trade_id = payload.get("trade_id")
+    telegram_id = payload.get("telegram_id")
+
+    if event_type in ("tilt.alert", "risk.alert"):
+        if not telegram_id:
+            return
+        chat_id = int(telegram_id)
+        title = "🔥 <b>هشدار فشار روانی و معامله احساسی</b>" if event_type == "tilt.alert" else "🚨 <b>هشدار ریسک و محافظ سرمایه</b>"
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"{title}\n"
+                f"• امتیاز تیلت: <b>{payload.get('tilt_score', 0)}/100</b>\n"
+                f"• ظرفیت ریسک باقیمانده (HP): <b>{payload.get('daily_hp_remaining_pct', 100)}%</b>\n"
+                f"• دراودان روزانه: <code>{payload.get('daily_dd_pct', 0)}%</code>\n\n"
+                f"برای حفظ سرمایه، قفل موقت متاتریدر را فعال کنید:"
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=risk_cooldown_keyboard(),
+        )
+        return
+
+    if event_type == "news.upcoming" and telegram_id:
+        mins = payload.get("minutes_away", 15)
+        ccy = html.escape(str(payload.get("currency") or "USD"))
+        impact = html.escape(str(payload.get("impact") or "HIGH"))
+        title = html.escape(str(payload.get("title") or "خبر اقتصادی"))
+        forecast = html.escape(str(payload.get("forecast") or "-"))
+        previous = html.escape(str(payload.get("previous") or "-"))
+        await bot.send_message(
+            chat_id=int(telegram_id),
+            text=(
+                f"⏰ <b>هشدار خبر اقتصادی مهم تا {mins} دقیقه دیگر</b>\n"
+                f"• ارز: <b>{ccy}</b> (<code>{impact}</code>)\n"
+                f"• عنوان: <b>{title}</b>\n"
+                f"• پیش‌بینی: <code>{forecast}</code> | قبلی: <code>{previous}</code>\n\n"
+                f"پیش از انتشار خبر، ریسک و معاملات باز خود را مدیریت کنید."
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if event_type == "risk.hard_locked" and telegram_id:
+        await bot.send_message(
+            chat_id=int(telegram_id),
+            text=(
+                f"🔒 <b>قفل سخت متاتریدر فعال شد</b>\n"
+                f"• دلیل: <code>{payload.get('reason', 'HARD_LOCK')}</code>\n"
+                f"• مدت زمان: <b>{payload.get('duration_minutes', 30)} دقیقه</b>"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if event_type == "admin.broadcast" and telegram_id:
+        chat_id = int(telegram_id)
+        media_type = str(payload.get("media_type") or "TEXT").upper()
+        title = html.escape(str(payload.get("title") or "").strip())
+        body_text = html.escape(str(payload.get("body_text") or "").strip())
+        formatted = f"📣 <b>{title}</b>\n\n{body_text}" if title else body_text
+        media_url = payload.get("media_url")
+        caption = formatted[:1021] + "..." if len(formatted) > 1024 else formatted
+
+        if media_type == "PHOTO" and media_url:
+            await bot.send_photo(chat_id=chat_id, photo=media_url, caption=caption, parse_mode=ParseMode.HTML)
+        elif media_type == "VIDEO" and media_url:
+            await bot.send_video(chat_id=chat_id, video=media_url, caption=caption, parse_mode=ParseMode.HTML)
+        elif media_type == "VOICE" and media_url:
+            await bot.send_voice(chat_id=chat_id, voice=media_url, caption=caption, parse_mode=ParseMode.HTML)
+        elif media_type == "DOCUMENT" and media_url:
+            await bot.send_document(
+                chat_id=chat_id,
+                document=URLInputFile(media_url, filename=payload.get("media_filename") or "document"),
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            msg_text = formatted[:4093] + "..." if len(formatted) > 4096 else formatted
+            await bot.send_message(chat_id=chat_id, text=msg_text, parse_mode=ParseMode.HTML)
+        return
+
+    if event_type == "mentor.commented" and telegram_id:
+        await bot.send_message(
+            chat_id=int(telegram_id),
+            text=(
+                f"🎓 <b>نظر جدید مربی درباره {payload.get('symbol', '')}</b>\n"
+                f"• مربی: <b>{payload.get('mentor_name', 'مربی')}</b>\n"
+                f"• متن: {payload.get('comment_text', '')}"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if event_type in ("trade.opened", "trade.modified", "trade.closed"):
+        if not telegram_id or not trade_id:
+            return
+        chat_id = int(telegram_id)
+        if payload.get("throttled"):
+            throttle_notice_key = f"tg_throttle_notice:{chat_id}"
+            already_sent = await redis_client.get(throttle_notice_key)
+            if not already_sent:
+                await redis_client.set(throttle_notice_key, "1", ex=900)
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        "🛡 <b>حالت ضداسپم اسکالپر فعال شد</b>\n"
+                        "بیش از ۳ معامله در ۱۵ دقیقه باز/بسته شد. برای حفظ تمرکز، پرسش‌های تکی موقتاً متوقف شدند و در پنل وب قابل ثبت هستند."
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+
+        if payload.get("suppress_repetitive_qna") and event_type == "trade.opened":
+            await bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"⚡ معامله <b>{payload.get('symbol')}</b> ({payload.get('direction')}) باز شد "
+                    f"(حالت اصطکاک کم فاز ۳ — همگام‌سازی خودکار بدون مزاحمت)."
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        text = _format_trade_card(event_type, payload)
+        sent = await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=quick_journal_keyboard(trade_id),
+        )
+        msg_record = json.dumps(
+            {
+                "chat_id": chat_id,
+                "message_id": sent.message_id,
+                "base_text": text,
+            }
+        )
+        msg_key = f"tg_msg:{trade_id}:{event_type}"
+        await redis_client.set(msg_key, msg_record, ex=TG_MSG_TTL_SECONDS)
+        await redis_client.set(
+            f"tg_msg_trade:{chat_id}:{sent.message_id}",
+            str(trade_id),
+            ex=TG_MSG_TTL_SECONDS,
+        )
+        await redis_client.sadd(f"tg_msg_keys:{trade_id}", msg_key)
+        await redis_client.expire(f"tg_msg_keys:{trade_id}", TG_MSG_TTL_SECONDS)
+        return
+
+    if event_type == "journal.updated" and trade_id:
+        keys_set = f"tg_msg_keys:{trade_id}"
+        msg_keys = await redis_client.smembers(keys_set)
+        for msg_key in msg_keys:
+            raw = await redis_client.get(msg_key)
+            if not raw:
+                continue
+            info = json.loads(raw)
+            base_text = info.get("base_text", "")
+            reason = payload.get("exit_reason_custom") or ("عدم پایبندی به برنامه" if payload.get("exit_reason") == "NOT_FOLLOWING_PLAN" else payload.get("exit_reason"))
+            if reason:
+                base_text += f"\n✍️ {html.escape(str(reason))}"
+            source = "تلگرام" if payload.get("completed_via") == "TELEGRAM" else "پنل وب"
+            updated_text = f"{base_text}\n\n✅ ثبت شد از طریق {source}"
+            try:
+                await bot.edit_message_text(
+                    chat_id=int(info["chat_id"]),
+                    message_id=int(info["message_id"]),
+                    text=updated_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=quick_journal_keyboard(trade_id),
+                )
+            except TelegramBadRequest:
+                pass
+
+
+async def run_outbound_sync_listener(
+    bot: Bot,
+    redis_url: str,
+    *,
+    redis_factory: Callable[..., Any] = aioredis.from_url,
+    base_backoff: float = 1.0,
+    max_backoff: float = 30.0,
+) -> None:
+    """Background task listening to Redis Pub/Sub channel telegram:outbound with auto-reconnect."""
+    backoff = base_backoff
+    while True:
+        redis_client = None
+        pubsub = None
+        try:
+            connection_options = {"decode_responses": True}
+            if redis_factory is aioredis.from_url:
+                connection_options.update(socket_connect_timeout=5, socket_timeout=5, socket_keepalive=True, health_check_interval=30)
+            redis_client = redis_factory(redis_url, **connection_options)
+            pubsub = redis_client.pubsub()
+            await pubsub.subscribe("telegram:outbound")
+            logger.info("Telegram outbound Redis sync listener subscribed")
+            backoff = base_backoff
+
+            while True:
+                try:
+                    msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                    if msg and msg.get("data"):
+                        raw_data = msg["data"]
+                        if isinstance(raw_data, bytes):
+                            raw_data = raw_data.decode("utf-8")
+                        envelope = json.loads(raw_data)
+                        if not isinstance(envelope, dict):
+                            continue
+                        await handle_outbound_event(bot, redis_client, envelope)
+                    else:
+                        await asyncio.sleep(0.05)
+                except asyncio.CancelledError:
+                    raise
+                except (RedisError, ConnectionError, OSError) as exc:
+                    logger.warning(
+                        "Telegram Redis Pub/Sub connection lost (%s); reconnecting in %.1fs",
+                        exc,
+                        backoff,
+                    )
+                    break
+                except Exception as exc:
+                    logger.error("Error processing outbound Telegram event: %s", exc)
+                    await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            raise
+        except (RedisError, ConnectionError, OSError) as exc:
+            logger.warning(
+                "Failed subscribing to Redis Pub/Sub (%s); retrying in %.1fs",
+                exc,
+                backoff,
+            )
+        finally:
+            if pubsub is not None:
+                try:
+                    await pubsub.unsubscribe("telegram:outbound")
+                except Exception:
+                    pass
+                try:
+                    await pubsub.aclose()
+                except Exception:
+                    pass
+            if redis_client is not None:
+                try:
+                    await redis_client.aclose()
+                except Exception:
+                    pass
+
+        await asyncio.sleep(backoff)
+        backoff = min(max_backoff, backoff * 2.0)
+
+===== FILE: telegram-bot/bot/states.py =====
+from __future__ import annotations
+
+from aiogram.fsm.state import State, StatesGroup
+
+
+class OnboardingStates(StatesGroup):
+    awaiting_contact = State()
+
+
+class JournalStates(StatesGroup):
+    awaiting_custom_exit_reason = State()
