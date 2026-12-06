@@ -473,8 +473,9 @@ void ProcessServerCommands(string hbResponse)
          EP_SendJsonRequest(ServerURL, "/ea/events/post-exit-bars", EA_API_Token, postBody, postResp, true);
          if(EnableAutoScreenshots && ticket > 0)
          {
+            ENUM_TIMEFRAMES shotTf = (Trade_Screenshot_Timeframe != PERIOD_CURRENT) ? Trade_Screenshot_Timeframe : tf;
             EP_CaptureAndUploadScreenshots(
-               ServerURL, EA_API_Token, ticket, sym, EP_ResolveTradeScreenshotTF(Trade_Screenshot_Timeframe), HTF_Analysis_Timeframe,
+               ServerURL, EA_API_Token, ticket, sym, shotTf, HTF_Analysis_Timeframe,
                "EA_POST_EXIT", "BUY", 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ScreenshotTemplateName
             );
          }
@@ -496,12 +497,13 @@ void ProcessServerCommands(string hbResponse)
          double pnlPct   = EP_JsonGetDouble(chunks[i], "pnl_pct", 0.0);
          double rr       = EP_JsonGetDouble(chunks[i], "rr_realized", 0.0);
          ENUM_TIMEFRAMES tf = EP_StringToTimeframe(tfStr);
+         ENUM_TIMEFRAMES shotTf = (Trade_Screenshot_Timeframe != PERIOD_CURRENT) ? Trade_Screenshot_Timeframe : tf;
          datetime openBr  = (openUnix > 0) ? EP_UtcToBrokerTime((datetime)openUnix) : 0;
          datetime closeBr = (closeUnix > 0) ? EP_UtcToBrokerTime((datetime)closeUnix) : 0;
          if(ticket > 0)
          {
             EP_CaptureAnnotatedShot(
-               ServerURL, EA_API_Token, ticket, sym, EP_ResolveTradeScreenshotTF(Trade_Screenshot_Timeframe),
+               ServerURL, EA_API_Token, ticket, sym, shotTf,
                (closeBr > 0 ? "EA_CLOSE_ENTRY_TF" : "EA_OPEN_ENTRY_TF"),
                (closeBr > 0 ? "CLOSE" : "OPEN"),
                dir, openBr, closeBr, entryPx, exitPx, sl, tp, vol, netPnl, pnlPct, rr, ScreenshotTemplateName

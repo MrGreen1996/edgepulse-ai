@@ -17,7 +17,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { TradeReplayPlayer } from "@/components/journal/TradeReplayPlayer";
 import { ExitReasonSelector } from "@/components/journal/ExitReasonSelector";
@@ -94,7 +94,6 @@ export function TradeDrawer({
   const [notes, setNotes] = useState("");
   const [exitReason, setExitReason] = useState("");
   const [exitReasonCustom, setExitReasonCustom] = useState("");
-  const [resetVersion, setResetVersion] = useState(0);
   const dirtyRef = useRef(false);
 
   const [recording, setRecording] = useState(false);
@@ -107,6 +106,33 @@ export function TradeDrawer({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+
+  const applyJournalDetail = useCallback((d: TradeDetail) => {
+    setSetupId(d.journal_entry?.setup_id || "");
+    const rawSnap = d.journal_entry?.checklist_snapshot;
+    const nextSnap: Record<string, boolean> = {};
+    if (rawSnap && typeof rawSnap === "object") {
+      Object.entries(rawSnap).forEach(([k, v]) => {
+        if (k !== "checked_ids") nextSnap[k] = Boolean(v);
+      });
+    }
+    setChecklistState(nextSnap);
+    setHtfBias(d.journal_entry?.htf_bias || "");
+    setConfidence(
+      d.journal_entry?.confidence_pct !== null && d.journal_entry?.confidence_pct !== undefined
+        ? String(d.journal_entry.confidence_pct)
+        : "80",
+    );
+    setEmotionBefore(d.journal_entry?.emotion_before?.[0] || "CALM");
+    setEmotionDuring(d.journal_entry?.emotion_during?.[0] || "CALM");
+    setEmotionAfter(d.journal_entry?.emotion_after?.[0] || "SATISFIED");
+    setErrorCategory((d.journal_entry?.error_category || "NONE") as "NONE" | "SYSTEMIC_STOP" | "HUMAN_ERROR");
+    setSlReason(d.journal_entry?.sl_reason || "");
+    setTpReason(d.journal_entry?.tp_reason || "");
+    setExitReason(d.journal_entry?.exit_reason || "");
+    setExitReasonCustom(d.journal_entry?.exit_reason_custom || "");
+    setNotes(d.journal_entry?.notes_text || "");
+  }, []);
 
   useEffect(() => {
     if (!tradeId) {
@@ -129,32 +155,7 @@ export function TradeDrawer({
         const d = tradeRes.data;
         setDetail(d);
         setPlaybooks(pbRes.data.items);
-        setSetupId(d.journal_entry?.setup_id || "");
-
-        const rawSnap = d.journal_entry?.checklist_snapshot;
-        const nextSnap: Record<string, boolean> = {};
-        if (rawSnap && typeof rawSnap === "object") {
-          Object.entries(rawSnap).forEach(([k, v]) => {
-            if (k !== "checked_ids") nextSnap[k] = Boolean(v);
-          });
-        }
-        setChecklistState(nextSnap);
-        setHtfBias(d.journal_entry?.htf_bias || "");
-        setConfidence(
-          d.journal_entry?.confidence_pct !== null && d.journal_entry?.confidence_pct !== undefined
-            ? String(d.journal_entry.confidence_pct)
-            : "80",
-        );
-        setEmotionBefore(d.journal_entry?.emotion_before?.[0] || "CALM");
-        setEmotionDuring(d.journal_entry?.emotion_during?.[0] || "CALM");
-        setEmotionAfter(d.journal_entry?.emotion_after?.[0] || "SATISFIED");
-        const errCat = (d.journal_entry?.error_category || "NONE") as "NONE" | "SYSTEMIC_STOP" | "HUMAN_ERROR";
-        setErrorCategory(errCat);
-        setSlReason(d.journal_entry?.sl_reason || "");
-        setTpReason(d.journal_entry?.tp_reason || "");
-        setExitReason(d.journal_entry?.exit_reason || "");
-        setExitReasonCustom(d.journal_entry?.exit_reason_custom || "");
-        setNotes(d.journal_entry?.notes_text || "");
+        applyJournalDetail(d);
       })
       .catch((error: unknown) => toast.error(error instanceof Error ? error.message : (locale === "fa" ? "بارگذاری معامله ناموفق بود" : "Unable to load trade")))
       .finally(() => {
@@ -164,7 +165,7 @@ export function TradeDrawer({
     return () => {
       cancelled = true;
     };
-  }, [tradeId, resetVersion]);
+  }, [tradeId, applyJournalDetail]);
 
   useEffect(() => {
     const event = useAppStore.getState().lastRealtimeEvent;
@@ -175,19 +176,18 @@ export function TradeDrawer({
       if (cancelled) return;
       setDetail(data);
       if (!dirtyRef.current) {
-        // Refresh editable fields through the same initialization path only
-        // when it cannot discard an unsaved local draft.
-        setResetVersion((version) => version + 1);
+        applyJournalDetail(data);
       } else if (event.type === "journal.updated") {
         toast.info(locale === "fa" ? "ژورنال همگام شد؛ پیش‌نویس شما حفظ شده است" : "Journal synced; your unsaved draft is preserved");
       }
     }).catch(() => {});
     return () => { cancelled = true; };
-  }, [tradeId, realtimeVersion]);
+  }, [tradeId, realtimeVersion, applyJournalDetail]);
 
   const cancelChanges = () => {
     dirtyRef.current = false;
-    setResetVersion((version) => version + 1);
+    if (detail) applyJournalDetail(detail);
+    setSavedBanner(false);
     cancelledFeedback();
   };
 
@@ -254,24 +254,11 @@ export function TradeDrawer({
     setVoiceLoading(true);
     setVoiceError(null);
     try {
-      const res = await apiClient.voiceToJournal(blob, filename, tradeId);
-      const v = res.data;
-      if (v.setup_id) setSetupId(v.setup_id);
-      if (v.htf_bias) setHtfBias(v.htf_bias);
-      if (v.confidence_pct !== null && v.confidence_pct !== undefined) {
-        setConfidence(String(v.confidence_pct));
-      }
-      if (v.emotion_before?.[0]) setEmotionBefore(v.emotion_before[0]);
-      if (v.emotion_during?.[0]) setEmotionDuring(v.emotion_during[0]);
-      if (v.emotion_after?.[0]) setEmotionAfter(v.emotion_after[0]);
-      if (v.sl_reason) setSlReason(v.sl_reason);
-      if (v.tp_reason) setTpReason(v.tp_reason);
-      if (v.notes_text || v.transcript) setNotes(v.notes_text || v.transcript);
-      if (v.error_category === "NONE" || v.error_category === "SYSTEMIC_STOP" || v.error_category === "HUMAN_ERROR") {
-        setErrorCategory(v.error_category);
-      }
+      await apiClient.voiceToJournal(blob, filename, tradeId);
       const refreshed = await apiClient.getTradeDetail(tradeId);
       setDetail(refreshed.data);
+      applyJournalDetail(refreshed.data);
+      dirtyRef.current = false;
       setSavedBanner(true);
       onSaved();
     } catch (err) {
@@ -728,7 +715,7 @@ export function TradeDrawer({
                 </div>
 
                 {/* Quick Journal Form */}
-                  <form id="trade-journal-form" onSubmit={handleSave} onChangeCapture={() => { dirtyRef.current = true; }} onClickCapture={() => { dirtyRef.current = true; }} className="glass-card rounded-2xl p-4 space-y-4">
+                  <form id="trade-journal-form" onSubmit={handleSave} onChangeCapture={(event) => { if (!(event.target instanceof HTMLInputElement && event.target.type === "file")) dirtyRef.current = true; }} className="glass-card rounded-2xl p-4 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-sm font-semibold text-slate-100">{t.journal.quickJournal}</h3>
                     <div className="flex flex-wrap items-center gap-2">
@@ -812,7 +799,7 @@ export function TradeDrawer({
                         ariaLabel={t.journal.playbookSelect}
                         searchable={playbooks.length > 5}
                         value={setupId}
-                        onChange={(val) => setSetupId(val)}
+                        onChange={(val) => { dirtyRef.current = true; setSetupId(val); }}
                         options={[
                           { value: "", label: t.journal.noPlaybook },
                           ...playbooks.map((pb) => ({
@@ -839,12 +826,13 @@ export function TradeDrawer({
                                   <input
                                     type="checkbox"
                                     checked={checked}
-                                    onChange={(e) =>
+                                    onChange={(e) => {
+                                      dirtyRef.current = true;
                                       setChecklistState((prev) => ({
                                         ...prev,
                                         [item.id]: e.target.checked,
-                                      }))
-                                    }
+                                      }));
+                                    }}
                                     className="accent-emerald-500"
                                   />
                                   <span>{item.label}</span>
@@ -866,7 +854,7 @@ export function TradeDrawer({
                       <StyledSelect
                         ariaLabel={t.journal.htfBias}
                         value={htfBias}
-                        onChange={(val) => setHtfBias(val as "BULLISH" | "BEARISH" | "NEUTRAL" | "")}
+                        onChange={(val) => { dirtyRef.current = true; setHtfBias(val as "BULLISH" | "BEARISH" | "NEUTRAL" | ""); }}
                         options={[
                           { value: "", label: "—" },
                           { value: "BULLISH", label: formatEnumLabel(locale, "htf_bias", "BULLISH") },
@@ -892,9 +880,10 @@ export function TradeDrawer({
                       <StyledSelect
                         ariaLabel={t.journal.errorCategory}
                         value={errorCategory}
-                        onChange={(val) =>
-                          setErrorCategory(val as "NONE" | "SYSTEMIC_STOP" | "HUMAN_ERROR")
-                        }
+                        onChange={(val) => {
+                          dirtyRef.current = true;
+                          setErrorCategory(val as "NONE" | "SYSTEMIC_STOP" | "HUMAN_ERROR");
+                        }}
                         options={[
                           { value: "NONE", label: formatEnumLabel(locale, "error_category", "NONE") },
                           { value: "SYSTEMIC_STOP", label: formatEnumLabel(locale, "error_category", "SYSTEMIC_STOP") },
@@ -910,7 +899,7 @@ export function TradeDrawer({
                       <StyledSelect
                         ariaLabel={t.journal.emotionBefore}
                         value={emotionBefore}
-                        onChange={(val) => setEmotionBefore(val)}
+                        onChange={(val) => { dirtyRef.current = true; setEmotionBefore(val); }}
                         options={["CALM", "DISCIPLINED", "FOMO", "FEAR", "REVENGE"].map((code) => ({
                           value: code,
                           label: formatEnumLabel(locale, "emotion", code),
@@ -923,7 +912,7 @@ export function TradeDrawer({
                       <StyledSelect
                         ariaLabel={t.journal.emotionDuring}
                         value={emotionDuring}
-                        onChange={(val) => setEmotionDuring(val)}
+                        onChange={(val) => { dirtyRef.current = true; setEmotionDuring(val); }}
                         options={["CALM", "PATIENT", "ANXIOUS", "GREED", "TILT"].map((code) => ({
                           value: code,
                           label: formatEnumLabel(locale, "emotion", code),
@@ -936,7 +925,7 @@ export function TradeDrawer({
                       <StyledSelect
                         ariaLabel={t.journal.emotionAfter}
                         value={emotionAfter}
-                        onChange={(val) => setEmotionAfter(val)}
+                        onChange={(val) => { dirtyRef.current = true; setEmotionAfter(val); }}
                         options={["SATISFIED", "DISCIPLINED", "REGRET", "FRUSTRATED", "RELIEVED"].map((code) => ({
                           value: code,
                           label: formatEnumLabel(locale, "emotion", code),
@@ -981,12 +970,12 @@ export function TradeDrawer({
             {/* Sticky Bottom Footer Save Bar */}
             {activeTab === "details" && detail && (
               <div className="shrink-0 flex gap-2 p-3.5 sm:p-4 border-t border-[#1E293B] bg-[#0B101C]/95 backdrop-blur-md pb-[calc(0.875rem+env(safe-area-inset-bottom))]">
-                <Button type="button" variant="outline" disabled={saving} onClick={cancelChanges}>{locale === "fa" ? "لغو تغییرات" : "Cancel changes"}</Button>
+                <Button type="button" variant="outline" className="shrink-0" disabled={saving} onClick={cancelChanges}>{locale === "fa" ? "لغو تغییرات" : "Cancel changes"}</Button>
                 <Button
                   type="submit"
                   form="trade-journal-form"
                   isLoading={saving}
-                  className="w-full h-11 text-sm font-semibold shadow-lg shadow-emerald-500/20"
+                  className="flex-1 h-11 text-sm font-semibold shadow-lg shadow-emerald-500/20"
                 >
                   {saving ? t.journal.saving : t.journal.saveJournal}
                 </Button>

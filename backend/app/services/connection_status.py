@@ -8,4 +8,4 @@ def is_ea_connected(last_heartbeat_at: datetime | None, now: datetime | None = N
         return False
     heartbeat = last_heartbeat_at.replace(tzinfo=timezone.utc) if last_heartbeat_at.tzinfo is None else last_heartbeat_at
     age = ((now or datetime.now(timezone.utc)) - heartbeat).total_seconds()
-    return 0 <= age <= 25
+    return -5 <= age <= 25

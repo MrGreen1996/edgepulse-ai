@@ -492,3 +492,94 @@ def test_screenshot_shift_math_keeps_entry_visible_and_reveals_more_history():
             assert right <= entry <= right + visible - 1
             if entry >= after:
                 assert (right + visible - 1 - entry) - (baseline + visible - 1 - entry) == extra
+
+
+def _mql_function(source: str, name: str) -> str:
+    masked = re.sub(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', lambda match: " " * len(match.group()), source)
+    signature = re.search(rf"\b{re.escape(name)}\s*\([^)]*\)\s*\{{", masked)
+    assert signature is not None, name
+    depth = 1
+    for index in range(signature.end(), len(masked)):
+        depth += (masked[index] == "{") - (masked[index] == "}")
+        if depth == 0:
+            return source[signature.start():index + 1]
+    raise AssertionError(f"Unclosed MQL function: {name}")
+
+
+def test_mql5_only_timeframes_are_strictly_guarded_for_mql4():
+    source = (ROOT / "metatrader/Include/EdgePulse_Common.mqh").read_text(encoding="utf-8")
+    constants = {f"PERIOD_{suffix}" for suffix in ("M2", "M3", "M4", "M6", "M10", "M12", "M20", "H2", "H3", "H6", "H8", "H12")}
+    guards: list[bool] = []
+    references = dict.fromkeys(constants, 0)
+    for line_number, line in enumerate(source.splitlines(), 1):
+        directive = re.match(r"\s*#(ifdef|ifndef|if|else|elif|endif)\b\s*(.*)", line)
+        if directive:
+            kind, condition = directive.groups()
+            if kind in {"ifdef", "ifndef", "if"}:
+                guards.append(kind == "ifdef" and condition.strip() == "__MQL5__")
+            elif kind in {"else", "elif"}:
+                assert guards, line_number
+                guards[-1] = False
+            else:
+                assert guards, line_number
+                guards.pop()
+        for reference in re.findall(r"\bPERIOD_[A-Z0-9]+\b", line):
+            if reference in constants:
+                assert any(guards), f"Unguarded MT5 enum {reference} at line {line_number}"
+                references[reference] += 1
+    assert not guards
+    assert all(count == 2 for count in references.values()), references
+
+
+def test_screenshot_phase_navigation_and_latest_bar_readiness():
+    source = (ROOT / "metatrader/Include/EdgePulse_Common.mqh").read_text(encoding="utf-8")
+    capture = _mql_function(source, "EP_CaptureAnnotatedShot")
+    shift = _mql_function(source, "EP_ShiftChartForTradeContext")
+    readiness = _mql_function(source, "EP_WaitForScreenshotChart")
+    assert "EP_NavigateChartToTrade(" not in capture
+    assert capture.count("EP_ShiftChartForTradeContext(") == 1
+    assert "openBrokerTime, closeBrokerTime, phaseLabel" in capture
+    assert re.search(r'if\(phaseLabel == "POST_EXIT" \|\| openBrokerTime <= 0\)\s*\{\s*rightEdgeShift = 0;\s*\}\s*else', shift)
+    assert shift.index("else") < shift.index("iBarShift(")
+    assert not re.search(r"iBarShift\([^,]+,[^,]+,\s*0\s*,", shift)
+    for required in (
+        "iBarShift(symbol, tf, openBrokerTime, false)",
+        'phaseLabel == "CLOSE" && closeBrokerTime > openBrokerTime',
+        "iBarShift(symbol, tf, closeBrokerTime, false)",
+        "tradeSpan + extraBackBars + rightPad >= visibleBars",
+        "ChartSetInteger(chartId, CHART_SCALE, 2)",
+        "openBarIdx - closeBarIdx", "closeBarIdx - rightPad",
+        "MathMin(closeBarIdx, rightEdgeShift)", "visibleBars * 0.20",
+        "ChartNavigate(chartId, CHART_END, -rightEdgeShift)",
+        "ChartSetInteger(chartId, CHART_AUTOSCROLL, originalAutoscroll)",
+    ):
+        assert required in shift, required
+    assert shift.count("visibleBars * 0.20") == 2
+    assert shift.count("visibleBars * 0.10") == 2
+    assert shift.count("Sleep(150)") == 1
+    assert "(anchorBrokerTime > 0) ? anchorBrokerTime : TimeCurrent()" in readiness
+    assert "CopyRates(symbol, tf, warmAnchor, 150, warmRates)" in readiness
+
+
+@pytest.mark.parametrize("platform", ["MQL4", "MQL5"])
+@pytest.mark.parametrize("command", ["CAPTURE_TRADE_SCREENSHOT", "FETCH_POST_EXIT_BARS"])
+def test_server_screenshots_prefer_explicit_timeframe_then_trade_timeframe(platform, command):
+    extension = "mq4" if platform == "MQL4" else "mq5"
+    source = (ROOT / f"metatrader/{platform}/Experts/EdgePulse_Bridge.{extension}").read_text(encoding="utf-8")
+    handler = _mql_function(source, "ProcessServerCommands")
+    branch = handler.split(f'else if(cmdType == "{command}")', 1)[1].split("else if(cmdType", 1)[0]
+    assert "ENUM_TIMEFRAMES tf = EP_StringToTimeframe(tfStr);" in branch
+    assert "ENUM_TIMEFRAMES shotTf = (Trade_Screenshot_Timeframe != PERIOD_CURRENT) ? Trade_Screenshot_Timeframe : tf;" in branch
+    assert "ticket, sym, shotTf" in branch
+    assert "EP_ResolveTradeScreenshotTF(Trade_Screenshot_Timeframe)" not in branch
+    if command == "FETCH_POST_EXIT_BARS":
+        assert "EP_BuildCandlesJson(sym, tf, barsCount)" in branch
+
+
+@pytest.mark.parametrize("age_seconds,expected", [(-6, False), (-5, True), (-1, True), (0, True), (25, True), (26, False)])
+def test_ea_connection_status_tolerates_small_clock_skew(age_seconds, expected):
+    now = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
+    heartbeat = now - timedelta(seconds=age_seconds)
+    assert is_ea_connected(heartbeat, now) is expected
+    assert is_ea_connected(heartbeat.replace(tzinfo=None), now) is expected
+    assert is_ea_connected(None, now) is False

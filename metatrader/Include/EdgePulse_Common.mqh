@@ -160,24 +160,26 @@ string EP_TimeframeToString(ENUM_TIMEFRAMES tf)
    if(tf == PERIOD_CURRENT) tf = (ENUM_TIMEFRAMES)Period();
    switch(tf)
    {
-      case PERIOD_M1:  return "M1";
+#ifdef __MQL5__
       case PERIOD_M2:  return "M2";
       case PERIOD_M3:  return "M3";
       case PERIOD_M4:  return "M4";
-      case PERIOD_M5:  return "M5";
       case PERIOD_M6:  return "M6";
       case PERIOD_M10: return "M10";
       case PERIOD_M12: return "M12";
-      case PERIOD_M15: return "M15";
       case PERIOD_M20: return "M20";
-      case PERIOD_M30: return "M30";
-      case PERIOD_H1:  return "H1";
       case PERIOD_H2:  return "H2";
       case PERIOD_H3:  return "H3";
-      case PERIOD_H4:  return "H4";
       case PERIOD_H6:  return "H6";
       case PERIOD_H8:  return "H8";
       case PERIOD_H12: return "H12";
+#endif
+      case PERIOD_M1:  return "M1";
+      case PERIOD_M5:  return "M5";
+      case PERIOD_M15: return "M15";
+      case PERIOD_M30: return "M30";
+      case PERIOD_H1:  return "H1";
+      case PERIOD_H4:  return "H4";
       case PERIOD_D1:  return "D1";
       case PERIOD_W1:  return "W1";
       case PERIOD_MN1: return "MN1";
@@ -189,6 +191,7 @@ ENUM_TIMEFRAMES EP_StringToTimeframe(string tfStr)
 {
    string upper = tfStr;
    StringToUpper(upper);
+#ifdef __MQL5__
    if(upper == "M2") return PERIOD_M2;
    if(upper == "M3") return PERIOD_M3;
    if(upper == "M4") return PERIOD_M4;
@@ -201,6 +204,7 @@ ENUM_TIMEFRAMES EP_StringToTimeframe(string tfStr)
    if(upper == "H6") return PERIOD_H6;
    if(upper == "H8") return PERIOD_H8;
    if(upper == "H12") return PERIOD_H12;
+#endif
    if(upper == "M1")  return PERIOD_M1;
    if(upper == "M5")  return PERIOD_M5;
    if(upper == "M15") return PERIOD_M15;
@@ -765,8 +769,9 @@ void EP_NavigateChartToTrade(long chartId, string symbol, ENUM_TIMEFRAMES tf, da
    Sleep(120);
 }
 
-// Move the entry toward the right edge to reveal 20% more pre-entry bars.
-void EP_ShiftChartForTradeContext(long chartId, string symbol, ENUM_TIMEFRAMES tf, datetime anchorBrokerTime)
+// Frame entry context, the full closed trade, or the latest post-exit bars.
+void EP_ShiftChartForTradeContext(long chartId, string symbol, ENUM_TIMEFRAMES tf,
+                                  datetime openBrokerTime, datetime closeBrokerTime, string phaseLabel)
 {
    bool restoreAutoscroll = (chartId == ChartID());
    bool originalAutoscroll = (bool)ChartGetInteger(chartId, CHART_AUTOSCROLL);
@@ -775,13 +780,38 @@ void EP_ShiftChartForTradeContext(long chartId, string symbol, ENUM_TIMEFRAMES t
    ChartSetDouble(chartId, CHART_SHIFT_SIZE, 15.0);
    long visibleBars = ChartGetInteger(chartId, CHART_VISIBLE_BARS);
    if(visibleBars <= 0) visibleBars = 100;
-   int openBarIdx = iBarShift(symbol, tf, anchorBrokerTime, false);
-   if(openBarIdx < 0) openBarIdx = 0;
    int extraBackBars = (int)MathMax(5, MathRound((double)visibleBars * 0.20));
-   int normalAfter = (int)MathMax(5, MathRound((double)visibleBars * 0.30));
-   int rightEdgeShift = (int)MathMax(0, openBarIdx - normalAfter + extraBackBars);
-   // Keep the anchor within the viewport even on a very narrow chart.
-   rightEdgeShift = (int)MathMin(openBarIdx, rightEdgeShift);
+   int rightEdgeShift = 0;
+   if(phaseLabel == "POST_EXIT" || openBrokerTime <= 0)
+   {
+      rightEdgeShift = 0;
+   }
+   else
+   {
+      int openBarIdx = (int)MathMax(0, iBarShift(symbol, tf, openBrokerTime, false));
+      if(phaseLabel == "CLOSE" && closeBrokerTime > openBrokerTime)
+      {
+         int closeBarIdx = (int)MathMax(0, iBarShift(symbol, tf, closeBrokerTime, false));
+         int rightPad = (int)MathMax(4, MathRound((double)visibleBars * 0.10));
+         int tradeSpan = (int)MathMax(0, openBarIdx - closeBarIdx);
+         if(tradeSpan + extraBackBars + rightPad >= visibleBars)
+         {
+            ChartSetInteger(chartId, CHART_SCALE, 2);
+            ChartRedraw(chartId);
+            visibleBars = ChartGetInteger(chartId, CHART_VISIBLE_BARS);
+            if(visibleBars <= 0) visibleBars = 100;
+            extraBackBars = (int)MathMax(5, MathRound((double)visibleBars * 0.20));
+            rightPad = (int)MathMax(4, MathRound((double)visibleBars * 0.10));
+         }
+         rightEdgeShift = (int)MathMax(0, closeBarIdx - rightPad);
+         rightEdgeShift = (int)MathMin(closeBarIdx, rightEdgeShift);
+      }
+      else
+      {
+         int normalAfter = (int)MathMax(5, MathRound((double)visibleBars * 0.30));
+         rightEdgeShift = (int)MathMin(openBarIdx, MathMax(0, openBarIdx - normalAfter + extraBackBars));
+      }
+   }
    ChartNavigate(chartId, CHART_END, -rightEdgeShift);
    ChartRedraw(chartId);
    Sleep(150);
@@ -792,10 +822,11 @@ void EP_ShiftChartForTradeContext(long chartId, string symbol, ENUM_TIMEFRAMES t
 bool EP_WaitForScreenshotChart(long chartId, string symbol, ENUM_TIMEFRAMES tf, datetime anchorBrokerTime)
 {
    SymbolSelect(symbol, true);
+   datetime warmAnchor = (anchorBrokerTime > 0) ? anchorBrokerTime : TimeCurrent();
    for(int attempt = 0; attempt < 15; attempt++)
    {
       MqlRates warmRates[];
-      CopyRates(symbol, tf, anchorBrokerTime, 150, warmRates);
+      CopyRates(symbol, tf, warmAnchor, 150, warmRates);
       ChartRedraw(chartId);
       int available = iBars(symbol, tf);
       if(available > 0 && (anchorBrokerTime <= 0 || iTime(symbol, tf, available - 1) <= anchorBrokerTime)) return true;
@@ -1034,21 +1065,13 @@ bool EP_CaptureAnnotatedShot(
    else
       EP_ApplyCleanChartStyle(bgChart);
 
-   datetime anchor = (closeBrokerTime > 0 && phaseLabel == "CLOSE")
-                     ? closeBrokerTime
-                     : ((phaseLabel == "POST_EXIT") ? TimeCurrent() : openBrokerTime);
-   int barsAfter = (closeBrokerTime > openBrokerTime) ? 12 : 16;
-   EP_NavigateChartToTrade(bgChart, symbol, tf, anchor, barsAfter);
-
    EP_DrawTradingViewTradeOverlay(
       bgChart, symbol, tf, direction,
       openBrokerTime, closeBrokerTime,
       entryPrice, exitPrice, sl, tp, volume,
       netPnl, pnlPct, rrRealized, phaseLabel
    );
-   EP_ShiftChartForTradeContext(bgChart, symbol, tf, openBrokerTime);
-   ChartRedraw(bgChart);
-   Sleep(80);
+   EP_ShiftChartForTradeContext(bgChart, symbol, tf, openBrokerTime, closeBrokerTime, phaseLabel);
 
    datetime now = TimeGMT();
    string stamp = IntegerToString(ticket) + "_" + mediaType + "_" + IntegerToString((long)now);

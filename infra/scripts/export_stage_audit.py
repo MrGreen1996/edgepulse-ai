@@ -190,6 +190,24 @@ def build_stage_3_1_report(logs: dict[str, str], commit_sha: str) -> str:
     return "\n\n".join(sections) + "\n"
 
 
+def build_stage_3_2_report(logs: dict[str, str], commit_sha: str) -> str:
+    sections = [
+        "# EdgePulse AI — Stage 3.2 Surgical Hotfix Audit",
+        f"Generated at (UTC): {datetime.now(timezone.utc).isoformat()}\n\nVerified source commit (pushed to origin/main): `{commit_sha}`",
+        "## Hotfix checklist\n" + logs.get("hotfix", "Hotfix details were not supplied."),
+    ]
+    for key, title in (
+        ("pytest", "All backend and Telegram tests"),
+        ("static_audit", "Python 3.12 AST, MQL compatibility, delimiters and credentials"),
+        ("tsc", "TypeScript"),
+        ("frontend_tests", "Frontend regression tests"),
+        ("next_build", "Production build with 1024 MB heap and two libuv threads"),
+        ("git_status", "Source commit and workspace status"),
+    ):
+        sections.append(f"## {title}\n```text\n{logs.get(key, 'Not supplied')}\n```")
+    return "\n\n".join(sections) + "\n"
+
+
 def build_stage_report(
     stage: int,
     subdir_name: str,
@@ -198,6 +216,8 @@ def build_stage_report(
 ) -> str:
     if subdir_name == "stage_3_1":
         return build_stage_3_1_report(logs, commit_sha)
+    if subdir_name == "stage_3_2":
+        return build_stage_3_2_report(logs, commit_sha)
     git_status = logs.get("git_status") or run_cmd(["git", "status", "--short"])
     git_diff = logs.get("git_diff") or run_cmd(["git", "diff", "--stat"])
     pytest_log = logs.get("pytest", "Not supplied")

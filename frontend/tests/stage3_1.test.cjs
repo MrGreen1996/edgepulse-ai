@@ -11,7 +11,7 @@ const { renderToStaticMarkup } = require("react-dom/server");
 const frontend = path.resolve(__dirname, "..");
 const runtimeRequire = createRequire(path.join(frontend, "package.json"));
 
-function sourceLoader(timers = {}) {
+function sourceLoader(timers = {}, overrides = {}, globals = {}) {
   const cache = new Map();
   function load(relative) {
     const base = path.join(frontend, "src", relative);
@@ -25,10 +25,11 @@ function sourceLoader(timers = {}) {
     });
     vm.runInNewContext(outputText, {
       module, exports: module.exports,
-      require: (name) => name.startsWith("@/") ? load(name.slice(2)) : runtimeRequire(name),
+      require: (name) => Object.hasOwn(overrides, name) ? overrides[name] : name.startsWith("@/") ? load(name.slice(2)) : runtimeRequire(name),
       setTimeout: timers.setTimeout || setTimeout,
       clearTimeout: timers.clearTimeout || clearTimeout,
       document: { documentElement: { lang: "en" } },
+      ...globals,
     }, { filename });
     return module.exports;
   }
@@ -110,4 +111,148 @@ test("Persian and English custom reasons render accessible selectable cards", ()
     assert.match(html, /aria-invalid="false"/);
     assert.doesNotMatch(html, /<select/);
   }
+});
+
+function drawerHarness() {
+  const slots = [];
+  let cursor = 0;
+  let pendingRender = true;
+  let tree;
+  const effects = [];
+  const depsMatch = (left, right) => left && right && left.length === right.length && left.every((value, index) => Object.is(value, right[index]));
+  const hooks = {
+    ...React,
+    useState(initial) {
+      const index = cursor++;
+      if (!slots[index]) slots[index] = { value: typeof initial === "function" ? initial() : initial };
+      return [slots[index].value, (next) => {
+        const value = typeof next === "function" ? next(slots[index].value) : next;
+        if (!Object.is(value, slots[index].value)) { slots[index].value = value; pendingRender = true; }
+      }];
+    },
+    useRef(value) {
+      const index = cursor++;
+      if (!slots[index]) slots[index] = { current: value };
+      return slots[index];
+    },
+    useMemo(factory, deps) {
+      const index = cursor++;
+      if (!slots[index] || !depsMatch(slots[index].deps, deps)) slots[index] = { value: factory(), deps };
+      return slots[index].value;
+    },
+    useCallback(callback, deps) { return hooks.useMemo(() => callback, deps); },
+    useEffect(callback, deps) {
+      const index = cursor++;
+      if (!slots[index] || !depsMatch(slots[index].deps, deps)) {
+        slots[index]?.cleanup?.();
+        slots[index] = { deps };
+        effects.push(() => { slots[index].cleanup = callback(); });
+      }
+    },
+  };
+  let saved = {
+    id: "trade-1", symbol: "EURUSD", direction: "BUY", broker_ticket: "9007199254740993",
+    interventions: [], media: [], journal_entry: { notes_text: "initial notes", htf_bias: "BULLISH", confidence_pct: 80 },
+  };
+  const store = { locale: "en", realtimeVersion: 0, lastRealtimeEvent: null };
+  const useAppStore = (select) => select(store);
+  useAppStore.getState = () => store;
+  let requests = 0;
+  const apiClient = {
+    getTradeDetail: async () => { requests++; return { data: structuredClone(saved) }; },
+    listPlaybooks: async () => ({ data: { items: [] } }),
+    patchTradeJournal: async (_id, fields) => { saved = { ...saved, journal_entry: fields }; return { data: fields }; },
+    voiceToJournal: async () => { saved = { ...saved, journal_entry: { ...saved.journal_entry, notes_text: "voice journal" } }; return { data: {} }; },
+  };
+  const load = sourceLoader({ setTimeout: () => 0, clearTimeout() {} }, {
+    react: hooks,
+    "@/lib/api": { apiClient },
+    "@/stores/appStore": { useAppStore },
+  }, { window: { addEventListener() {}, removeEventListener() {} } });
+  const { TradeDrawer } = load("components/journal/TradeDrawer");
+  function render() {
+    cursor = 0;
+    pendingRender = false;
+    tree = TradeDrawer({ tradeId: "trade-1", onClose() {}, onSaved() {} });
+    while (effects.length) effects.shift()();
+  }
+  const elements = () => {
+    const result = [];
+    function walk(value) {
+      if (Array.isArray(value)) { value.forEach(walk); return; }
+      if (!React.isValidElement(value)) return;
+      result.push(value);
+      walk(value.props.children);
+    }
+    walk(tree);
+    return result;
+  };
+  return {
+    get requests() { return requests; },
+    find(predicate) { const item = elements().find(predicate); assert.ok(item, "Drawer control exists"); return item; },
+    has(predicate) { return elements().some(predicate); },
+    async flush() {
+      for (let iteration = 0; iteration < 8; iteration++) {
+        if (pendingRender) render();
+        await new Promise(setImmediate);
+        if (!pendingRender) return;
+      }
+      throw new Error("Drawer render did not settle");
+    },
+    async event(fields) {
+      saved = { ...saved, journal_entry: { ...saved.journal_entry, ...fields } };
+      store.realtimeVersion++;
+      store.lastRealtimeEvent = { type: "journal.updated", payload: { trade_id: "trade-1" } };
+      pendingRender = true;
+      await this.flush();
+    },
+  };
+}
+
+test("drawer realtime updates make one request and keep the replay tab mounted", async () => {
+  const drawer = drawerHarness();
+  await drawer.flush();
+  drawer.find((item) => item.props.layoutId === "trade-drawer-tabs").props.onChange("replay");
+  await drawer.flush();
+  const before = drawer.requests;
+  await drawer.event({ notes_text: "updated by Telegram" });
+  assert.equal(drawer.requests, before + 1);
+  assert.equal(drawer.find((item) => item.props.layoutId === "trade-drawer-tabs").props.value, "replay");
+  assert.ok(drawer.has((item) => item.type.name === "TradeReplayPlayer"));
+  drawer.find((item) => item.props.layoutId === "trade-drawer-tabs").props.onChange("details");
+  await drawer.flush();
+  assert.equal(drawer.find((item) => item.type === "textarea").props.value, "updated by Telegram");
+});
+
+test("drawer field edits survive realtime while clicks, cancel, save and voice reset correctly", async () => {
+  const drawer = drawerHarness();
+  await drawer.flush();
+  assert.equal(drawer.find((item) => item.props.id === "trade-journal-form").props.onClickCapture, undefined);
+  await drawer.event({ notes_text: "clean update" });
+  assert.equal(drawer.find((item) => item.type === "textarea").props.value, "clean update");
+  const bias = drawer.find((item) => item.props.value === "BULLISH" && Array.isArray(item.props.options));
+  bias.props.onChange("BEARISH");
+  await drawer.flush();
+  await drawer.event({ htf_bias: "NEUTRAL", notes_text: "remote draft" });
+  assert.ok(drawer.has((item) => item.props.value === "BEARISH" && Array.isArray(item.props.options)));
+  assert.equal(drawer.find((item) => item.type === "textarea").props.value, "clean update");
+  drawer.find((item) => item.props.onClick && item.props.className === "shrink-0").props.onClick();
+  await drawer.flush();
+  assert.equal(drawer.find((item) => item.type === "textarea").props.value, "remote draft");
+  await drawer.event({ notes_text: "after cancel" });
+  assert.equal(drawer.find((item) => item.type === "textarea").props.value, "after cancel");
+  drawer.find((item) => item.props.value === "NEUTRAL" && Array.isArray(item.props.options)).props.onChange("BULLISH");
+  await drawer.flush();
+  await drawer.find((item) => item.props.id === "trade-journal-form").props.onSubmit({ preventDefault() {} });
+  await drawer.flush();
+  await drawer.event({ notes_text: "after save" });
+  assert.equal(drawer.find((item) => item.type === "textarea").props.value, "after save");
+  drawer.find((item) => item.props.value === "BULLISH" && Array.isArray(item.props.options)).props.onChange("BEARISH");
+  await drawer.flush();
+  drawer.find((item) => item.type === "input" && item.props.type === "file").props.onChange({ target: { files: [{ name: "voice.ogg" }], value: "voice.ogg" } });
+  await drawer.flush();
+  assert.equal(drawer.find((item) => item.type === "textarea").props.value, "voice journal");
+  await drawer.event({ notes_text: "after voice" });
+  assert.equal(drawer.find((item) => item.type === "textarea").props.value, "after voice");
+  assert.match(drawer.find((item) => item.props.form === "trade-journal-form").props.className, /^flex-1 /);
 });
