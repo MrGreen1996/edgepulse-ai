@@ -1091,7 +1091,6 @@ const ENUM_LABELS: Record<Locale, Record<string, Record<string, string>>> = {
     },
   },
 };
-
 export function formatEnumLabel(
   locale: Locale,
   group: string,
@@ -1103,3 +1102,17 @@ export function formatEnumLabel(
   if (!groupMap) return key;
   return groupMap[key] || groupMap[key.toUpperCase()] || key;
 }
+export const exitReasonLabels: Record<string, { fa: string; en: string }> = {
+  TAKE_PROFIT: { fa: "رسیدن به حد سود", en: "Take Profit" },
+  STOP_LOSS: { fa: "رسیدن به حد ضرر", en: "Stop Loss" },
+  MANUAL_EXIT: { fa: "خروج دستی", en: "Manual Exit" },
+  BREAK_EVEN: { fa: "خروج سربه‌سر", en: "Break Even" },
+  TRAILING_STOP: { fa: "حد ضرر متحرک", en: "Trailing Stop" },
+  SIGNAL_EXIT: { fa: "سیگنال خروج", en: "Exit Signal" },
+  SL: { fa: "حد ضرر", en: "Stop Loss (SL)" },
+  TP: { fa: "حد سود", en: "Take Profit (TP)" },
+  MANUAL: { fa: "خروج دستی", en: "Manual Exit" },
+  OTHER: { fa: "سایر", en: "Other" },
+  NOT_FOLLOWING_PLAN: { fa: "عدم پایبندی به برنامه", en: "Not Following Plan" },
+  CUSTOM: { fa: "دلیل شخصی (تایپی)", en: "Custom Reason" },
+};

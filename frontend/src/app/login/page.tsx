@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ActionForm } from "@/components/ui/ActionForm";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { apiClient } from "@/lib/api";
@@ -78,7 +79,7 @@ export default function LoginPage() {
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <ActionForm onSubmit={handleSubmit} className="space-y-4">
             <div>
               <label className="block text-xs text-slate-300 mb-1.5">{t.auth.identifier}</label>
               <Input
@@ -101,11 +102,11 @@ export default function LoginPage() {
               />
             </div>
 
-            <Button type="submit" disabled={loading} className="w-full" size="lg">
+            <Button type="submit" isLoading={loading} className="w-full" size="lg">
               {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
               <span>{t.auth.signIn}</span>
             </Button>
-          </form>
+          </ActionForm>
 
           <p className="text-xs text-slate-400 leading-relaxed text-center pt-2 border-t border-[#1E293B]">
             {t.auth.telegramHint}

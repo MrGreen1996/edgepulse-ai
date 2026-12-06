@@ -20,15 +20,17 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { TradeReplayPlayer } from "@/components/journal/TradeReplayPlayer";
+import { ExitReasonSelector } from "@/components/journal/ExitReasonSelector";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { StyledSelect } from "@/components/ui/StyledSelect";
 import { apiClient, PlaybookItem, TradeDetail } from "@/lib/api";
-import { dictionary, formatEnumLabel } from "@/lib/i18n";
+import { dictionary, exitReasonLabels, formatEnumLabel } from "@/lib/i18n";
 import { formatDateTime, formatMoney, formatPrice, formatR } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
+import { cancelledFeedback, toast } from "@/stores/toastStore";
 
 function computeLiveGrade(
   snapshot: Record<string, boolean>,
@@ -69,7 +71,7 @@ export function TradeDrawer({
   onSaved: () => void;
 }) {
   const locale = useAppStore((s) => s.locale);
-  const lastEventAt = useAppStore((s) => s.lastEventAt);
+  const realtimeVersion = useAppStore((s) => s.realtimeVersion);
   const t = dictionary[locale];
 
   const [activeTab, setActiveTab] = useState<"details" | "replay">("details");
@@ -90,6 +92,10 @@ export function TradeDrawer({
   const [slReason, setSlReason] = useState("");
   const [tpReason, setTpReason] = useState("");
   const [notes, setNotes] = useState("");
+  const [exitReason, setExitReason] = useState("");
+  const [exitReasonCustom, setExitReasonCustom] = useState("");
+  const [resetVersion, setResetVersion] = useState(0);
+  const dirtyRef = useRef(false);
 
   const [recording, setRecording] = useState(false);
   const [voiceLoading, setVoiceLoading] = useState(false);
@@ -109,6 +115,8 @@ export function TradeDrawer({
     }
     let cancelled = false;
     setLoading(true);
+    setDetail(null);
+    dirtyRef.current = false;
     setSavedBanner(false);
     setActiveTab("details");
 
@@ -144,9 +152,11 @@ export function TradeDrawer({
         setErrorCategory(errCat);
         setSlReason(d.journal_entry?.sl_reason || "");
         setTpReason(d.journal_entry?.tp_reason || "");
+        setExitReason(d.journal_entry?.exit_reason || "");
+        setExitReasonCustom(d.journal_entry?.exit_reason_custom || "");
         setNotes(d.journal_entry?.notes_text || "");
       })
-      .catch(() => {})
+      .catch((error: unknown) => toast.error(error instanceof Error ? error.message : (locale === "fa" ? "بارگذاری معامله ناموفق بود" : "Unable to load trade")))
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
@@ -154,7 +164,32 @@ export function TradeDrawer({
     return () => {
       cancelled = true;
     };
-  }, [tradeId, lastEventAt]);
+  }, [tradeId, resetVersion]);
+
+  useEffect(() => {
+    const event = useAppStore.getState().lastRealtimeEvent;
+    if (!tradeId || !event || event.type === "ea.heartbeat" || (event.payload.trade_id && event.payload.trade_id !== tradeId)) return;
+    if (!/^(trade\.|journal\.|mentor\.|stream\.)/.test(event.type)) return;
+    let cancelled = false;
+    void apiClient.getTradeDetail(tradeId).then(({ data }) => {
+      if (cancelled) return;
+      setDetail(data);
+      if (!dirtyRef.current) {
+        // Refresh editable fields through the same initialization path only
+        // when it cannot discard an unsaved local draft.
+        setResetVersion((version) => version + 1);
+      } else if (event.type === "journal.updated") {
+        toast.info(locale === "fa" ? "ژورنال همگام شد؛ پیش‌نویس شما حفظ شده است" : "Journal synced; your unsaved draft is preserved");
+      }
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [tradeId, realtimeVersion]);
+
+  const cancelChanges = () => {
+    dirtyRef.current = false;
+    setResetVersion((version) => version + 1);
+    cancelledFeedback();
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -179,6 +214,11 @@ export function TradeDrawer({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!tradeId) return;
+    if (saving) return;
+    if (exitReason === "CUSTOM" && !exitReasonCustom.trim()) {
+      toast.warning(locale === "fa" ? "لطفاً دلیل خروج را وارد کنید" : "Please enter an exit reason");
+      return;
+    }
     setSaving(true);
     setSavedBanner(false);
     try {
@@ -193,12 +233,17 @@ export function TradeDrawer({
         error_category: errorCategory,
         sl_reason: slReason || null,
         tp_reason: tpReason || null,
+        exit_reason: exitReason || null,
+        exit_reason_custom: exitReason === "CUSTOM" ? exitReasonCustom.trim() : null,
         notes_text: notes || null,
         completed_via: "WEB",
       });
       setDetail((prev) => (prev ? { ...prev, journal_entry: res.data } : prev));
       setSavedBanner(true);
+      dirtyRef.current = false;
       onSaved();
+    } catch {
+      // apiRequest reports the error and the draft remains available to retry.
     } finally {
       setSaving(false);
     }
@@ -526,8 +571,8 @@ export function TradeDrawer({
                         type="button"
                         size="sm"
                         variant="outline"
-                        disabled={shotLoading}
-                        onClick={() => void handleRequestScreenshot()}
+                        isLoading={shotLoading}
+                        onClick={() => handleRequestScreenshot()}
                         className="gap-1.5 text-xs"
                       >
                         {shotLoading ? (
@@ -544,8 +589,8 @@ export function TradeDrawer({
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={visionLoading}
-                          onClick={() => void handleRunVisionAudit()}
+                          isLoading={visionLoading}
+                          onClick={() => handleRunVisionAudit()}
                           className="gap-1.5 text-xs"
                         >
                           {visionLoading ? (
@@ -683,7 +728,7 @@ export function TradeDrawer({
                 </div>
 
                 {/* Quick Journal Form */}
-                <form id="trade-journal-form" onSubmit={handleSave} className="glass-card rounded-2xl p-4 space-y-4">
+                  <form id="trade-journal-form" onSubmit={handleSave} onChangeCapture={() => { dirtyRef.current = true; }} onClickCapture={() => { dirtyRef.current = true; }} className="glass-card rounded-2xl p-4 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-sm font-semibold text-slate-100">{t.journal.quickJournal}</h3>
                     <div className="flex flex-wrap items-center gap-2">
@@ -707,8 +752,8 @@ export function TradeDrawer({
                           type="button"
                           size="sm"
                           variant={recording ? "danger" : "secondary"}
-                          disabled={voiceLoading}
-                          onClick={() => void handleToggleMic()}
+                          isLoading={voiceLoading}
+                          onClick={() => handleToggleMic()}
                           className="gap-1.5 text-xs"
                         >
                           {voiceLoading ? (
@@ -735,7 +780,7 @@ export function TradeDrawer({
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={voiceLoading}
+                          isLoading={voiceLoading}
                           onClick={() => audioInputRef.current?.click()}
                           className="gap-1.5 text-xs"
                         >
@@ -900,6 +945,14 @@ export function TradeDrawer({
                     </div>
                   </div>
 
+                  <ExitReasonSelector value={exitReason} custom={exitReasonCustom} locale={locale} disabled={saving}
+                    onChange={(value) => { dirtyRef.current = true; setExitReason(value); }}
+                    onCustomChange={(value) => { dirtyRef.current = true; setExitReasonCustom(value); }} />
+                  {detail.journal_entry?.exit_reason && <p className="break-words text-xs text-slate-300">
+                    {locale === "fa" ? "دلیل خروج ثبت‌شده: " : "Saved exit reason: "}
+                    {detail.journal_entry.exit_reason_custom || exitReasonLabels[detail.journal_entry.exit_reason]?.[locale] || detail.journal_entry.exit_reason}
+                  </p>}
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs text-slate-400 mb-1.5">{t.journal.slReason}</label>
@@ -927,11 +980,12 @@ export function TradeDrawer({
 
             {/* Sticky Bottom Footer Save Bar */}
             {activeTab === "details" && detail && (
-              <div className="shrink-0 p-3.5 sm:p-4 border-t border-[#1E293B] bg-[#0B101C]/95 backdrop-blur-md pb-[calc(0.875rem+env(safe-area-inset-bottom))]">
+              <div className="shrink-0 flex gap-2 p-3.5 sm:p-4 border-t border-[#1E293B] bg-[#0B101C]/95 backdrop-blur-md pb-[calc(0.875rem+env(safe-area-inset-bottom))]">
+                <Button type="button" variant="outline" disabled={saving} onClick={cancelChanges}>{locale === "fa" ? "لغو تغییرات" : "Cancel changes"}</Button>
                 <Button
                   type="submit"
                   form="trade-journal-form"
-                  disabled={saving}
+                  isLoading={saving}
                   className="w-full h-11 text-sm font-semibold shadow-lg shadow-emerald-500/20"
                 >
                   {saving ? t.journal.saving : t.journal.saveJournal}

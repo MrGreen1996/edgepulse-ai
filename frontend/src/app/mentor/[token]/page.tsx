@@ -6,6 +6,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ActionForm } from "@/components/ui/ActionForm";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { StyledSelect } from "@/components/ui/StyledSelect";
@@ -207,7 +208,7 @@ export default function PublicMentorPortalPage() {
           {data.trades.length > 0 && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               <Card title={t.mentor.addComment} className="overflow-visible">
-                <form onSubmit={handleSubmitComment} className="space-y-3">
+                <ActionForm onSubmit={handleSubmitComment} className="space-y-3">
                   <div>
                     <label className="block text-xs text-slate-400 mb-1.5">{t.mentor.mentorName}</label>
                     <Input
@@ -241,10 +242,10 @@ export default function PublicMentorPortalPage() {
                       className="w-full rounded-xl border border-[#1E293B] bg-[#090D16]/80 p-3 text-sm text-slate-100 focus:border-cyan-500/70 focus:outline-none"
                     />
                   </div>
-                  <Button type="submit" disabled={submitting} className="w-full">
+                  <Button type="submit" isLoading={submitting} className="w-full">
                     {submitting ? "..." : t.mentor.submitComment}
                   </Button>
-                </form>
+                </ActionForm>
               </Card>
 
               <Card title={t.journal.mentorComments}>

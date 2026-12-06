@@ -14,6 +14,7 @@ import { apiClient, TradeSummary } from "@/lib/api";
 import { dictionary, formatEnumLabel } from "@/lib/i18n";
 import { formatDateTime, formatMoney, formatPrice, formatR } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
+import { toast } from "@/stores/toastStore";
 
 export default function JournalPage() {
   const locale = useAppStore((s) => s.locale);
@@ -47,6 +48,8 @@ export default function JournalPage() {
         setRows((prev) => (append ? [...prev, ...res.data] : res.data));
         setHasMore(Boolean(res.meta.has_more));
         setNextCursor((res.meta.next_cursor as string | null) || null);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : (locale === "fa" ? "بارگذاری ژورنال ناموفق بود" : "Unable to load journal"));
       } finally {
         setLoading(false);
       }
@@ -62,7 +65,7 @@ export default function JournalPage() {
     <AppShell>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-xl font-bold text-slate-100">{t.journal.title}</h1>
-        <Button variant="outline" size="sm" onClick={() => void fetchTrades(null, false)}>
+        <Button variant="outline" size="sm" isLoading={loading} aria-label={locale === "fa" ? "بروزرسانی ژورنال" : "Refresh journal"} onClick={async () => { await fetchTrades(null, false); toast.info(locale === "fa" ? "درخواست بروزرسانی انجام شد" : "Refresh finished"); }}>
           <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
         </Button>
       </div>
@@ -216,8 +219,8 @@ export default function JournalPage() {
         <div className="flex justify-center">
           <Button
             variant="outline"
-            disabled={loading}
-            onClick={() => void fetchTrades(nextCursor, true)}
+            isLoading={loading}
+            onClick={() => fetchTrades(nextCursor, true)}
           >
             {locale === "fa" ? "بارگذاری معاملات بیشتر" : "Load More"}
           </Button>

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import uuid
+import json
+import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated
@@ -76,6 +78,7 @@ def _tf_to_seconds(tf: str | None) -> int:
     return TIMEFRAME_SECONDS_MAP.get(tf.strip().upper(), 900)
 
 router = APIRouter(prefix="/ea", tags=["MetaTrader EA"])
+logger = logging.getLogger(__name__)
 
 
 def get_storage() -> SupabaseStorageClient:
@@ -151,6 +154,27 @@ async def ea_heartbeat(
     ).all()
 
     await db.commit()
+
+    heartbeat_payload = {
+        "account_id": str(account.id),
+        "last_heartbeat_at": now.isoformat(),
+        "is_ea_connected": True,
+        "current_balance": str(account.current_balance),
+        "current_equity": str(account.current_equity),
+        "is_hard_locked": account.is_hard_locked,
+    }
+    # A TTL bounds quiet-account traffic; meaningful transitions publish immediately.
+    heartbeat_key = f"ea:heartbeat:{account.id}"
+    signature = json.dumps([str(account.current_balance), account.is_hard_locked])
+    try:
+        previous = await redis_mgr.client.get(heartbeat_key)
+        last_publish = await redis_mgr.client.get(f"{heartbeat_key}:published")
+        if previous != signature or last_publish is None:
+            await redis_mgr.publish_user_event(str(account.user_id), "ea.heartbeat", heartbeat_payload)
+            await redis_mgr.client.set(heartbeat_key, signature, ex=60)
+            await redis_mgr.client.set(f"{heartbeat_key}:published", "1", ex=15)
+    except Exception as exc:
+        logger.warning("Heartbeat stream temporarily unavailable for %s: %s", account.id, exc)
 
     return api_success(
         data={
@@ -863,6 +887,9 @@ async def ea_history_import(
     db: AsyncSession = Depends(get_db),
     redis_mgr: RedisManager = Depends(get_redis),
 ):
+    # Serialize imports per account so overlapping concurrent batches cannot race
+    # the unique (account_id, broker_ticket) constraint. No journal row is replaced.
+    await db.execute(select(TradingAccount.id).where(TradingAccount.id == account.id).with_for_update())
     tickets = [t.broker_ticket for t in body.trades]
     existing_rows = (
         await db.execute(
@@ -974,6 +1001,7 @@ async def ea_history_import(
             db.add(trade)
             await db.flush()
             db.add(TradeJournalEntry(trade_id=trade.id))
+            existing_by_ticket[item.broker_ticket] = trade
             imported_count += 1
 
         if trade.data_source == "MT_HISTORY_ENRICHED":
@@ -1078,6 +1106,7 @@ async def ea_ack_command(
     body: EaCommandAckRequest,
     account: TradingAccount = Depends(get_current_ea_account),
     db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     cmd = await db.get(EaCommandQueue, command_id)
     if cmd is None or cmd.account_id != account.id:
@@ -1093,6 +1122,7 @@ async def ea_ack_command(
         merged["ack_result"] = body.result
         cmd.payload = merged
     await db.commit()
+    await redis_mgr.publish_user_event(str(account.user_id), "ea.command_updated", {"account_id": str(account.id), "command_id": str(cmd.id), "status": cmd.status})
     return api_success(data={"command_id": str(cmd.id), "status": cmd.status})
 
 

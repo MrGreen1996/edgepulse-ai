@@ -229,15 +229,19 @@ class NotificationDispatcher:
         prefs = (await db.execute(stmt)).scalar_one_or_none()
         channels = prefs.trade_qna_channels if prefs else ["TELEGRAM", "WEB"]
 
+        # Persist durable trade state before publishing invalidation frames.
+        await db.commit()
+
         throttled = False
         if event_type in ("trade.opened", "trade.closed"):
             throttled = await self.should_throttle_scalper(
                 user_id, prefs, event_type=event_type
             )
 
+        # Realtime state synchronization must not depend on notification preferences.
         delivered_channels: list[str] = []
+        await self.redis_mgr.publish_user_event(str(user_id), event_type, payload)
         if "WEB" in channels:
-            await self.redis_mgr.publish_user_event(str(user_id), event_type, payload)
             delivered_channels.append("WEB")
 
         if "TELEGRAM" in channels:
@@ -286,9 +290,14 @@ class NotificationDispatcher:
         prefs = (await db.execute(stmt)).scalar_one_or_none()
         channels = prefs.risk_alerts_channels if prefs else ["TELEGRAM", "WEB", "MT_PANEL"]
 
+        # Commit the lock and inbox row before invalidating any remote cache.
+        # The existing dispatcher owns inbox commits; unlocked events have no inbox row.
+        notif_id = await self._persist_inbox_notification(db, user_id, event_type, payload)
+        if notif_id is None:
+            await db.commit()
         delivered_channels: list[str] = []
+        await self.redis_mgr.publish_user_event(str(user_id), event_type, payload)
         if "WEB" in channels:
-            await self.redis_mgr.publish_user_event(str(user_id), event_type, payload)
             delivered_channels.append("WEB")
 
         if "TELEGRAM" in channels:
@@ -321,7 +330,6 @@ class NotificationDispatcher:
             )
             delivered_channels.append("FCM_SENT" if push_res.get("sent", 0) > 0 else "FCM_QUEUED")
 
-        notif_id = await self._persist_inbox_notification(db, user_id, event_type, payload)
         if notif_id and "IN_APP" not in delivered_channels:
             delivered_channels.append("IN_APP")
 

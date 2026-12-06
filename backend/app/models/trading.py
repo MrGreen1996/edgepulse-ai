@@ -164,6 +164,8 @@ class TradeJournalEntry(Base):
     htf_aligned: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     sl_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     tp_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    exit_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    exit_reason_custom: Mapped[str | None] = mapped_column(String(280), nullable=True)
     confidence_pct: Mapped[int | None] = mapped_column(Integer, nullable=True)
     emotion_before: Mapped[list[str] | None] = mapped_column(TextArrayType, nullable=True)
     emotion_during: Mapped[list[str] | None] = mapped_column(TextArrayType, nullable=True)

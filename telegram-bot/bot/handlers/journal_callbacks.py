@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import logging
+import html
 from uuid import UUID
 
 from aiogram import F, Router
 from aiogram.enums import ParseMode
-from aiogram.types import CallbackQuery
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message, InlineKeyboardMarkup, InlineKeyboardButton
 
 from bot.services.api_client import BackendApiClient
+from bot.states import JournalStates
 
 logger = logging.getLogger(__name__)
 router = Router(name="journal_callbacks")
@@ -17,6 +20,7 @@ router = Router(name="journal_callbacks")
 async def handle_quick_journal_callback(
     callback: CallbackQuery,
     api_client: BackendApiClient | None = None,
+    state: FSMContext | None = None,
 ) -> None:
     if callback.data is None or callback.from_user is None:
         return
@@ -35,7 +39,22 @@ async def handle_quick_journal_callback(
 
     patch_payload: dict = {}
     label = ""
-    if field_code == "h" and value in ("BULLISH", "BEARISH", "NEUTRAL"):
+    if field_code == "x" and value == "CUSTOM":
+        if state is None or callback.message is None:
+            await callback.answer("لطفاً دوباره تلاش کنید", show_alert=True)
+            return
+        await state.set_state(JournalStates.awaiting_custom_exit_reason)
+        await state.update_data(custom_exit_trade_id=trade_id, custom_exit_chat_id=callback.message.chat.id, custom_exit_message_id=callback.message.message_id)
+        await callback.message.answer(
+            "✍️ دلیل شخصی خروج را بنویسید (۱ تا ۲۸۰ نویسه).\nType your exit reason (1–280 characters).",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="انصراف / Cancel", callback_data="exit-reason:cancel")]]),
+        )
+        await callback.answer()
+        return
+    if field_code == "x" and value == "NOT_FOLLOWING_PLAN":
+        patch_payload["exit_reason"] = value
+        label = "🚫 عدم پایبندی به برنامه"
+    elif field_code == "h" and value in ("BULLISH", "BEARISH", "NEUTRAL"):
         patch_payload["htf_bias"] = value
         label = f"بایاس HTF: {value}"
     elif field_code == "c" and value.isdigit():
@@ -73,6 +92,43 @@ async def handle_quick_journal_callback(
                 )
             except Exception:
                 pass
+
+
+@router.callback_query(F.data == "exit-reason:cancel")
+async def cancel_custom_exit_reason(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.answer("لغو شد / Cancelled")
+    if callback.message:
+        await callback.message.edit_text("ثبت دلیل شخصی لغو شد. / Custom reason cancelled.", reply_markup=None)
+
+
+@router.message(JournalStates.awaiting_custom_exit_reason)
+async def handle_custom_exit_reason(message: Message, state: FSMContext, api_client: BackendApiClient | None = None) -> None:
+    reason = (message.text or "").strip()
+    if reason.casefold() in ("/cancel", "انصراف", "cancel"):
+        await state.clear()
+        await message.answer("لغو شد / Cancelled")
+        return
+    if not reason or len(reason) > 280:
+        await message.answer("دلیل خروج باید بین ۱ تا ۲۸۰ نویسه باشد. / Enter 1–280 characters.")
+        return
+    data = await state.get_data()
+    trade_id = data.get("custom_exit_trade_id")
+    if not trade_id or message.from_user is None:
+        await state.clear()
+        await message.answer("جلسه منقضی شد؛ دوباره از کارت معامله شروع کنید. / Session expired; reopen the trade card.")
+        return
+    try:
+        await (api_client or BackendApiClient()).patch_trade_journal(
+            telegram_id=message.from_user.id, trade_id=trade_id,
+            patch_payload={"exit_reason": "CUSTOM", "exit_reason_custom": reason},
+        )
+    except Exception as exc:
+        logger.warning("Custom exit reason save failed: %s", exc)
+        await message.answer("ذخیره نشد؛ دوباره تلاش کنید یا انصراف بزنید. / Save failed; retry or cancel.")
+        return
+    await state.clear()
+    await message.answer(f"✅ دلیل خروج ذخیره و با وب همگام شد:\n{html.escape(reason)}", parse_mode=ParseMode.HTML)
 
 
 @router.callback_query(F.data.startswith("cooldown:"))

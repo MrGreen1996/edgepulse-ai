@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight, RefreshCw } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
 
@@ -16,6 +16,7 @@ import type { SourceScope } from "@/lib/api";
 import { dictionary, formatEnumLabel } from "@/lib/i18n";
 import { cn, formatDateTime, formatMoney, formatR } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
+import { toast } from "@/stores/toastStore";
 
 const SOURCE_OPTIONS: SourceScope[] = ["WEIGHTED", "LIVE_ONLY", "HISTORY_ONLY", "ALL_UNWEIGHTED"];
 
@@ -49,6 +50,7 @@ export default function CommandCenterPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" size="sm" isLoading={loadingData} onClick={async () => { await refreshDashboard(); toast.info(locale === "fa" ? "درخواست بروزرسانی انجام شد" : "Refresh finished"); }} aria-label={locale === "fa" ? "بروزرسانی داشبورد" : "Refresh dashboard"}><RefreshCw className="h-4 w-4" /></Button>
           <div
             data-tour="source-scope"
             className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-900/90 border border-[#1E293B] p-1"

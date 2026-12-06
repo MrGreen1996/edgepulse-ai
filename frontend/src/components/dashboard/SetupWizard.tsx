@@ -50,8 +50,8 @@ export function SetupWizard() {
             <Button
               variant="outline"
               size="md"
-              disabled={syncing}
-              onClick={() => void handleSyncHistory()}
+              isLoading={syncing}
+              onClick={() => handleSyncHistory()}
             >
               {syncing ? (
                 <Loader2 className="w-4 h-4 animate-spin" />

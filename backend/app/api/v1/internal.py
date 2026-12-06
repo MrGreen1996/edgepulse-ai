@@ -110,6 +110,7 @@ async def register_telegram_contact(
     body: InternalTelegramRegisterRequest,
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     if body.contact_user_id != body.telegram_id:
         raise AppError(
@@ -142,6 +143,7 @@ async def register_telegram_contact(
 
         magic_url, magic_exp = await _create_magic_login_link(db, existing_user, settings)
         await db.commit()
+        await redis_mgr.publish_user_event(str(existing_user.id), "auth.magic_link_created", {"source": "TELEGRAM"})
         domain = settings.APP_DOMAIN.rstrip("/")
         return api_success(
             data={
@@ -256,6 +258,7 @@ async def register_telegram_contact(
 
     magic_url, magic_exp = await _create_magic_login_link(db, user, settings)
     await db.commit()
+    await redis_mgr.publish_user_event(str(user.id), "account.created", {"account_id": str(account.id), "source": "TELEGRAM"})
 
     domain = settings.APP_DOMAIN.rstrip("/")
     return api_success(
@@ -358,6 +361,7 @@ async def get_telegram_user_status(
 async def create_telegram_ghost_trade(
     body: TelegramGhostCreateRequest,
     db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     user = (
         await db.execute(select(User).where(User.telegram_id == body.telegram_id))
@@ -399,6 +403,7 @@ async def create_telegram_ghost_trade(
     db.add(ghost)
     await db.commit()
     await db.refresh(ghost)
+    await redis_mgr.publish_user_event(str(user.id), "ghost.created", {"id": str(ghost.id), "account_id": str(account.id), "source": "TELEGRAM"})
 
     risk_dist = abs(float(ghost.planned_entry) - float(ghost.planned_sl))
     planned_rr = (
@@ -474,6 +479,7 @@ async def telegram_flight_check(
     file: Annotated[UploadFile | None, File()] = None,
     db: AsyncSession = Depends(get_db),
     gemini: GeminiService = Depends(get_gemini_service),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     user = await _get_registered_tg_user(db, telegram_id)
     img_bytes = await file.read() if file is not None else None
@@ -488,6 +494,7 @@ async def telegram_flight_check(
         image_mime_type=file.content_type if file and file.content_type else "image/png",
         channel="TELEGRAM",
     )
+    await redis_mgr.publish_user_event(str(user.id), "ai.flight_check_completed", {"source": "TELEGRAM"})
     return api_success(res)
 
 
@@ -499,6 +506,7 @@ async def telegram_edge_chat(
     body: TelegramEdgeChatRequest,
     db: AsyncSession = Depends(get_db),
     gemini: GeminiService = Depends(get_gemini_service),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     user = await _get_registered_tg_user(db, body.telegram_id)
     res = await gemini.chat_with_your_edge(
@@ -507,6 +515,7 @@ async def telegram_edge_chat(
         question=body.question,
         channel="TELEGRAM",
     )
+    await redis_mgr.publish_user_event(str(user.id), "ai.chat_updated", {"source": "TELEGRAM"})
     return api_success(res)
 
 
@@ -517,6 +526,7 @@ async def telegram_edge_chat(
 async def telegram_daily_checkin(
     body: TelegramCheckInRequest,
     db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     user = await _get_registered_tg_user(db, body.telegram_id)
     data = await upsert_daily_readiness(
@@ -529,6 +539,7 @@ async def telegram_daily_checkin(
         checked_in_via="TELEGRAM",
     )
     await db.commit()
+    await redis_mgr.publish_user_event(str(user.id), "readiness.updated", {**data, "source": "TELEGRAM"})
     return api_success(data)
 
 

@@ -21,6 +21,8 @@ import { SCENARIO_QUESTIONS } from "@/components/onboarding/MandatoryOnboardingM
 import { EChartsBox } from "@/components/quant/EChartsBox";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ActionForm } from "@/components/ui/ActionForm";
+import { cancelledFeedback } from "@/stores/toastStore";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
@@ -46,6 +48,7 @@ type CopilotTab = "chat" | "flightCheck" | "dna" | "debrief";
 export default function CoPilotPage() {
   const user = useAppStore((s) => s.user);
   const locale = useAppStore((s) => s.locale);
+  const lastEventAt = useAppStore((s) => s.lastEventAt);
   const t = dictionary[locale];
 
   const [tab, setTab] = useState<CopilotTab>("chat");
@@ -128,7 +131,7 @@ export default function CoPilotPage() {
   useEffect(() => {
     if (!user) return;
     void loadBaseData();
-  }, [user, loadBaseData]);
+  }, [user, loadBaseData, lastEventAt]);
 
   const handleAskEdge = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -358,18 +361,18 @@ export default function CoPilotPage() {
               ))}
             </div>
 
-            <form onSubmit={handleAskEdge} className="flex flex-col sm:flex-row gap-2">
+            <ActionForm onSubmit={handleAskEdge} className="flex flex-col sm:flex-row gap-2">
               <Input
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
                 placeholder={t.copilot.askPlaceholder}
                 className="flex-1"
               />
-              <Button type="submit" disabled={chatLoading} className="gap-1.5 shrink-0">
+              <Button type="submit" isLoading={chatLoading} className="gap-1.5 shrink-0">
                 {chatLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
                 <span>{chatLoading ? t.copilot.asking : t.copilot.askBtn}</span>
               </Button>
-            </form>
+            </ActionForm>
 
             {chatError && (
               <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
@@ -442,7 +445,7 @@ export default function CoPilotPage() {
       {tab === "flightCheck" && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <Card title={t.copilot.tabs.flightCheck} className="overflow-visible">
-            <form onSubmit={handleFlightCheck} className="space-y-3">
+            <ActionForm onSubmit={handleFlightCheck} className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs text-slate-400 mb-1.5">{t.copilot.symbol}</label>
@@ -534,11 +537,11 @@ export default function CoPilotPage() {
                 </div>
               )}
 
-              <Button type="submit" disabled={fcLoading} className="w-full gap-2">
+              <Button type="submit" isLoading={fcLoading} className="w-full gap-2">
                 {fcLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <PlaneTakeoff className="w-4 h-4" />}
                 <span>{fcLoading ? t.copilot.checking : t.copilot.runFlightCheck}</span>
               </Button>
-            </form>
+            </ActionForm>
           </Card>
 
           <Card title={locale === "fa" ? "ارزیابی چراغ راهنما پیش از ورود" : "Traffic-Light Verdict"}>
@@ -659,7 +662,7 @@ export default function CoPilotPage() {
                 </Badge>
                 {dna?.archetype_label && <Badge tone="amber">{dna.archetype_label}</Badge>}
               </div>
-              <Button type="button" size="sm" variant="outline" disabled={dnaBusy} onClick={() => void handleComputeGap()}>
+              <Button type="button" size="sm" variant="outline" isLoading={dnaBusy} onClick={() => handleComputeGap()}>
                 <Activity className="w-3.5 h-3.5 text-cyan-400" />
                 <span>{t.copilot.runRealityGap}</span>
               </Button>
@@ -702,7 +705,7 @@ export default function CoPilotPage() {
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <Card title={t.copilot.dnaQuizTitle} className="overflow-visible">
-              <form onSubmit={handleSubmitQuiz} className="space-y-4">
+              <ActionForm onSubmit={handleSubmitQuiz} className="space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs text-slate-400 mb-1.5">
@@ -815,10 +818,17 @@ export default function CoPilotPage() {
                   </div>
                 </div>
 
-                <Button type="submit" disabled={dnaBusy} className="w-full">
+                <Button type="button" variant="outline" onClick={async () => {
+                  await loadBaseData();
+                  setQuizStyle("DAY_TRADING"); setQuizRisk("1.0"); setQuizAccountType("personal");
+                  setQuizTone("balanced"); setQuizTimeframes("M15, H1"); setQuizSessions("LONDON, NY");
+                  setScenarioScores({ patience: 4, stop_discipline: 5, revenge_control: 4, plan_adherence: 4 });
+                  cancelledFeedback();
+                }}>{locale === "fa" ? "لغو تغییرات" : "Cancel changes"}</Button>
+                <Button type="submit" isLoading={dnaBusy} className="w-full">
                   {dnaBusy ? "..." : t.copilot.saveQuiz}
                 </Button>
-              </form>
+              </ActionForm>
 
               {quizRes && (
                 <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs space-y-1">
@@ -879,7 +889,7 @@ export default function CoPilotPage() {
       {tab === "debrief" && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <Card title={t.copilot.readinessTitle} className="space-y-4">
-            <form onSubmit={handleSaveReadiness} className="space-y-3">
+            <ActionForm onSubmit={handleSaveReadiness} className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs text-slate-400 mb-1.5">{t.copilot.sleep}</label>
@@ -917,11 +927,11 @@ export default function CoPilotPage() {
                 value={readinessNotes}
                 onChange={(e) => setReadinessNotes(e.target.value)}
               />
-              <Button type="submit" disabled={debriefBusy} className="w-full gap-1.5">
+              <Button type="submit" isLoading={debriefBusy} className="w-full gap-1.5">
                 <CheckCircle2 className="w-4 h-4" />
                 <span>{t.copilot.saveReadiness}</span>
               </Button>
-            </form>
+            </ActionForm>
 
             {readiness && readiness.checked_in && (
               <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3 space-y-1.5 text-xs">
@@ -950,8 +960,8 @@ export default function CoPilotPage() {
               <Button
                 type="button"
                 size="sm"
-                disabled={debriefBusy}
-                onClick={() => void handleGenerateDebrief(1)}
+                isLoading={debriefBusy}
+                onClick={() => handleGenerateDebrief(1)}
               >
                 <ClipboardCheck className="w-3.5 h-3.5" />
                 <span>{t.copilot.generateDailyDebrief}</span>
@@ -960,8 +970,8 @@ export default function CoPilotPage() {
                 type="button"
                 size="sm"
                 variant="secondary"
-                disabled={debriefBusy}
-                onClick={() => void handleGenerateDebrief(7)}
+                isLoading={debriefBusy}
+                onClick={() => handleGenerateDebrief(7)}
               >
                 <ClipboardCheck className="w-3.5 h-3.5" />
                 <span>{t.copilot.generateWeeklyDebrief}</span>

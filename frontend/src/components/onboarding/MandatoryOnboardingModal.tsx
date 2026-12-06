@@ -523,15 +523,15 @@ export function MandatoryOnboardingModal() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
                 <Button
                   variant="outline"
-                  disabled={submitting}
-                  onClick={() => void handleFinish("DECLINED")}
+                  isLoading={submitting}
+                  onClick={() => handleFinish("DECLINED")}
                   className="w-full"
                 >
                   {t.onboarding.skipSync}
                 </Button>
                 <Button
-                  disabled={submitting}
-                  onClick={() => void handleFinish("ACCEPTED")}
+                  isLoading={submitting}
+                  onClick={() => handleFinish("ACCEPTED")}
                   className="w-full"
                 >
                   <CheckCircle2 className="w-4 h-4" />

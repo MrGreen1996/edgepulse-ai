@@ -6,6 +6,8 @@ import { useEffect, useState } from "react";
 import { AppShell } from "@/components/layout/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ActionForm } from "@/components/ui/ActionForm";
+import { cancelledFeedback, toast } from "@/stores/toastStore";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
@@ -39,6 +41,7 @@ export default function SettingsPage() {
 
   const [prefs, setPrefs] = useState<NotificationPrefs | null>(null);
   const [prefsSaved, setPrefsSaved] = useState(false);
+  const [savedPrefs, setSavedPrefs] = useState<NotificationPrefs | null>(null);
 
   const loadAll = async () => {
     const [acctRes, prefRes] = await Promise.all([
@@ -47,6 +50,7 @@ export default function SettingsPage() {
     ]);
     setAccounts(acctRes.data);
     setPrefs(prefRes.data);
+    setSavedPrefs(prefRes.data);
   };
 
   useEffect(() => {
@@ -58,6 +62,7 @@ export default function SettingsPage() {
   const handleCopy = async (txt: string) => {
     await navigator.clipboard.writeText(txt);
     setCopied(true);
+    toast.success(isFa ? "کپی شد" : "Copied to clipboard");
     setTimeout(() => setCopied(false), 2000);
   };
 
@@ -132,6 +137,7 @@ export default function SettingsPage() {
       scalper_throttle_enabled: prefs.scalper_throttle_enabled,
     });
     setPrefs(res.data);
+    setSavedPrefs(res.data);
     setPrefsSaved(true);
   };
 
@@ -186,7 +192,7 @@ export default function SettingsPage() {
             <code className="font-num text-xs text-emerald-300 break-all" dir="ltr">
               {revealedToken}
             </code>
-            <Button size="sm" variant="outline" onClick={() => void handleCopy(revealedToken)}>
+            <Button size="sm" variant="outline" onClick={() => handleCopy(revealedToken)}>
               {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               <span>{copied ? t.settings.copied : t.settings.copy}</span>
             </Button>
@@ -221,13 +227,13 @@ export default function SettingsPage() {
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={syncingId === acc.id}
-                  onClick={() => void handleSyncHistory(acc.id)}
+                  isLoading={syncingId === acc.id}
+                  onClick={() => handleSyncHistory(acc.id)}
                 >
                   <Database className="w-3.5 h-3.5 text-cyan-400" />
                   <span>{t.settings.syncHistoryBtn}</span>
                 </Button>
-                <Button variant="outline" size="sm" onClick={() => void handleRotate(acc.id)}>
+                <Button variant="outline" size="sm" onClick={() => handleRotate(acc.id)}>
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>{t.settings.rotateToken}</span>
                 </Button>
@@ -236,7 +242,7 @@ export default function SettingsPage() {
           ))}
         </div>
 
-        <form
+        <ActionForm
           onSubmit={handleAddAccount}
           className="pt-4 border-t border-[#1E293B] grid grid-cols-1 sm:grid-cols-4 gap-3"
         >
@@ -267,7 +273,7 @@ export default function SettingsPage() {
             <Plus className="w-4 h-4" />
             <span>{t.settings.createAccount}</span>
           </Button>
-        </form>
+        </ActionForm>
       </Card>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -278,7 +284,7 @@ export default function SettingsPage() {
             <h2 className="text-sm font-semibold text-slate-100">{t.settings.passwordTitle}</h2>
           </div>
 
-          <form onSubmit={handleChangePassword} className="space-y-3">
+          <ActionForm onSubmit={handleChangePassword} className="space-y-3">
             <Input
               type="password"
               placeholder={t.settings.currentPassword}
@@ -302,7 +308,7 @@ export default function SettingsPage() {
             <Button type="submit" variant="primary" size="sm">
               {t.settings.updatePassword}
             </Button>
-          </form>
+          </ActionForm>
         </Card>
 
         {/* Notification Hub */}
@@ -358,7 +364,8 @@ export default function SettingsPage() {
               </label>
 
               <div className="flex items-center gap-3">
-                <Button size="sm" onClick={() => void handleSavePrefs()}>
+                <Button type="button" size="sm" variant="outline" onClick={() => { setPrefs(savedPrefs); setPrefsSaved(false); cancelledFeedback(); }}>{isFa ? "لغو تغییرات" : "Cancel changes"}</Button>
+                <Button size="sm" onClick={() => handleSavePrefs()}>
                   {t.settings.savePrefs}
                 </Button>
                 {prefsSaved && <Badge tone="emerald">Saved</Badge>}

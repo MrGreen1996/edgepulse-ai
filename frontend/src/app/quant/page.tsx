@@ -24,6 +24,8 @@ import {
 } from "@/components/quant/QuantChartsPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ActionForm } from "@/components/ui/ActionForm";
+import { toast } from "@/stores/toastStore";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
@@ -118,6 +120,8 @@ export default function QuantLabPage() {
       setPostExitNm(peRes.data);
       setGhostData(ghRes.data);
       setCalendarEvents(calRes.data.items);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : (locale === "fa" ? "بارگذاری تحلیل ناموفق بود" : "Unable to load analytics"));
     } finally {
       setLoading(false);
     }
@@ -149,6 +153,8 @@ export default function QuantLabPage() {
         source_scope: sourceScope,
       });
       setWhatIfResult(res.data);
+    } catch {
+      // apiRequest preserves the error feedback for manual and automatic runs.
     } finally {
       setWiRunning(false);
     }
@@ -695,7 +701,7 @@ export default function QuantLabPage() {
                     />
                   </div>
 
-                  <Button onClick={handleRunWhatIf} disabled={wiRunning} className="w-full">
+                  <Button onClick={handleRunWhatIf} isLoading={wiRunning} className="w-full">
                     {wiRunning ? t.quant.whatIf.running : t.quant.whatIf.runBtn}
                   </Button>
                 </Card>
@@ -769,7 +775,7 @@ export default function QuantLabPage() {
                 {/* Ghost Summary + Log Form */}
                 <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
                   <Card title={t.quant.ghost.logBtn} className="overflow-visible">
-                    <form onSubmit={handleCreateGhost} className="space-y-3">
+                    <ActionForm onSubmit={handleCreateGhost} className="space-y-3">
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <Input
                           value={ghostSym}
@@ -835,10 +841,10 @@ export default function QuantLabPage() {
                           onChange={(e) => setGhostReason(e.target.value)}
                         />
                       </div>
-                      <Button type="submit" disabled={ghostSaving} className="w-full">
+                      <Button type="submit" isLoading={ghostSaving} className="w-full">
                         {ghostSaving ? "..." : t.quant.ghost.logBtn}
                       </Button>
-                    </form>
+                    </ActionForm>
                   </Card>
 
                   <div className="xl:col-span-2 space-y-4">
@@ -1036,7 +1042,7 @@ export default function QuantLabPage() {
                     />
                   </div>
 
-                  <Button onClick={handleSyncCalendar} disabled={calSyncing} className="gap-2">
+                  <Button onClick={handleSyncCalendar} isLoading={calSyncing} className="gap-2">
                     <RefreshCw className={`w-4 h-4 ${calSyncing ? "animate-spin" : ""}`} />
                     <span>{calSyncing ? t.quant.cal.syncing : t.quant.cal.syncBtn}</span>
                   </Button>

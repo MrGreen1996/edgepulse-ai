@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
@@ -16,6 +18,7 @@ from app.models.user import User
 
 logger = logging.getLogger(__name__)
 ws_router = APIRouter(tags=["WebSocket"])
+KEEPALIVE_SECONDS = 25
 
 
 @ws_router.websocket("/ws/v1/stream")
@@ -23,6 +26,8 @@ async def websocket_stream(
     websocket: WebSocket,
     token: str = Query(...),
 ):
+    # A completed handshake lets browsers observe 4001 and refresh expired JWTs.
+    await websocket.accept()
     settings = get_settings()
     try:
         payload = decode_access_token(token, settings)
@@ -37,17 +42,15 @@ async def websocket_stream(
             await websocket.close(code=4003, reason="User inactive or missing")
             return
 
-    await websocket.accept()
-    await websocket.send_json(
-        {
-            "type": "connected",
-            "user_id": str(user_id),
-            "ts": datetime.now(timezone.utc).isoformat(),
-        }
-    )
-
     channel = f"user:{user_id}:events"
     pubsub = redis_manager.client.pubsub()
+    send_lock = asyncio.Lock()
+
+    async def send_frame(event_type: str, data: dict) -> None:
+        timestamp = datetime.now(timezone.utc).isoformat()
+        async with send_lock:
+            await websocket.send_json({"type": event_type, "payload": data, "timestamp": timestamp, "ts": timestamp})
+
     try:
         await pubsub.subscribe(channel)
     except (RedisError, ConnectionError, OSError) as exc:
@@ -59,6 +62,9 @@ async def websocket_stream(
         await websocket.close(code=1012, reason="Event stream temporarily unavailable")
         return
 
+    # Announce readiness only after subscription; callers can now mutate safely.
+    await send_frame("connected", {"user_id": str(user_id)})
+
     async def reader_loop() -> None:
         while True:
             raw = await websocket.receive_text()
@@ -66,13 +72,16 @@ async def websocket_stream(
                 msg = json.loads(raw)
             except json.JSONDecodeError:
                 msg = {"type": raw}
-            if msg.get("type") == "ping":
-                await websocket.send_json(
-                    {
-                        "type": "pong",
-                        "ts": datetime.now(timezone.utc).isoformat(),
-                    }
-                )
+            if isinstance(msg, dict) and msg.get("type") == "ping":
+                await send_frame("pong", {})
+
+    async def keepalive_loop() -> None:
+        while True:
+            await asyncio.sleep(KEEPALIVE_SECONDS)
+            await send_frame("ping", {})
+            if payload.get("exp", 0) <= datetime.now(timezone.utc).timestamp():
+                await websocket.close(code=4001, reason="Access token expired")
+                return
 
     async def pubsub_loop() -> None:
         try:
@@ -80,9 +89,16 @@ async def websocket_stream(
                 message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
                 if message and message.get("data"):
                     data = message["data"]
-                    if isinstance(data, bytes):
-                        data = data.decode("utf-8")
-                    await websocket.send_text(str(data))
+                    try:
+                        frame = json.loads(data)
+                        if not isinstance(frame, dict) or not isinstance(frame.get("type"), str) or not isinstance(frame.get("payload"), dict):
+                            continue
+                        timestamp = frame.get("timestamp") or frame.get("ts") or datetime.now(timezone.utc).isoformat()
+                        frame["timestamp"] = timestamp
+                        async with send_lock:
+                            await websocket.send_json(frame)
+                    except (ValueError, TypeError, UnicodeError):
+                        logger.warning("Skipped malformed user event for %s", user_id)
                 else:
                     await asyncio.sleep(0.05)
         except (RedisError, ConnectionError, OSError) as exc:
@@ -94,9 +110,11 @@ async def websocket_stream(
 
     reader_task = asyncio.create_task(reader_loop())
     pubsub_task = asyncio.create_task(pubsub_loop())
+    keepalive_task = asyncio.create_task(keepalive_loop())
+    tasks = (reader_task, pubsub_task, keepalive_task)
     try:
         done, pending = await asyncio.wait(
-            [reader_task, pubsub_task],
+            tasks,
             return_when=asyncio.FIRST_COMPLETED,
         )
         for task in pending:
@@ -108,9 +126,10 @@ async def websocket_stream(
     except WebSocketDisconnect:
         pass
     finally:
-        for task in (reader_task, pubsub_task):
+        for task in tasks:
             if not task.done():
                 task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         try:
             await pubsub.unsubscribe(channel)
             await pubsub.aclose()

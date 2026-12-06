@@ -113,11 +113,13 @@ export function NotificationInboxDrawer({
                 </div>
               ) : (
                 notifications.map((n) => (
-                  <div
+                  <button
                     key={n.id}
-                    onClick={() => void handleMarkRead(n)}
+                    type="button"
+                    aria-label={`${n.is_read ? "" : (isFa ? "خوانده نشده: " : "Unread: ")}${n.title}`}
+                    onClick={() => handleMarkRead(n)}
                     className={cn(
-                      "rounded-2xl p-3.5 border transition-colors cursor-pointer space-y-2",
+                      "w-full text-start rounded-2xl p-3.5 border transition-colors cursor-pointer space-y-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400",
                       n.is_read
                         ? "bg-slate-900/50 border-[#1E293B] opacity-80"
                         : "bg-cyan-500/10 border-cyan-500/35",
@@ -159,7 +161,7 @@ export function NotificationInboxDrawer({
                     <div className="text-[10px] font-num text-slate-500">
                       {formatDateTime(n.created_at, locale)}
                     </div>
-                  </div>
+                  </button>
                 ))
               )}
             </div>

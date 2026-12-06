@@ -12,6 +12,11 @@
 input string          ServerURL              = "https://journal.samogroup.company/api/v1";
 input string          EA_API_Token           = "";
 input ENUM_TIMEFRAMES HTF_Analysis_Timeframe = PERIOD_H1;
+input ENUM_TIMEFRAMES Trade_Screenshot_Timeframe = PERIOD_CURRENT;
+input bool UseCustomHistoryDateRange = false;
+input datetime HistoryImportStartDate = D'2026.01.01 00:00';
+input datetime HistoryImportEndDate = D'2026.12.31 23:59';
+input int HistoryImportDays = 365;
 input bool            EnableAutoScreenshots  = true;
 input string          ScreenshotTemplateName = "";
 input int             MaxHistoryScreenshots  = 25;
@@ -204,16 +209,17 @@ void SyncOrderLifecycle()
             g_openTrades[idx].openTime      = OrderOpenTime();
             g_openTrades[idx].seenThisCycle = true;
 
-            double atr = iATR(sym, (ENUM_TIMEFRAMES)Period(), 14, 1);
+            ENUM_TIMEFRAMES resolvedTradeTf = EP_ResolveTradeScreenshotTF(Trade_Screenshot_Timeframe);
+            double atr = iATR(sym, resolvedTradeTf, 14, 1);
             double spread = MarketInfo(sym, MODE_SPREAD);
-            string preBars = EP_BuildCandlesJson(sym, (ENUM_TIMEFRAMES)Period(), 100);
+            string preBars = EP_BuildCandlesJson(sym, resolvedTradeTf, 100);
             string payload = StringFormat(
                "{\"broker_ticket\":%I64d,\"symbol\":\"%s\",\"direction\":\"%s\",\"order_type\":\"%s\","
                "\"entry_tf\":\"%s\",\"analysis_tf\":\"%s\",\"open_time\":\"%s\",\"volume_lots\":%.4f,"
                "\"actual_entry_price\":%s,\"initial_sl\":%s,\"initial_tp\":%s,"
                "\"spread_at_entry\":%.2f,\"atr_entry\":%s,\"pre_entry_candles\":%s}",
                ticket, EP_JsonEscape(sym), g_openTrades[idx].direction, g_openTrades[idx].orderType,
-               EP_TimeframeToString((ENUM_TIMEFRAMES)Period()), EP_TimeframeToString(HTF_Analysis_Timeframe),
+               EP_TimeframeToString(resolvedTradeTf), EP_TimeframeToString(HTF_Analysis_Timeframe),
                EP_TimeToIso8601(EP_BrokerTimeToUtc(OrderOpenTime())), OrderLots(),
                DoubleToString(OrderOpenPrice(), digits),
                DoubleToString(OrderStopLoss(), digits),
@@ -224,7 +230,7 @@ void SyncOrderLifecycle()
             EP_SendJsonRequest(ServerURL, "/ea/events/trade-opened", EA_API_Token, payload, resp, true);
             if(EnableAutoScreenshots)
                EP_CaptureAndUploadScreenshots(
-                  ServerURL, EA_API_Token, ticket, sym, (ENUM_TIMEFRAMES)Period(), HTF_Analysis_Timeframe,
+                  ServerURL, EA_API_Token, ticket, sym, resolvedTradeTf, HTF_Analysis_Timeframe,
                   "EA_OPEN", g_openTrades[idx].direction, g_openTrades[idx].openTime, 0,
                   OrderOpenPrice(), 0.0, OrderStopLoss(), OrderTakeProfit(), OrderLots(),
                   0.0, 0.0, 0.0, ScreenshotTemplateName
@@ -283,7 +289,7 @@ void SyncOrderLifecycle()
             g_pendings[idx].tp            = OrderTakeProfit();
             g_pendings[idx].closestPrice  = (g_pendings[idx].direction == "BUY") ? MarketInfo(sym, MODE_ASK) : MarketInfo(sym, MODE_BID);
             g_pendings[idx].closestSpread = MarketInfo(sym, MODE_SPREAD);
-            g_pendings[idx].atrAtPlace    = iATR(sym, (ENUM_TIMEFRAMES)Period(), 14, 1);
+            g_pendings[idx].atrAtPlace    = iATR(sym, EP_ResolveTradeScreenshotTF(Trade_Screenshot_Timeframe), 14, 1);
             g_pendings[idx].placeTime     = OrderOpenTime();
             g_pendings[idx].seenThisCycle = true;
 
@@ -297,7 +303,7 @@ void SyncOrderLifecycle()
                DoubleToString(OrderTakeProfit(), digits),
                OrderLots(), g_pendings[idx].closestSpread,
                DoubleToString(g_pendings[idx].atrAtPlace, digits),
-               EP_TimeframeToString((ENUM_TIMEFRAMES)Period()),
+               EP_TimeframeToString(EP_ResolveTradeScreenshotTF(Trade_Screenshot_Timeframe)),
                EP_TimeToIso8601(TimeGMT())
             );
             string resp = "";
@@ -342,8 +348,9 @@ void SyncOrderLifecycle()
          double maePips = g_openTrades[i].maxAdvDist / pipSize;
          double grossPnl = OrderProfit();
          double netPnl = OrderProfit() + OrderCommission() + OrderSwap();
-         double atrExit = iATR(sym, (ENUM_TIMEFRAMES)Period(), 14, 1);
-         string inBars = EP_BuildCandlesJson(sym, (ENUM_TIMEFRAMES)Period(), 100, g_openTrades[i].openTime);
+         ENUM_TIMEFRAMES resolvedTradeTf = EP_ResolveTradeScreenshotTF(Trade_Screenshot_Timeframe);
+         double atrExit = iATR(sym, resolvedTradeTf, 14, 1);
+         string inBars = EP_BuildCandlesJson(sym, resolvedTradeTf, 100, g_openTrades[i].openTime);
 
          string cPayload = StringFormat(
             "{\"broker_ticket\":%I64d,\"close_time\":\"%s\",\"exit_price\":%s,"
@@ -371,7 +378,7 @@ void SyncOrderLifecycle()
                ? (((g_openTrades[i].direction == "BUY") ? (OrderClosePrice() - g_openTrades[i].entryPrice) : (g_openTrades[i].entryPrice - OrderClosePrice())) / riskDist)
                : 0.0;
             EP_CaptureAndUploadScreenshots(
-               ServerURL, EA_API_Token, ticket, sym, (ENUM_TIMEFRAMES)Period(), HTF_Analysis_Timeframe,
+               ServerURL, EA_API_Token, ticket, sym, resolvedTradeTf, HTF_Analysis_Timeframe,
                "EA_CLOSE", g_openTrades[i].direction, g_openTrades[i].openTime, OrderCloseTime(),
                g_openTrades[i].entryPrice, OrderClosePrice(), OrderStopLoss(), OrderTakeProfit(),
                OrderLots(), netPnl, pnlPct, rrReal, ScreenshotTemplateName
@@ -467,7 +474,7 @@ void ProcessServerCommands(string hbResponse)
          if(EnableAutoScreenshots && ticket > 0)
          {
             EP_CaptureAndUploadScreenshots(
-               ServerURL, EA_API_Token, ticket, sym, tf, HTF_Analysis_Timeframe,
+               ServerURL, EA_API_Token, ticket, sym, EP_ResolveTradeScreenshotTF(Trade_Screenshot_Timeframe), HTF_Analysis_Timeframe,
                "EA_POST_EXIT", "BUY", 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ScreenshotTemplateName
             );
          }
@@ -494,7 +501,7 @@ void ProcessServerCommands(string hbResponse)
          if(ticket > 0)
          {
             EP_CaptureAnnotatedShot(
-               ServerURL, EA_API_Token, ticket, sym, tf,
+               ServerURL, EA_API_Token, ticket, sym, EP_ResolveTradeScreenshotTF(Trade_Screenshot_Timeframe),
                (closeBr > 0 ? "EA_CLOSE_ENTRY_TF" : "EA_OPEN_ENTRY_TF"),
                (closeBr > 0 ? "CLOSE" : "OPEN"),
                dir, openBr, closeBr, entryPx, exitPx, sl, tp, vol, netPnl, pnlPct, rr, ScreenshotTemplateName
@@ -556,17 +563,26 @@ void SendHeartbeat()
 //+------------------------------------------------------------------+
 void ImportEnrichedHistoryBatches(int lookbackDays = 365)
 {
+   int fallbackDays = UseCustomHistoryDateRange ? lookbackDays : HistoryImportDays;
+   datetime rangeStart, rangeEnd;
+   if(!EP_ResolveHistoryDateRange(UseCustomHistoryDateRange, HistoryImportStartDate, HistoryImportEndDate,
+                                fallbackDays, rangeStart, rangeEnd))
+   {
+      g_hud.statusText = "Invalid history date range";
+      EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
+      return;
+   }
    int total = OrdersHistoryTotal();
    int sentTotal = 0;
+   int sentBatches = 0;
    int candidateCount = 0;
-   datetime cutoff = (lookbackDays > 0) ? (TimeCurrent() - (datetime)((long)lookbackDays * 86400)) : 0;
 
    for(int i = 0; i < total; i++)
    {
       if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY)) continue;
       int orderType = OrderType();
       if(orderType != OP_BUY && orderType != OP_SELL) continue;
-      if(cutoff > 0 && OrderCloseTime() < cutoff) continue;
+      if(OrderCloseTime() < rangeStart || OrderCloseTime() > rangeEnd) continue;
       candidateCount++;
    }
 
@@ -580,7 +596,7 @@ void ImportEnrichedHistoryBatches(int lookbackDays = 365)
       if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY)) continue;
       int orderType = OrderType();
       if(orderType != OP_BUY && orderType != OP_SELL) continue;
-      if(cutoff > 0 && OrderCloseTime() < cutoff) continue;
+      if(OrderCloseTime() < rangeStart || OrderCloseTime() > rangeEnd) continue;
       seenCount++;
 
       long   hTicket    = (long)OrderTicket();
@@ -612,14 +628,17 @@ void ImportEnrichedHistoryBatches(int lookbackDays = 365)
          string payload = "{\"trades\":[" + batchItems + "]}";
          string resp = "";
          if(EP_SendJsonRequest(ServerURL, "/ea/history-import", EA_API_Token, payload, resp, true))
+         {
             sentTotal += batchCount;
+            sentBatches++;
+         }
          batchItems = "";
          batchCount = 0;
       }
 
       if(EnableAutoScreenshots && MaxHistoryScreenshots > 0 && seenCount > MathMax(0, candidateCount - MaxHistoryScreenshots))
       {
-         ENUM_TIMEFRAMES shotTf = EP_OptimalHistoryTimeframe(hSym, hOpenTm, hCloseTm);
+         ENUM_TIMEFRAMES shotTf = EP_ResolveTradeScreenshotTF(Trade_Screenshot_Timeframe);
          double hRisk = (hSl > 0.0) ? MathAbs(hEntryPx - hSl) : 0.0;
          double hRr = (hRisk > 0.0)
             ? (((hDir == "BUY") ? (hExitPx - hEntryPx) : (hEntryPx - hExitPx)) / hRisk)
@@ -637,13 +656,14 @@ void ImportEnrichedHistoryBatches(int lookbackDays = 365)
          );
       }
    }
-   g_hud.statusText = StringFormat("Synced %d", sentTotal);
+   Print("Imported ", sentTotal, " trades in range [", TimeToString(rangeStart), " .. ", TimeToString(rangeEnd), "] across ", sentBatches, " batches; pending queue=", EP_CountQueuedItems());
+   g_hud.statusText = StringFormat("Imported %d / %d batches", sentTotal, sentBatches);
    EP_RenderHud(ShowOnChartHUD, HUD_Scale_Pct, g_hud);
 }
 
 void ImportClosedHistoryBatches()
 {
-   ImportEnrichedHistoryBatches(365);
+   ImportEnrichedHistoryBatches(HistoryImportDays);
 }
 
 int OnInit()

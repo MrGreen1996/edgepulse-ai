@@ -16,6 +16,7 @@ from app.models.trading import TradingAccount
 from app.models.user import User
 from app.schemas.stage3 import CooldownLockRequest, RiskPropProfilePutRequest
 from app.services.quant_engine import to_float
+from app.services.connection_status import is_ea_connected
 from app.services.risk_prop_guardian import (
     activate_hard_lock,
     disable_hard_lock,
@@ -84,6 +85,7 @@ async def put_risk_profile(
     body: RiskPropProfilePutRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     await _get_owned_account(db, account_id, current_user.id)
     rp = (
@@ -123,6 +125,7 @@ async def put_risk_profile(
     await evaluate_account_risk_and_tilt(db, account_id, emit_alerts=False)
     await db.commit()
     await db.refresh(rp)
+    await redis_mgr.publish_user_event(str(current_user.id), "risk.profile_updated", {"account_id": str(account_id)})
     return api_success(_serialize_risk_profile(rp))
 
 
@@ -132,8 +135,9 @@ async def get_account_risk_status(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    await _get_owned_account(db, account_id, current_user.id)
+    account = await _get_owned_account(db, account_id, current_user.id)
     snapshot = await evaluate_account_risk_and_tilt(db, account_id, emit_alerts=False)
+    snapshot.update({"last_heartbeat_at": account.last_heartbeat_at, "is_ea_connected": is_ea_connected(account.last_heartbeat_at)})
     await db.commit()
     return api_success(snapshot)
 

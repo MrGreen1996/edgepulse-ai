@@ -25,6 +25,8 @@ import { AppShell } from "@/components/layout/AppShell";
 import { EChartsBox } from "@/components/quant/EChartsBox";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ActionForm } from "@/components/ui/ActionForm";
+import { cancelledFeedback, toast } from "@/stores/toastStore";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
@@ -355,11 +357,11 @@ export default function AdminPanelPage() {
         </div>
 
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" onClick={() => void handleExportCsv("users")}>
+          <Button size="sm" variant="outline" onClick={() => handleExportCsv("users")}>
             <Download className="w-3.5 h-3.5" />
             <span>{t.admin.exportUsers}</span>
           </Button>
-          <Button size="sm" variant="outline" onClick={() => void handleExportCsv("trades")}>
+          <Button size="sm" variant="outline" onClick={() => handleExportCsv("trades")}>
             <Download className="w-3.5 h-3.5" />
             <span>{t.admin.exportTrades}</span>
           </Button>
@@ -591,7 +593,7 @@ export default function AdminPanelPage() {
                     size="sm"
                     variant={u.is_active ? "danger" : "primary"}
                     disabled={u.id === user.id}
-                    onClick={() => void handleToggleBlock(u)}
+                    onClick={() => handleToggleBlock(u)}
                   >
                     {u.is_active ? <Ban className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
                     <span>{u.is_active ? t.admin.blockUser : t.admin.unblockUser}</span>
@@ -600,7 +602,7 @@ export default function AdminPanelPage() {
                     size="sm"
                     variant="ghost"
                     disabled={u.id === user.id}
-                    onClick={() => void handleDeleteUser(u)}
+                    onClick={() => handleDeleteUser(u)}
                     className="text-red-400 hover:bg-red-500/15"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -612,7 +614,7 @@ export default function AdminPanelPage() {
 
           {editModalUser && (
             <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-              <form
+              <ActionForm
                 onSubmit={handleSaveUserEdit}
                 className="w-full max-w-md glass-card rounded-2xl p-5 space-y-4 border border-cyan-500/30"
               >
@@ -658,18 +660,18 @@ export default function AdminPanelPage() {
                   </div>
                 </div>
                 <div className="flex justify-end gap-2">
-                  <Button type="button" variant="ghost" onClick={() => setEditModalUser(null)}>
+                  <Button type="button" variant="ghost" onClick={() => { setEditModalUser(null); cancelledFeedback(); }}>
                     {isFa ? "انصراف" : "Cancel"}
                   </Button>
                   <Button type="submit">{isFa ? "ذخیره تغییرات" : "Save Changes"}</Button>
                 </div>
-              </form>
+              </ActionForm>
             </div>
           )}
 
           {assignModalUser && (
             <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-              <form
+              <ActionForm
                 onSubmit={handleAssignSubscription}
                 className="w-full max-w-md glass-card rounded-2xl p-5 space-y-4 border border-cyan-500/30"
               >
@@ -709,12 +711,12 @@ export default function AdminPanelPage() {
                   </label>
                 </div>
                 <div className="flex justify-end gap-2">
-                  <Button type="button" variant="ghost" onClick={() => setAssignModalUser(null)}>
+                  <Button type="button" variant="ghost" onClick={() => { setAssignModalUser(null); cancelledFeedback(); }}>
                     {isFa ? "انصراف" : "Cancel"}
                   </Button>
                   <Button type="submit">{t.admin.assignPlan}</Button>
                 </div>
-              </form>
+              </ActionForm>
             </div>
           )}
         </div>
@@ -748,7 +750,7 @@ export default function AdminPanelPage() {
 
           {editingPlan && (
             <Card title={`${editingPlan.code}`} className="space-y-3 border-cyan-500/35">
-              <form onSubmit={handleSavePlanEdit} className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+              <ActionForm onSubmit={handleSavePlanEdit} className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
                 <div>
                   <label className="block text-slate-400 mb-1">{isFa ? "نام فارسی" : "Name FA"}</label>
                   <Input
@@ -778,16 +780,16 @@ export default function AdminPanelPage() {
                 </div>
                 <div className="flex items-end gap-2">
                   <Button type="submit">{isFa ? "ذخیره" : "Save"}</Button>
-                  <Button type="button" variant="ghost" onClick={() => setEditingPlan(null)}>
+                  <Button type="button" variant="ghost" onClick={() => { setEditingPlan(null); cancelledFeedback(); }}>
                     {isFa ? "بستن" : "Close"}
                   </Button>
                 </div>
-              </form>
+              </ActionForm>
             </Card>
           )}
 
           <Card title={isFa ? "ایجاد بسته جدید" : "Create New Plan"}>
-            <form onSubmit={handleCreatePlan} className="grid grid-cols-1 sm:grid-cols-6 gap-2.5 text-xs">
+            <ActionForm onSubmit={handleCreatePlan} className="grid grid-cols-1 sm:grid-cols-6 gap-2.5 text-xs">
               <Input
                 placeholder={isFa ? "کد بسته (مثلاً VIP)" : "Code (e.g. VIP)"}
                 value={newPlanCode}
@@ -819,7 +821,7 @@ export default function AdminPanelPage() {
                 <Plus className="w-3.5 h-3.5" />
                 <span>{isFa ? "ساخت بسته" : "Add Plan"}</span>
               </Button>
-            </form>
+            </ActionForm>
           </Card>
         </div>
       )}
@@ -827,7 +829,7 @@ export default function AdminPanelPage() {
       {tab === "broadcasts" && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <Card title={t.admin.sendBroadcast} className="overflow-visible">
-            <form onSubmit={handleSendBroadcast} className="space-y-3 text-xs">
+            <ActionForm onSubmit={handleSendBroadcast} className="space-y-3 text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-slate-400 mb-1.5">{isFa ? "مخاطبان" : "Audience"}</label>
@@ -937,11 +939,11 @@ export default function AdminPanelPage() {
                 ))}
               </div>
 
-              <Button type="submit" disabled={bcSending} className="w-full">
+              <Button type="submit" isLoading={bcSending} className="w-full">
                 <Send className="w-3.5 h-3.5" />
                 <span>{bcSending ? (isFa ? "در حال ارسال..." : "Sending...") : t.admin.sendBroadcast}</span>
               </Button>
-            </form>
+            </ActionForm>
           </Card>
 
           <Card title={isFa ? "تاریخچه پیام‌های ارسال‌شده" : "Sent Broadcasts"} className="space-y-3">

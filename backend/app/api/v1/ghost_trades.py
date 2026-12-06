@@ -9,7 +9,8 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_db
+from app.api.deps import get_current_user, get_db, get_redis
+from app.core.redis import RedisManager
 from app.core.responses import AppError, api_success
 from app.models.analytics import Playbook
 from app.models.trading import GhostTrade, TradingAccount
@@ -123,6 +124,7 @@ async def create_ghost_trade(
     body: GhostTradeCreateRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     acc = await _resolve_user_account(db, current_user.id, body.account_id)
     if body.setup_id is not None:
@@ -150,6 +152,7 @@ async def create_ghost_trade(
     db.add(ghost)
     await db.commit()
     await db.refresh(ghost)
+    await redis_mgr.publish_user_event(str(current_user.id), "ghost.created", _serialize_ghost(ghost))
     return api_success(data=_serialize_ghost(ghost), status_code=status.HTTP_201_CREATED)
 
 
@@ -200,6 +203,7 @@ async def update_ghost_trade(
     body: GhostTradeUpdateRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     ghost = await db.get(GhostTrade, ghost_id)
     if ghost is None or ghost.user_id != current_user.id:
@@ -232,6 +236,7 @@ async def update_ghost_trade(
 
     await db.commit()
     await db.refresh(ghost)
+    await redis_mgr.publish_user_event(str(current_user.id), "ghost.updated", _serialize_ghost(ghost))
     return api_success(_serialize_ghost(ghost))
 
 
@@ -241,6 +246,7 @@ async def resolve_ghost_trade(
     body: GhostTradeResolveRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     ghost = await db.get(GhostTrade, ghost_id)
     if ghost is None or ghost.user_id != current_user.id:
@@ -261,6 +267,7 @@ async def resolve_ghost_trade(
     )
     await db.commit()
     await db.refresh(ghost)
+    await redis_mgr.publish_user_event(str(current_user.id), "ghost.resolved", _serialize_ghost(ghost))
     return api_success(_serialize_ghost(ghost))
 
 
@@ -269,6 +276,7 @@ async def delete_ghost_trade(
     ghost_id: UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     ghost = await db.get(GhostTrade, ghost_id)
     if ghost is None or ghost.user_id != current_user.id:
@@ -279,4 +287,5 @@ async def delete_ghost_trade(
         )
     await db.delete(ghost)
     await db.commit()
+    await redis_mgr.publish_user_event(str(current_user.id), "ghost.deleted", {"id": str(ghost_id)})
     return api_success({"id": str(ghost_id), "deleted": True})

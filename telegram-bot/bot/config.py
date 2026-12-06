@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import hmac
 from functools import lru_cache
@@ -29,6 +31,7 @@ class BotSettings(BaseSettings):
 
     APP_DOMAIN: str = "https://journal.samogroup.company"
     BACKEND_PORT: int = 8020
+    API_BASE_URL: str = ""
     REDIS_URL: str = "redis://127.0.0.1:6379/0"
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_BOT_USERNAME: str = "Edge_Pulse_AI_bot"
@@ -40,6 +43,9 @@ class BotSettings(BaseSettings):
 
     @property
     def internal_api_base_url(self) -> str:
+        base = self.API_BASE_URL.strip().rstrip("/")
+        if base:
+            return base if base.endswith("/api/v1") else f"{base}/api/v1"
         return f"http://127.0.0.1:{self.BACKEND_PORT}/api/v1"
 
     @property

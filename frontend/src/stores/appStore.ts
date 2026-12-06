@@ -16,6 +16,7 @@ import {
   UserSummary,
 } from "@/lib/api";
 import type { Locale } from "@/lib/i18n";
+import { toast } from "@/stores/toastStore";
 
 export type WsStatus = "connecting" | "connected" | "reconnecting" | "disconnected";
 
@@ -35,6 +36,8 @@ interface AppState {
   tourForceOpen: boolean;
   loadingData: boolean;
   lastEventAt: number;
+  realtimeVersion: number;
+  lastRealtimeEvent: { type: string; payload: Record<string, unknown>; receivedAt: number } | null;
   setLocale: (locale: Locale) => void;
   setWsStatus: (status: WsStatus) => void;
   setSession: (access: string, refresh: string, user: UserSummary) => void;
@@ -50,6 +53,7 @@ interface AppState {
 }
 
 let realtimeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let dashboardRequestVersion = 0;
 
 export const useAppStore = create<AppState>((set, get) => ({
   locale: "fa",
@@ -67,6 +71,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   tourForceOpen: false,
   loadingData: false,
   lastEventAt: 0,
+  realtimeVersion: 0,
+  lastRealtimeEvent: null,
 
   setLocale: (locale) => {
     if (typeof window !== "undefined") {
@@ -133,6 +139,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   refreshDashboard: async () => {
     const { selectedAccountId, sourceScope, user } = get();
     if (!user) return;
+    const requestVersion = ++dashboardRequestVersion;
     set({ loadingData: true });
     try {
       const [acctResp, sumResp, tradesResp, subResp] = await Promise.all([
@@ -144,6 +151,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         }),
         apiClient.getMySubscription().catch(() => null),
       ]);
+      if (requestVersion !== dashboardRequestVersion || get().user?.id !== user.id) return;
       set({
         accounts: acctResp.data,
         summary: sumResp.data,
@@ -152,7 +160,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         loadingData: false,
       });
     } catch {
-      set({ loadingData: false });
+      if (requestVersion === dashboardRequestVersion) set({ loadingData: false });
     }
   },
 
@@ -171,6 +179,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   logout: async () => {
+    dashboardRequestVersion++;
+    if (realtimeDebounceTimer) clearTimeout(realtimeDebounceTimer);
+    realtimeDebounceTimer = null;
     try {
       await apiClient.logout();
     } catch {
@@ -186,11 +197,35 @@ export const useAppStore = create<AppState>((set, get) => ({
       notifications: [],
       unreadNotifications: 0,
       wsStatus: "disconnected",
+      realtimeVersion: 0,
+      lastRealtimeEvent: null,
     });
   },
 
-  handleRealtimeEvent: (eventType, _payload) => {
-    set({ lastEventAt: Date.now() });
+  handleRealtimeEvent: (eventType, payload) => {
+    const receivedAt = Date.now();
+    set((state) => ({
+      realtimeVersion: state.realtimeVersion + 1,
+      lastRealtimeEvent: { type: eventType, payload, receivedAt },
+      ...(eventType !== "ea.heartbeat" ? { lastEventAt: Math.max(receivedAt, state.lastEventAt + 1) } : {}),
+    }));
+    if (eventType === "ea.heartbeat") {
+      set((state) => ({ accounts: state.accounts.map((account) => account.id === payload.account_id ? {
+        ...account,
+        last_heartbeat_at: typeof payload.last_heartbeat_at === "string" ? payload.last_heartbeat_at : account.last_heartbeat_at,
+        current_balance: String(payload.current_balance ?? account.current_balance),
+        current_equity: String(payload.current_equity ?? account.current_equity),
+        is_hard_locked: Boolean(payload.is_hard_locked),
+        is_ea_connected: true,
+      } : account) }));
+    }
+    if (eventType === "journal.updated" && payload.completed_via === "TELEGRAM") {
+      toast.info(get().locale === "fa" ? "ژورنال از تلگرام بروزرسانی شد" : "Journal updated from Telegram");
+    } else if (eventType === "trade.opened") {
+      toast.info(get().locale === "fa" ? "معامله جدید از متاتریدر ثبت شد" : "New trade received from MetaTrader");
+    } else if (eventType === "history.imported") {
+      toast.info(get().locale === "fa" ? "تاریخچه متاتریدر همگام شد" : "MetaTrader history synchronized");
+    }
     if (eventType === "account.blocked") {
       void get().logout();
       return;
@@ -200,12 +235,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       void get().refreshInbox();
       return;
     }
-    if (realtimeDebounceTimer) {
-      clearTimeout(realtimeDebounceTimer);
-    }
+    if (realtimeDebounceTimer) return;
     realtimeDebounceTimer = setTimeout(() => {
       realtimeDebounceTimer = null;
       void get().refreshDashboard();
-    }, 600);
+    }, 150);
   },
 }));

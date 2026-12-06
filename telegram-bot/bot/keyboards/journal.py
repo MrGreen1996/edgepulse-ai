@@ -10,6 +10,10 @@ def quick_journal_keyboard(trade_id: str | UUID) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
+                InlineKeyboardButton(text="🚫 عدم پایبندی به برنامه", callback_data=f"jr:{trade_hex}:x:NOT_FOLLOWING_PLAN"),
+                InlineKeyboardButton(text="✍️ دلیل شخصی", callback_data=f"jr:{trade_hex}:x:CUSTOM"),
+            ],
+            [
                 InlineKeyboardButton(
                     text="📈 صعودی",
                     callback_data=f"jr:{trade_hex}:h:BULLISH",

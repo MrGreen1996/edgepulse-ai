@@ -16,6 +16,8 @@ import { useCallback, useEffect, useState } from "react";
 import { AppShell } from "@/components/layout/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ActionForm } from "@/components/ui/ActionForm";
+import { toast } from "@/stores/toastStore";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { StyledSelect } from "@/components/ui/StyledSelect";
@@ -32,6 +34,7 @@ import { useAppStore } from "@/stores/appStore";
 
 export default function ArenaPage() {
   const user = useAppStore((s) => s.user);
+  const realtimeAt = useAppStore((s) => s.lastEventAt);
   const locale = useAppStore((s) => s.locale);
   const t = dictionary[locale];
 
@@ -78,7 +81,7 @@ export default function ArenaPage() {
   useEffect(() => {
     if (!user) return;
     void loadArena();
-  }, [user, loadArena]);
+  }, [user, loadArena, realtimeAt]);
 
   useEffect(() => {
     return () => {
@@ -115,6 +118,7 @@ export default function ArenaPage() {
     a.download = `edgepulse-verified-card.${fmt}`;
     a.click();
     URL.revokeObjectURL(url);
+    toast.success(locale === "fa" ? "کارت تأییدشده دریافت شد" : "Verified card downloaded");
   };
 
   const xpProgress = overview
@@ -316,7 +320,7 @@ export default function ArenaPage() {
           {/* Mentor Portal Links & Verified Card */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <Card title={t.arena.mentorPortal} className="space-y-4 overflow-visible">
-              <form onSubmit={handleCreateShare} className="space-y-3">
+              <ActionForm onSubmit={handleCreateShare} className="space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs text-slate-400 mb-1.5">
@@ -358,11 +362,11 @@ export default function ArenaPage() {
                   <span>{t.arena.hideBalance}</span>
                 </label>
 
-                <Button type="submit" disabled={creatingShare} className="gap-1.5">
+                <Button type="submit" isLoading={creatingShare} className="gap-1.5">
                   <Share2 className="w-3.5 h-3.5" />
                   <span>{creatingShare ? "..." : t.arena.createLink}</span>
                 </Button>
-              </form>
+              </ActionForm>
 
               {createdShare && (
                 <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 space-y-2 text-xs">
@@ -377,9 +381,10 @@ export default function ArenaPage() {
                       type="button"
                       size="sm"
                       variant="outline"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(createdShare.public_url);
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(createdShare.public_url);
                         setCopiedUrl(true);
+                        toast.success(locale === "fa" ? "پیوند کپی شد" : "Link copied");
                         setTimeout(() => setCopiedUrl(false), 2000);
                       }}
                     >
@@ -415,7 +420,7 @@ export default function ArenaPage() {
                         </div>
                       )}
                     </div>
-                    <Button type="button" size="sm" variant="danger" onClick={() => void handleRevoke(s.id)}>
+                    <Button type="button" size="sm" variant="danger" onClick={() => handleRevoke(s.id)}>
                       <Trash2 className="w-3.5 h-3.5" />
                       <span>{t.arena.revoke}</span>
                     </Button>
@@ -428,11 +433,11 @@ export default function ArenaPage() {
               title={t.arena.verifiedCard}
               action={
                 <div className="flex items-center gap-2">
-                  <Button type="button" size="sm" variant="outline" onClick={() => void handleDownloadCard("svg")}>
+                  <Button type="button" size="sm" variant="outline" onClick={() => handleDownloadCard("svg")}>
                     <Download className="w-3.5 h-3.5" />
                     <span>{t.arena.downloadSvg}</span>
                   </Button>
-                  <Button type="button" size="sm" variant="outline" onClick={() => void handleDownloadCard("png")}>
+                  <Button type="button" size="sm" variant="outline" onClick={() => handleDownloadCard("png")}>
                     <Download className="w-3.5 h-3.5" />
                     <span>{t.arena.downloadPng}</span>
                   </Button>

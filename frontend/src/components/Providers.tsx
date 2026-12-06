@@ -5,6 +5,7 @@ import { useEffect } from "react";
 
 import { wsClient } from "@/lib/ws";
 import { useAppStore } from "@/stores/appStore";
+import { ToastContainer } from "@/components/ui/ToastContainer";
 
 export function Providers({ children }: { children: React.ReactNode }) {
   const hydrateAuth = useAppStore((s) => s.hydrateAuth);
@@ -29,7 +30,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
     return () => {
       wsClient.stop();
     };
-  }, [user]);
+  }, [user?.id]);
 
-  return <MotionConfig reducedMotion="user">{children}</MotionConfig>;
+  return <MotionConfig reducedMotion="user">{children}<ToastContainer /></MotionConfig>;
 }

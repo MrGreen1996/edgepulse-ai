@@ -17,6 +17,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import { TraderHud } from "@/components/dashboard/TraderHud";
+import { TradeDrawer } from "@/components/journal/TradeDrawer";
 import { NotificationInboxDrawer } from "@/components/notifications/NotificationInboxDrawer";
 import { MandatoryOnboardingModal } from "@/components/onboarding/MandatoryOnboardingModal";
 import { Badge } from "@/components/ui/badge";
@@ -50,6 +51,7 @@ export default function MiniAppPage() {
   const refreshDashboard = useAppStore((s) => s.refreshDashboard);
   const refreshInbox = useAppStore((s) => s.refreshInbox);
   const wsStatus = useAppStore((s) => s.wsStatus);
+  const lastEventAt = useAppStore((s) => s.lastEventAt);
 
   const t = dictionary[locale];
   const isFa = locale === "fa";
@@ -59,6 +61,14 @@ export default function MiniAppPage() {
   const [authState, setAuthState] = useState<"loading" | "ready" | "error">("loading");
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [taggingId, setTaggingId] = useState<string | null>(null);
+  const [selectedTradeId, setSelectedTradeId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    void apiClient.getTodayReadiness().then(({ data }) => { if (!cancelled) setReadiness(data); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [user?.id, lastEventAt]);
 
   // Readiness Check-In
   const [readiness, setReadiness] = useState<DailyReadinessSnapshot | null>(null);
@@ -205,6 +215,7 @@ export default function MiniAppPage() {
   return (
     <div className="relative min-h-screen bg-[#070B14] text-slate-100 p-3 pb-24 space-y-4 max-w-lg mx-auto">
       <AmbientBackdrop />
+      <TradeDrawer tradeId={selectedTradeId} onClose={() => setSelectedTradeId(null)} onSaved={() => { void refreshDashboard(); }} />
 
       <header className="relative z-10 flex items-center justify-between gap-2">
         <div className="min-w-0">
@@ -315,8 +326,8 @@ export default function MiniAppPage() {
               <Button
                 size="sm"
                 className="w-full"
-                disabled={savingReadiness}
-                onClick={() => void handleSaveReadiness()}
+                isLoading={savingReadiness}
+                onClick={() => handleSaveReadiness()}
               >
                 {t.copilot.saveReadiness}
               </Button>
@@ -349,35 +360,36 @@ export default function MiniAppPage() {
                   </div>
 
                   <div className="flex flex-wrap gap-1.5">
+                    <Button type="button" variant="secondary" size="sm" onClick={() => setSelectedTradeId(tr.id)}>{isFa ? "ژورنال و دلیل خروج" : "Journal & exit reason"}</Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={taggingId === tr.id}
-                      onClick={() => void handleQuickTag(tr.id, { htf_bias: "BULLISH" })}
+                      isLoading={taggingId === tr.id}
+                      onClick={() => handleQuickTag(tr.id, { htf_bias: "BULLISH" })}
                     >
                       {isFa ? "روند صعودی" : "Bullish Bias"}
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={taggingId === tr.id}
-                      onClick={() => void handleQuickTag(tr.id, { htf_bias: "BEARISH" })}
+                      isLoading={taggingId === tr.id}
+                      onClick={() => handleQuickTag(tr.id, { htf_bias: "BEARISH" })}
                     >
                       {isFa ? "روند نزولی" : "Bearish Bias"}
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={taggingId === tr.id}
-                      onClick={() => void handleQuickTag(tr.id, { emotion_before: ["CALM"] })}
+                      isLoading={taggingId === tr.id}
+                      onClick={() => handleQuickTag(tr.id, { emotion_before: ["CALM"] })}
                     >
                       {formatEnumLabel(locale, "emotion", "CALM")}
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={taggingId === tr.id}
-                      onClick={() => void handleQuickTag(tr.id, { emotion_before: ["FOMO"] })}
+                      isLoading={taggingId === tr.id}
+                      onClick={() => handleQuickTag(tr.id, { emotion_before: ["FOMO"] })}
                     >
                       {formatEnumLabel(locale, "emotion", "FOMO")}
                     </Button>
@@ -428,8 +440,8 @@ export default function MiniAppPage() {
             />
             <Button
               className="w-full"
-              disabled={fcRunning}
-              onClick={() => void handleRunFlightCheck()}
+              isLoading={fcRunning}
+              onClick={() => handleRunFlightCheck()}
             >
               <ShieldCheck className="w-4 h-4" />
               <span>{fcRunning ? t.copilot.checking : t.copilot.runFlightCheck}</span>
@@ -470,8 +482,9 @@ export default function MiniAppPage() {
             />
             <Button
               className="w-full"
-              disabled={asking || !question.trim()}
-              onClick={() => void handleAskCoach()}
+              isLoading={asking}
+              disabled={!question.trim()}
+              onClick={() => handleAskCoach()}
             >
               <Send className="w-4 h-4" />
               <span>{asking ? t.copilot.asking : t.copilot.askBtn}</span>

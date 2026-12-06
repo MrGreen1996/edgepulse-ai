@@ -15,6 +15,8 @@ import { TradeDrawer } from "@/components/journal/TradeDrawer";
 import { AppShell } from "@/components/layout/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ActionForm } from "@/components/ui/ActionForm";
+import { cancelledFeedback, toast } from "@/stores/toastStore";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { apiClient, PlaybookChecklistItem, PlaybookItem } from "@/lib/api";
@@ -119,6 +121,18 @@ export default function PlaybookPage() {
     await loadPlaybooks();
   };
 
+  const cancelCreate = () => {
+    setName(""); setCategory("ICT / SMC"); setDescription("");
+    setEntryRulesText(""); setExitRulesText("");
+    setSessionsText("LONDON, OVERLAP"); setSymbolsText("EURUSD, XAUUSD");
+    setChecklist([
+      { id: "item_1", label: "HTF Structure Aligned", weight: 2 },
+      { id: "item_2", label: "Liquidity Sweep Confirmed", weight: 2 },
+      { id: "item_3", label: "Stop Loss Beyond Structural High/Low", weight: 1 },
+    ]);
+    setCreatingOpen(false); cancelledFeedback();
+  };
+
   return (
     <AppShell>
       <div className="space-y-6">
@@ -130,7 +144,7 @@ export default function PlaybookPage() {
             </h1>
             <p className="text-xs text-slate-400 mt-1">{t.playbook.subtitle}</p>
           </div>
-          <Button onClick={() => setCreatingOpen((v) => !v)} className="gap-2">
+          <Button onClick={() => { if (creatingOpen) cancelCreate(); else setCreatingOpen(true); }} className="gap-2">
             <Plus className="w-4 h-4" />
             <span>{t.playbook.newBtn}</span>
           </Button>
@@ -138,7 +152,7 @@ export default function PlaybookPage() {
 
         {creatingOpen && (
           <Card title={t.playbook.createTitle}>
-            <form onSubmit={handleCreate} className="space-y-4">
+            <ActionForm onSubmit={handleCreate} className="space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">{t.playbook.nameLabel}</label>
@@ -250,10 +264,11 @@ export default function PlaybookPage() {
                 </div>
               </div>
 
-              <Button type="submit" disabled={saving}>
+              <Button type="button" variant="outline" onClick={cancelCreate}>{locale === "fa" ? "انصراف" : "Cancel"}</Button>
+              <Button type="submit" isLoading={saving}>
                 {saving ? "..." : t.playbook.savePlaybook}
               </Button>
-            </form>
+            </ActionForm>
           </Card>
         )}
 

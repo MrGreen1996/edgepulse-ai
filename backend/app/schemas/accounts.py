@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal
@@ -29,6 +31,7 @@ class TradingAccountOut(BaseModel):
     current_balance: Decimal
     current_equity: Decimal
     last_heartbeat_at: datetime | None
+    is_ea_connected: bool = False
     is_hard_locked: bool
     hard_lock_until: datetime | None
     hard_lock_reason: str | None

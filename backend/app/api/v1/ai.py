@@ -330,6 +330,7 @@ async def post_daily_readiness(
     body: DailyReadinessRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     data = await upsert_daily_readiness(
         db=db,
@@ -341,6 +342,7 @@ async def post_daily_readiness(
         checked_in_via=body.checked_in_via,
     )
     await db.commit()
+    await redis_mgr.publish_user_event(str(current_user.id), "readiness.updated", {**data, "source": body.checked_in_via})
     return api_success(data)
 
 

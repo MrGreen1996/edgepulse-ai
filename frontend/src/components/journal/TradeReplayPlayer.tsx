@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { apiClient, TradeReplayResponse } from "@/lib/api";
 import { formatMoney, formatPrice, formatR } from "@/lib/utils";
 import { useAppStore } from "@/stores/appStore";
+import { replayContextRange, replayEntryIndex } from "@/lib/replayViewport";
 
 type LwcModule = typeof import("lightweight-charts");
 type UTCTimestamp = import("lightweight-charts").UTCTimestamp;
@@ -36,6 +37,7 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi | null>(null);
   const markersPluginRef = useRef<ISeriesMarkersPluginApi | null>(null);
+  const resetViewportRef = useRef(true);
 
   useEffect(() => {
     let cancelled = false;
@@ -47,7 +49,9 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
       .then((res) => {
         if (cancelled) return;
         setReplay(res.data);
-        setStepIndex(res.data.candles.length > 0 ? Math.min(res.data.candles.length - 1, 20) : 0);
+        const entry = res.data.markers.find((marker) => marker.type === "ENTRY");
+        setStepIndex(replayEntryIndex(res.data.candles, entry?.time_unix ?? null));
+        resetViewportRef.current = true;
       })
       .catch((err) => {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load replay");
@@ -176,7 +180,8 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
         close: c.close,
       }));
       series.setData(initialSlice);
-      chart.timeScale().fitContent();
+      chart.timeScale().setVisibleLogicalRange(replayContextRange(stepIndex, candles.length - 1, (containerRef.current.clientWidth || 600) / 8));
+      resetViewportRef.current = false;
 
       observer = new ResizeObserver((entries) => {
         if (disposed || !chartRef.current) return;
@@ -218,6 +223,10 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
     );
 
     if (markersPluginRef.current) {
+      if (resetViewportRef.current && chartRef.current) {
+        chartRef.current.timeScale().setVisibleLogicalRange(replayContextRange(clampedIdx, candles.length - 1, (containerRef.current?.clientWidth || 600) / 8));
+        resetViewportRef.current = false;
+      }
       const snapToCandleTime = (markerUnix: number): number | null => {
         if (visibleCandles.length === 0 || markerUnix > maxTime) return null;
         let snapped = visibleCandles[0].time_unix;
@@ -373,7 +382,11 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
               variant="secondary"
               onClick={() => {
                 setPlaying(false);
-                setStepIndex(0);
+                resetViewportRef.current = true;
+                const entry = replay.markers.find((marker) => marker.type === "ENTRY");
+                const entryIndex = replayEntryIndex(candles, entry?.time_unix ?? null);
+                setStepIndex(entryIndex);
+                chartRef.current?.timeScale().setVisibleLogicalRange(replayContextRange(entryIndex, candles.length - 1, (containerRef.current?.clientWidth || 600) / 8));
               }}
               aria-label="Reset replay"
             >
@@ -395,7 +408,10 @@ export function TradeReplayPlayer({ tradeId }: { tradeId: string }) {
               type="button"
               size="sm"
               onClick={() => {
-                if (stepIndex >= candles.length - 1) setStepIndex(0);
+                if (stepIndex >= candles.length - 1) {
+                  resetViewportRef.current = true;
+                  setStepIndex(replayEntryIndex(candles, replay.markers.find((marker) => marker.type === "ENTRY")?.time_unix ?? null));
+                }
                 setPlaying((p) => !p);
               }}
               className="gap-1.5"

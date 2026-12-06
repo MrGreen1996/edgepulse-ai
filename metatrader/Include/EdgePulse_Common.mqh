@@ -114,13 +114,42 @@ string EP_TimeToIso8601(datetime utcTime)
 //+------------------------------------------------------------------+
 string EP_JsonEscape(string src)
 {
-   string out = src;
-   StringReplace(out, "\\", "\\\\");
-   StringReplace(out, "\"", "\\\"");
-   StringReplace(out, "\r", "\\r");
-   StringReplace(out, "\n", "\\n");
-   StringReplace(out, "\t", "\\t");
+   string out = "";
+   for(int i = 0; i < StringLen(src); i++)
+   {
+      ushort ch = StringGetCharacter(src, i);
+      if(ch == '"') out += "\\\"";
+      else if(ch == '\\') out += "\\\\";
+      else if(ch < 32) out += StringFormat("\\u%04x", (uint)ch);
+      else out += StringSubstr(src, i, 1);
+   }
    return out;
+}
+
+bool EP_ResolveHistoryDateRange(bool useCustom, datetime configuredStart, datetime configuredEnd,
+                                int historyDays, datetime &rangeStart, datetime &rangeEnd)
+{
+   if(useCustom)
+   {
+      rangeStart = configuredStart;
+      rangeEnd = configuredEnd;
+      if(rangeStart < 0 || rangeStart >= rangeEnd)
+      {
+         Print("EdgePulse: Invalid history date range. HistoryImportStartDate must precede HistoryImportEndDate.");
+         return false;
+      }
+   }
+   else
+   {
+      rangeEnd = TimeCurrent();
+      rangeStart = (datetime)MathMax(0, (long)rangeEnd - (long)MathMax(1, historyDays) * 86400);
+   }
+   return true;
+}
+
+ENUM_TIMEFRAMES EP_ResolveTradeScreenshotTF(ENUM_TIMEFRAMES configuredTf)
+{
+   return (configuredTf == PERIOD_CURRENT) ? (ENUM_TIMEFRAMES)_Period : configuredTf;
 }
 
 //+------------------------------------------------------------------+
@@ -132,15 +161,27 @@ string EP_TimeframeToString(ENUM_TIMEFRAMES tf)
    switch(tf)
    {
       case PERIOD_M1:  return "M1";
+      case PERIOD_M2:  return "M2";
+      case PERIOD_M3:  return "M3";
+      case PERIOD_M4:  return "M4";
       case PERIOD_M5:  return "M5";
+      case PERIOD_M6:  return "M6";
+      case PERIOD_M10: return "M10";
+      case PERIOD_M12: return "M12";
       case PERIOD_M15: return "M15";
+      case PERIOD_M20: return "M20";
       case PERIOD_M30: return "M30";
       case PERIOD_H1:  return "H1";
+      case PERIOD_H2:  return "H2";
+      case PERIOD_H3:  return "H3";
       case PERIOD_H4:  return "H4";
+      case PERIOD_H6:  return "H6";
+      case PERIOD_H8:  return "H8";
+      case PERIOD_H12: return "H12";
       case PERIOD_D1:  return "D1";
       case PERIOD_W1:  return "W1";
       case PERIOD_MN1: return "MN1";
-      default:         return "M15";
+      default:         return "M" + IntegerToString(MathMax(1, PeriodSeconds(tf) / 60));
    }
 }
 
@@ -148,6 +189,18 @@ ENUM_TIMEFRAMES EP_StringToTimeframe(string tfStr)
 {
    string upper = tfStr;
    StringToUpper(upper);
+   if(upper == "M2") return PERIOD_M2;
+   if(upper == "M3") return PERIOD_M3;
+   if(upper == "M4") return PERIOD_M4;
+   if(upper == "M6") return PERIOD_M6;
+   if(upper == "M10") return PERIOD_M10;
+   if(upper == "M12") return PERIOD_M12;
+   if(upper == "M20") return PERIOD_M20;
+   if(upper == "H2") return PERIOD_H2;
+   if(upper == "H3") return PERIOD_H3;
+   if(upper == "H6") return PERIOD_H6;
+   if(upper == "H8") return PERIOD_H8;
+   if(upper == "H12") return PERIOD_H12;
    if(upper == "M1")  return PERIOD_M1;
    if(upper == "M5")  return PERIOD_M5;
    if(upper == "M15") return PERIOD_M15;
@@ -399,9 +452,13 @@ void EP_QueueFailedItem(string kind, string endpoint, string meta1, string meta2
 {
    FolderCreate(EP_QUEUE_DIR, FILE_COMMON);
    g_epQueueSeq++;
-   string fname = StringFormat("%s\\q_%I64d_%04d.epq", EP_QUEUE_DIR, (long)TimeGMT(), g_epQueueSeq % 10000);
-   int h = FileOpen(fname, FILE_WRITE|FILE_TXT|FILE_COMMON, '\n', CP_UTF8);
-   if(h == INVALID_HANDLE) return;
+   string fname = StringFormat("%s\\q_%I64d_%I64d_%u_%d.epq", EP_QUEUE_DIR, (long)TimeGMT(), ChartID(), GetTickCount(), g_epQueueSeq);
+   int h = FileOpen(fname, FILE_WRITE|FILE_TXT|FILE_COMMON|FILE_ANSI, '\n', CP_UTF8);
+   if(h == INVALID_HANDLE)
+   {
+      Print("EdgePulse CRITICAL: offline queue write failed, error ", GetLastError(), " endpoint ", endpoint);
+      return;
+   }
    FileWriteString(h, kind + "\n");
    FileWriteString(h, endpoint + "\n");
    FileWriteString(h, meta1 + "\n");
@@ -459,6 +516,12 @@ bool EP_SendJsonRequest(string baseUrl, string endpoint, string token, string js
       return true;
    }
 
+   int requestError = GetLastError();
+   Print("EdgePulse WebRequest failed: endpoint=", endpoint, " HTTP=", code, " terminal_error=", requestError);
+   if(requestError == 4060 || requestError == 4014)
+      Print("EdgePulse: Enable WebRequest for ", baseUrl, " in Tools > Options > Expert Advisors; requests are unavailable in Strategy Tester.");
+   if(requestError == 5203)
+      Print("EdgePulse: Connection failed (5203). Check network, TLS certificate and the server allowlist; payload retained in offline queue.");
    if(allowQueue)
       EP_QueueFailedItem("JSON", endpoint, "", "", "", jsonBody);
    return false;
@@ -542,7 +605,7 @@ void EP_FlushOfflineQueue(string baseUrl, string token, int maxPerTick = 3)
 
    for(int i = 0; i < ArraySize(files); i++)
    {
-      int h = FileOpen(files[i], FILE_READ|FILE_TXT|FILE_COMMON, '\n', CP_UTF8);
+      int h = FileOpen(files[i], FILE_READ|FILE_TXT|FILE_COMMON|FILE_ANSI, '\n', CP_UTF8);
       if(h == INVALID_HANDLE) continue;
       string kind     = FileReadString(h);
       string endpoint = FileReadString(h);
@@ -700,6 +763,46 @@ void EP_NavigateChartToTrade(long chartId, string symbol, ENUM_TIMEFRAMES tf, da
    }
    ChartRedraw(chartId);
    Sleep(120);
+}
+
+// Move the entry toward the right edge to reveal 20% more pre-entry bars.
+void EP_ShiftChartForTradeContext(long chartId, string symbol, ENUM_TIMEFRAMES tf, datetime anchorBrokerTime)
+{
+   bool restoreAutoscroll = (chartId == ChartID());
+   bool originalAutoscroll = (bool)ChartGetInteger(chartId, CHART_AUTOSCROLL);
+   ChartSetInteger(chartId, CHART_AUTOSCROLL, false);
+   ChartSetInteger(chartId, CHART_SHIFT, true);
+   ChartSetDouble(chartId, CHART_SHIFT_SIZE, 15.0);
+   long visibleBars = ChartGetInteger(chartId, CHART_VISIBLE_BARS);
+   if(visibleBars <= 0) visibleBars = 100;
+   int openBarIdx = iBarShift(symbol, tf, anchorBrokerTime, false);
+   if(openBarIdx < 0) openBarIdx = 0;
+   int extraBackBars = (int)MathMax(5, MathRound((double)visibleBars * 0.20));
+   int normalAfter = (int)MathMax(5, MathRound((double)visibleBars * 0.30));
+   int rightEdgeShift = (int)MathMax(0, openBarIdx - normalAfter + extraBackBars);
+   // Keep the anchor within the viewport even on a very narrow chart.
+   rightEdgeShift = (int)MathMin(openBarIdx, rightEdgeShift);
+   ChartNavigate(chartId, CHART_END, -rightEdgeShift);
+   ChartRedraw(chartId);
+   Sleep(150);
+   if(restoreAutoscroll)
+      ChartSetInteger(chartId, CHART_AUTOSCROLL, originalAutoscroll);
+}
+
+bool EP_WaitForScreenshotChart(long chartId, string symbol, ENUM_TIMEFRAMES tf, datetime anchorBrokerTime)
+{
+   SymbolSelect(symbol, true);
+   for(int attempt = 0; attempt < 15; attempt++)
+   {
+      MqlRates warmRates[];
+      CopyRates(symbol, tf, anchorBrokerTime, 150, warmRates);
+      ChartRedraw(chartId);
+      int available = iBars(symbol, tf);
+      if(available > 0 && (anchorBrokerTime <= 0 || iTime(symbol, tf, available - 1) <= anchorBrokerTime)) return true;
+      Sleep(100);
+   }
+   Print("EdgePulse: Screenshot skipped; candles not ready for ", symbol, " ", EP_TimeframeToString(tf));
+   return false;
 }
 
 //+------------------------------------------------------------------+
@@ -920,6 +1023,11 @@ bool EP_CaptureAnnotatedShot(
    FolderCreate(EP_TEMP_SNAP_DIR, 0);
    long bgChart = ChartOpen(symbol, tf);
    if(bgChart <= 0) return false;
+   if(!EP_WaitForScreenshotChart(bgChart, symbol, tf, openBrokerTime))
+   {
+      ChartClose(bgChart);
+      return false;
+   }
 
    if(StringLen(templateName) > 0)
       ChartApplyTemplate(bgChart, templateName);
@@ -938,6 +1046,7 @@ bool EP_CaptureAnnotatedShot(
       entryPrice, exitPrice, sl, tp, volume,
       netPnl, pnlPct, rrRealized, phaseLabel
    );
+   EP_ShiftChartForTradeContext(bgChart, symbol, tf, openBrokerTime);
    ChartRedraw(bgChart);
    Sleep(80);
 
@@ -981,16 +1090,17 @@ void EP_CaptureAndUploadScreenshots(
    string templateName = ""
 )
 {
+   ENUM_TIMEFRAMES resolvedTradeTf = EP_ResolveTradeScreenshotTF(entryTf);
    string entryMediaType = (phasePrefix == "EA_POST_EXIT") ? "EA_POST_EXIT" : (phasePrefix + "_ENTRY_TF");
    string phaseLabel = (phasePrefix == "EA_CLOSE") ? "CLOSE" : ((phasePrefix == "EA_POST_EXIT") ? "POST_EXIT" : "OPEN");
 
    EP_CaptureAnnotatedShot(
-      baseUrl, token, ticket, symbol, entryTf, entryMediaType, phaseLabel,
+      baseUrl, token, ticket, symbol, resolvedTradeTf, entryMediaType, phaseLabel,
       direction, openBrokerTime, closeBrokerTime, entryPrice, exitPrice,
       sl, tp, volume, netPnl, pnlPct, rrRealized, templateName
    );
 
-   if(htfTf != entryTf && phasePrefix == "EA_OPEN")
+   if(phasePrefix == "EA_OPEN")
    {
       EP_CaptureAnnotatedShot(
          baseUrl, token, ticket, symbol, htfTf, "EA_OPEN_HTF", "OPEN HTF",

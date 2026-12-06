@@ -15,6 +15,7 @@ from app.models.trading import Trade, TradingAccount
 from app.models.user import User
 from app.services.quant_engine import compute_effective_trade_weight
 from app.services.trade_ingest import ensure_utc
+from app.services.connection_status import is_ea_connected
 
 router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 
@@ -35,8 +36,7 @@ async def get_dashboard_summary(
     connected_accounts = sum(
         1
         for a in accounts
-        if a.last_heartbeat_at is not None
-        and (now - ensure_utc(a.last_heartbeat_at)) <= timedelta(seconds=90)
+        if is_ea_connected(a.last_heartbeat_at, now)
     )
     any_hard_locked = any(a.is_hard_locked for a in accounts)
     hard_lock_until = max(
@@ -123,6 +123,8 @@ async def get_dashboard_summary(
             "avg_discipline_score": avg_discipline_score,
             "accounts_count": len(accounts),
             "connected_accounts_count": connected_accounts,
+            "is_ea_connected": connected_accounts > 0,
+            "last_heartbeat_at": max((ensure_utc(a.last_heartbeat_at) for a in accounts if a.last_heartbeat_at), default=None),
             "total_balance": round(total_balance, 2),
             "total_equity": round(total_equity, 2),
             "hud": {

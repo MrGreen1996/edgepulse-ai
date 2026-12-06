@@ -5,7 +5,13 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+ExitReason = Literal[
+    "TAKE_PROFIT", "STOP_LOSS", "MANUAL_EXIT", "BREAK_EVEN", "TRAILING_STOP",
+    "SIGNAL_EXIT", "SL", "TP", "MANUAL", "OTHER", "NOT_FOLLOWING_PLAN", "CUSTOM",
+]
 
 
 class TradeJournalPatchRequest(BaseModel):
@@ -14,6 +20,8 @@ class TradeJournalPatchRequest(BaseModel):
     htf_bias: Literal["BULLISH", "BEARISH", "NEUTRAL"] | None = None
     sl_reason: str | None = Field(default=None, max_length=1000)
     tp_reason: str | None = Field(default=None, max_length=1000)
+    exit_reason: ExitReason | None = None
+    exit_reason_custom: str | None = Field(default=None, max_length=280)
     confidence_pct: int | None = Field(default=None, ge=0, le=100)
     emotion_before: list[str] | None = None
     emotion_during: list[str] | None = None
@@ -23,6 +31,24 @@ class TradeJournalPatchRequest(BaseModel):
     notes_text: str | None = Field(default=None, max_length=4000)
     checklist_snapshot: dict[str, Any] | None = None
     completed_via: Literal["WEB", "TELEGRAM", "MT_PANEL", "ANDROID"] = "WEB"
+
+    @model_validator(mode="before")
+    @classmethod
+    def clear_non_custom_reason(cls, values: Any) -> Any:
+        if isinstance(values, dict) and "exit_reason" in values and values["exit_reason"] != "CUSTOM":
+            return {**values, "exit_reason_custom": None}
+        return values
+
+    @field_validator("exit_reason_custom", mode="before")
+    @classmethod
+    def trim_custom_reason(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def validate_exit_reason(self) -> TradeJournalPatchRequest:
+        if self.exit_reason == "CUSTOM" and not self.exit_reason_custom:
+            raise ValueError("A non-empty custom exit reason is required")
+        return self
 
 
 class TradeJournalOut(BaseModel):
@@ -34,6 +60,8 @@ class TradeJournalOut(BaseModel):
     htf_aligned: bool | None
     sl_reason: str | None
     tp_reason: str | None
+    exit_reason: str | None = None
+    exit_reason_custom: str | None = None
     confidence_pct: int | None
     emotion_before: list[str] | None
     emotion_during: list[str] | None

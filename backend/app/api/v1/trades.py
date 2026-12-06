@@ -335,6 +335,8 @@ async def get_trade_detail(
             htf_aligned=je.htf_aligned,
             sl_reason=je.sl_reason,
             tp_reason=je.tp_reason,
+            exit_reason=je.exit_reason,
+            exit_reason_custom=je.exit_reason_custom,
             confidence_pct=je.confidence_pct,
             emotion_before=je.emotion_before,
             emotion_during=je.emotion_during,
@@ -462,12 +464,18 @@ async def patch_trade_journal(
         await db.flush()
 
     fields_set = body.model_fields_set
+    effective_reason = body.exit_reason if "exit_reason" in fields_set else journal.exit_reason
+    effective_custom = body.exit_reason_custom if "exit_reason_custom" in fields_set else journal.exit_reason_custom
+    if effective_reason == "CUSTOM" and not effective_custom:
+        raise AppError(code="CUSTOM_EXIT_REASON_REQUIRED", message="A non-empty custom exit reason is required", status_code=422)
     for field in (
         "setup_id",
         "setup_grade",
         "htf_bias",
         "sl_reason",
         "tp_reason",
+        "exit_reason",
+        "exit_reason_custom",
         "confidence_pct",
         "emotion_before",
         "emotion_during",
@@ -479,6 +487,11 @@ async def patch_trade_journal(
     ):
         if field in fields_set:
             setattr(journal, field, getattr(body, field))
+
+    if "exit_reason" in fields_set and body.exit_reason != "CUSTOM":
+        journal.exit_reason_custom = None
+    elif journal.exit_reason != "CUSTOM":
+        journal.exit_reason_custom = None
 
     if "checklist_snapshot" in fields_set and body.checklist_snapshot is not None:
         pb: Playbook | None = None
@@ -511,6 +524,7 @@ async def patch_trade_journal(
             bool(journal.notes_text),
             bool(journal.sl_reason),
             bool(journal.tp_reason),
+            bool(journal.exit_reason),
             bool(journal.checklist_snapshot),
         ]
     )
@@ -539,6 +553,8 @@ async def patch_trade_journal(
         "emotion_during": journal.emotion_during,
         "emotion_after": journal.emotion_after,
         "notes_text": journal.notes_text,
+        "exit_reason": journal.exit_reason,
+        "exit_reason_custom": journal.exit_reason_custom,
         "is_completed": journal.is_completed,
         "completed_via": journal.completed_via,
     }
@@ -555,6 +571,8 @@ async def patch_trade_journal(
             htf_aligned=journal.htf_aligned,
             sl_reason=journal.sl_reason,
             tp_reason=journal.tp_reason,
+            exit_reason=journal.exit_reason,
+            exit_reason_custom=journal.exit_reason_custom,
             confidence_pct=journal.confidence_pct,
             emotion_before=journal.emotion_before,
             emotion_during=journal.emotion_during,

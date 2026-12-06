@@ -1,10 +1,36 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import httpx
 
 from bot.config import BotSettings, get_bot_settings
+
+
+class BackendRetryTransport(httpx.AsyncHTTPTransport):
+    """Bounded retries; never replay a non-idempotent request after uncertain delivery."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        safe_replay = request.method in {"GET", "HEAD", "PUT", "PATCH"}
+        for attempt in range(3):
+            try:
+                response = await super().handle_async_request(request)
+                if response.status_code not in {502, 503, 504} or not safe_replay or attempt == 2:
+                    return response
+                await response.aclose()
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if attempt == 2:
+                    raise
+            except (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout, httpx.RemoteProtocolError, httpx.PoolTimeout):
+                if not safe_replay or attempt == 2:
+                    raise
+            await asyncio.sleep(0.2 * (2 ** attempt))
+        raise RuntimeError("Backend retry budget exhausted")
+
+
+def backend_http_client(timeout: float) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=3.0, pool=3.0), transport=BackendRetryTransport(), trust_env=False)
 
 
 class BackendApiClient:
@@ -40,7 +66,7 @@ class BackendApiClient:
             "telegram_username": telegram_username,
             "locale": "fa",
         }
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+        async with backend_http_client(15.0) as client:
             resp = await client.post(url, json=payload, headers=self._headers())
             data = resp.json()
             if resp.status_code >= 400 or not data.get("success"):
@@ -50,7 +76,7 @@ class BackendApiClient:
 
     async def get_user_status(self, telegram_id: int) -> dict[str, Any]:
         url = f"{self.settings.internal_api_base_url}/internal/telegram/user/{telegram_id}/status"
-        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+        async with backend_http_client(10.0) as client:
             resp = await client.get(url, headers=self._headers())
             data = resp.json()
             if resp.status_code >= 400 or not data.get("success"):
@@ -65,7 +91,7 @@ class BackendApiClient:
     ) -> dict[str, Any]:
         url = f"{self.settings.internal_api_base_url}/trades/{trade_id}/journal"
         body = {**patch_payload, "completed_via": "TELEGRAM"}
-        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+        async with backend_http_client(10.0) as client:
             resp = await client.patch(
                 url,
                 json=body,
@@ -84,7 +110,7 @@ class BackendApiClient:
     ) -> dict[str, Any]:
         url = f"{self.settings.internal_api_base_url}/internal/telegram/ghost-trades"
         body = {"telegram_id": telegram_id, **payload}
-        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+        async with backend_http_client(10.0) as client:
             resp = await client.post(url, json=body, headers=self._headers())
             data = resp.json()
             if resp.status_code >= 400 or not data.get("success"):
@@ -103,7 +129,7 @@ class BackendApiClient:
         form_data = {"telegram_id": str(telegram_id)}
         if trade_id:
             form_data["trade_id"] = trade_id
-        async with httpx.AsyncClient(timeout=25.0, trust_env=False) as client:
+        async with backend_http_client(25.0) as client:
             resp = await client.post(
                 url,
                 data=form_data,
@@ -133,7 +159,7 @@ class BackendApiClient:
         if idea_text:
             form_data["idea_text"] = idea_text
         files = {"file": ("chart.png", image_bytes, "image/png")} if image_bytes else None
-        async with httpx.AsyncClient(timeout=25.0, trust_env=False) as client:
+        async with backend_http_client(25.0) as client:
             resp = await client.post(
                 url,
                 data=form_data,
@@ -148,7 +174,7 @@ class BackendApiClient:
 
     async def edge_chat(self, telegram_id: int, question: str) -> dict[str, Any]:
         url = f"{self.settings.internal_api_base_url}/internal/telegram/edge-chat"
-        async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+        async with backend_http_client(30.0) as client:
             resp = await client.post(
                 url,
                 json={"telegram_id": telegram_id, "question": question},
@@ -169,7 +195,7 @@ class BackendApiClient:
         notes: str | None = None,
     ) -> dict[str, Any]:
         url = f"{self.settings.internal_api_base_url}/internal/telegram/checkin"
-        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+        async with backend_http_client(10.0) as client:
             resp = await client.post(
                 url,
                 json={
@@ -189,7 +215,7 @@ class BackendApiClient:
 
     async def get_hud(self, telegram_id: int) -> dict[str, Any]:
         url = f"{self.settings.internal_api_base_url}/internal/telegram/hud/{telegram_id}"
-        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+        async with backend_http_client(10.0) as client:
             resp = await client.get(url, headers=self._headers())
             data = resp.json()
             if resp.status_code >= 400 or not data.get("success"):
@@ -205,7 +231,7 @@ class BackendApiClient:
         reason: str = "TELEGRAM_COMMAND",
     ) -> dict[str, Any]:
         url = f"{self.settings.internal_api_base_url}/internal/telegram/lock"
-        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+        async with backend_http_client(10.0) as client:
             resp = await client.post(
                 url,
                 json={
@@ -224,7 +250,7 @@ class BackendApiClient:
 
     async def get_verified_card_png(self, telegram_id: int) -> bytes:
         url = f"{self.settings.internal_api_base_url}/internal/telegram/verified-card/{telegram_id}?format=png"
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+        async with backend_http_client(15.0) as client:
             resp = await client.get(url, headers=self._headers(json_content=False))
             if resp.status_code >= 400:
                 try:

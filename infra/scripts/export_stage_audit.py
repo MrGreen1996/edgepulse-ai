@@ -1,12 +1,11 @@
-#!/usr/bin/env python3
+from __future__ import annotations
+
 """Deterministic Max-8 Stage Audit Bundler for EdgePulse AI.
 
 Packages source files and verification reports into at most 8 UTF-8 files
 under audit_exports/stage_<N>/ (or a custom --out-subdir like stage_1_hotfix)
 per MASTER_PDR Chapter 14.
 """
-
-from __future__ import annotations
 
 import argparse
 import json
@@ -40,6 +39,7 @@ ALLOWED_EXTENSIONS = {
     ".ts",
     ".tsx",
     ".js",
+    ".cjs",
     ".mjs",
     ".css",
     ".json",
@@ -169,12 +169,35 @@ def run_cmd(cmd: list[str], cwd: Path | None = None) -> str:
     return f"$ {' '.join(cmd)} (exit={proc.returncode})\n{out.strip()}"
 
 
+def build_stage_3_1_report(logs: dict[str, str], commit_sha: str) -> str:
+    sections = [
+        "# EdgePulse AI — Stage 3.1 Recovery and Verification Audit",
+        f"Generated at (UTC): {datetime.now(timezone.utc).isoformat()}\n\nVerified source commit (pushed to origin/main): `{commit_sha}`",
+        "## Forensic recovery\n" + logs.get("recovery", "Recovery context was not supplied."),
+        "## Real-time findings\n" + logs.get("realtime", "Real-time findings were not supplied."),
+    ]
+    for key, title in (
+        ("alembic", "Live Alembic and public-table RLS"),
+        ("pytest", "All backend and Telegram regression tests"),
+        ("npm_ci", "Clean frontend dependency installation"),
+        ("tsc", "TypeScript"),
+        ("frontend_tests", "Frontend behavior and responsive browser checks"),
+        ("next_build", "Production build with 1024 MB heap and two libuv threads"),
+        ("static_audit", "Python 3.12 AST, MQL, source integrity and credential audit"),
+        ("git_status", "Final source status"),
+    ):
+        sections.append(f"## {title}\n```text\n{logs.get(key, 'Not supplied')}\n```")
+    return "\n\n".join(sections) + "\n"
+
+
 def build_stage_report(
     stage: int,
     subdir_name: str,
     logs: dict[str, str],
     commit_sha: str,
 ) -> str:
+    if subdir_name == "stage_3_1":
+        return build_stage_3_1_report(logs, commit_sha)
     git_status = logs.get("git_status") or run_cmd(["git", "status", "--short"])
     git_diff = logs.get("git_diff") or run_cmd(["git", "diff", "--stat"])
     pytest_log = logs.get("pytest", "Not supplied")

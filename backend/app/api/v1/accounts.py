@@ -8,9 +8,11 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_db
+from app.api.deps import get_current_user, get_db, get_redis
 from app.core.config import Settings, get_settings
 from app.core.responses import AppError, api_success
+from app.core.redis import RedisManager
+from app.services.connection_status import is_ea_connected
 from app.core.security import generate_ea_token, hash_ea_token
 from app.models.ai_gamification import RiskAndPropProfile
 from app.models.ea import EaCommandQueue
@@ -40,6 +42,7 @@ def _serialize_account(acct: TradingAccount) -> dict:
         current_balance=acct.current_balance,
         current_equity=acct.current_equity,
         last_heartbeat_at=acct.last_heartbeat_at,
+        is_ea_connected=is_ea_connected(acct.last_heartbeat_at),
         is_hard_locked=acct.is_hard_locked,
         hard_lock_until=acct.hard_lock_until,
         hard_lock_reason=acct.hard_lock_reason,
@@ -108,6 +111,7 @@ async def rotate_account_token(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     account = await db.get(TradingAccount, account_id)
     if account is None or account.user_id != current_user.id:
@@ -121,6 +125,7 @@ async def rotate_account_token(
     account.ea_api_token_hash = hash_ea_token(raw_token, settings.EA_TOKEN_PEPPER)
     account.ea_api_token_prefix = prefix
     await db.commit()
+    await redis_mgr.publish_user_event(str(current_user.id), "ea.token_rotated", {"account_id": str(account.id)})
 
     resp = RotateTokenResponse(
         account_id=account.id,
@@ -135,6 +140,7 @@ async def trigger_enriched_history_sync(
     account_id: UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    redis_mgr: RedisManager = Depends(get_redis),
 ):
     account = await db.get(TradingAccount, account_id)
     if account is None or account.user_id != current_user.id:
@@ -181,6 +187,8 @@ async def trigger_enriched_history_sync(
     current_user.last_active_at = now
     await db.commit()
     await db.refresh(cmd)
+
+    await redis_mgr.publish_user_event(str(current_user.id), "ea.history_sync_queued", {"account_id": str(account.id), "command_id": str(cmd.id), "already_queued": already_queued})
 
     return api_success(
         data={

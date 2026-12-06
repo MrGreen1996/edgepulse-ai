@@ -9,6 +9,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import type { DashboardSummary } from "@/lib/api";
 import { dictionary, formatEnumLabel } from "@/lib/i18n";
 import { useAppStore } from "@/stores/appStore";
+import { ConnectionStatus } from "@/components/layout/ConnectionStatus";
 
 export function TraderHud({
   summary,
@@ -43,6 +44,7 @@ export function TraderHud({
 
   return (
     <Card className="relative overflow-hidden">
+      <div className="mb-3"><ConnectionStatus /></div>
       <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div className="flex items-center gap-2.5">
           <h2 className="text-sm font-semibold text-slate-100">{t.hud.title}</h2>

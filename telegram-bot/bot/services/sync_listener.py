@@ -67,6 +67,8 @@ async def handle_outbound_event(
 ) -> None:
     event_type = envelope.get("type", "")
     payload = envelope.get("payload") or {}
+    if not isinstance(payload, dict):
+        return
     trade_id = payload.get("trade_id")
     telegram_id = payload.get("telegram_id")
 
@@ -216,9 +218,6 @@ async def handle_outbound_event(
         return
 
     if event_type == "journal.updated" and trade_id:
-        completed_via = payload.get("completed_via")
-        if completed_via == "TELEGRAM":
-            return
         keys_set = f"tg_msg_keys:{trade_id}"
         msg_keys = await redis_client.smembers(keys_set)
         for msg_key in msg_keys:
@@ -227,14 +226,18 @@ async def handle_outbound_event(
                 continue
             info = json.loads(raw)
             base_text = info.get("base_text", "")
-            updated_text = f"{base_text}\n\n✅ ثبت شد از طریق پنل وب"
+            reason = payload.get("exit_reason_custom") or ("عدم پایبندی به برنامه" if payload.get("exit_reason") == "NOT_FOLLOWING_PLAN" else payload.get("exit_reason"))
+            if reason:
+                base_text += f"\n✍️ {html.escape(str(reason))}"
+            source = "تلگرام" if payload.get("completed_via") == "TELEGRAM" else "پنل وب"
+            updated_text = f"{base_text}\n\n✅ ثبت شد از طریق {source}"
             try:
                 await bot.edit_message_text(
                     chat_id=int(info["chat_id"]),
                     message_id=int(info["message_id"]),
                     text=updated_text,
                     parse_mode=ParseMode.HTML,
-                    reply_markup=None,
+                    reply_markup=quick_journal_keyboard(trade_id),
                 )
             except TelegramBadRequest:
                 pass
@@ -254,7 +257,10 @@ async def run_outbound_sync_listener(
         redis_client = None
         pubsub = None
         try:
-            redis_client = redis_factory(redis_url, decode_responses=True)
+            connection_options = {"decode_responses": True}
+            if redis_factory is aioredis.from_url:
+                connection_options.update(socket_connect_timeout=5, socket_timeout=5, socket_keepalive=True, health_check_interval=30)
+            redis_client = redis_factory(redis_url, **connection_options)
             pubsub = redis_client.pubsub()
             await pubsub.subscribe("telegram:outbound")
             logger.info("Telegram outbound Redis sync listener subscribed")
@@ -268,6 +274,8 @@ async def run_outbound_sync_listener(
                         if isinstance(raw_data, bytes):
                             raw_data = raw_data.decode("utf-8")
                         envelope = json.loads(raw_data)
+                        if not isinstance(envelope, dict):
+                            continue
                         await handle_outbound_event(bot, redis_client, envelope)
                     else:
                         await asyncio.sleep(0.05)

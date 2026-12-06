@@ -122,6 +122,8 @@ def compute_trade_discipline_score(
         c2_plan -= 20
     if early_emotional_exit:
         c2_plan -= 10
+    if journal and journal.exit_reason == "NOT_FOLLOWING_PLAN":
+        c2_plan = 0
     c2_plan = max(0, c2_plan)
 
     open_dt = ensure_utc(trade.open_time)

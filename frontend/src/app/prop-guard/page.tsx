@@ -17,6 +17,8 @@ import { useCallback, useEffect, useState } from "react";
 import { AppShell } from "@/components/layout/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ActionForm } from "@/components/ui/ActionForm";
+import { cancelledFeedback } from "@/stores/toastStore";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
@@ -264,8 +266,8 @@ export default function PropGuardPage() {
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={locking}
-                    onClick={() => void handleCooldown(30)}
+                    isLoading={locking}
+                    onClick={() => handleCooldown(30)}
                   >
                     <Lock className="w-3.5 h-3.5 text-amber-400" />
                     <span>{t.propGuard.cooldown30}</span>
@@ -274,8 +276,8 @@ export default function PropGuardPage() {
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={locking}
-                    onClick={() => void handleCooldown(60)}
+                    isLoading={locking}
+                    onClick={() => handleCooldown(60)}
                   >
                     <ShieldAlert className="w-3.5 h-3.5 text-red-400" />
                     <span>{t.propGuard.cooldown60}</span>
@@ -285,8 +287,8 @@ export default function PropGuardPage() {
                       type="button"
                       size="sm"
                       variant="secondary"
-                      disabled={locking}
-                      onClick={() => void handleUnlock()}
+                      isLoading={locking}
+                      onClick={() => handleUnlock()}
                     >
                       <Unlock className="w-3.5 h-3.5 text-emerald-400" />
                       <span>{t.propGuard.unlockBtn}</span>
@@ -435,7 +437,7 @@ export default function PropGuardPage() {
 
           {/* Prop Guard Rule Editor */}
           <Card title={t.propGuard.profileTitle} className="overflow-visible">
-            <form onSubmit={handleSaveProfile} className="space-y-4">
+            <ActionForm onSubmit={handleSaveProfile} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
                   <label className="block text-xs text-slate-400 mb-1.5">
@@ -618,10 +620,11 @@ export default function PropGuardPage() {
                 </div>
               )}
 
-              <Button type="submit" disabled={saving} className="w-full sm:w-auto">
+              <Button type="button" variant="outline" onClick={async () => { await loadRisk(); cancelledFeedback(); }}>{locale === "fa" ? "لغو تغییرات" : "Cancel changes"}</Button>
+              <Button type="submit" isLoading={saving} className="w-full sm:w-auto">
                 {saving ? (locale === "fa" ? "در حال ذخیره..." : "Saving...") : t.propGuard.saveProfile}
               </Button>
-            </form>
+            </ActionForm>
           </Card>
 
           {/* News Blackout Timer & Economic Calendar */}

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import logging
+import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
 import redis.asyncio as aioredis
 from arq import create_pool
 from arq.connections import ArqRedis, RedisSettings
+from fastapi.encoders import jsonable_encoder
 
 from app.core.config import Settings, get_settings, normalize_redis_url
 
@@ -37,6 +39,7 @@ class RedisManager:
                 socket_connect_timeout=5,
                 socket_timeout=5,
                 health_check_interval=30,
+                socket_keepalive=True,
             )
         return self._client
 
@@ -77,16 +80,23 @@ class RedisManager:
         event_type: str,
         payload: dict[str, Any],
     ) -> int:
+        timestamp = datetime.now(timezone.utc).isoformat()
         envelope = {
             "type": event_type,
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "timestamp": timestamp,
+            "ts": timestamp,
             "payload": payload,
         }
-        try:
-            return int(await self.client.publish(channel, json.dumps(envelope, default=str)))
-        except Exception as exc:
-            logger.error("Failed publishing event %s to %s: %s", event_type, channel, exc)
-            return 0
+        encoded = json.dumps(jsonable_encoder(envelope), ensure_ascii=False, allow_nan=False)
+        for attempt in range(3):
+            try:
+                return int(await self.client.publish(channel, encoded))
+            except (aioredis.ConnectionError, aioredis.TimeoutError, OSError) as exc:
+                if attempt == 2:
+                    logger.error("Failed publishing event %s to %s after retries: %s", event_type, channel, exc)
+                    return 0
+                await asyncio.sleep(0.1 * (2 ** attempt))
+        return 0
 
     async def publish_user_event(
         self,

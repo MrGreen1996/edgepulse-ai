@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 from typing import Any
 
 from fastapi import HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
 
@@ -29,12 +32,12 @@ def api_success(
 ) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
-        content={
+        content=jsonable_encoder({
             "success": True,
             "data": data,
             "meta": meta or {},
             "error": None,
-        },
+        }, custom_encoder={Exception: str}),
     )
 
 
@@ -46,12 +49,12 @@ def api_error(
 ) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
-        content={
+        content=jsonable_encoder({
             "success": False,
             "data": None,
             "meta": meta or {},
             "error": {"code": code, "message": message},
-        },
+        }, custom_encoder={Exception: str}),
     )
 
 

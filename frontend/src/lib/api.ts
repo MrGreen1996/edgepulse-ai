@@ -1,3 +1,5 @@
+import { toast } from "@/stores/toastStore";
+
 export interface ApiEnvelope<T> {
   success: boolean;
   data: T;
@@ -43,6 +45,7 @@ export interface TradingAccount {
   current_balance: string;
   current_equity: string;
   last_heartbeat_at: string | null;
+  is_ea_connected: boolean;
   is_hard_locked: boolean;
   hard_lock_until: string | null;
   hard_lock_reason: string | null;
@@ -69,6 +72,8 @@ export interface DashboardSummary {
   avg_discipline_score: number | null;
   accounts_count: number;
   connected_accounts_count: number;
+  is_ea_connected: boolean;
+  last_heartbeat_at: string | null;
   total_balance: number;
   total_equity: number;
   hud: {
@@ -171,6 +176,8 @@ export interface TradeJournalEntry {
   htf_aligned: boolean | null;
   sl_reason: string | null;
   tp_reason: string | null;
+  exit_reason: string | null;
+  exit_reason_custom: string | null;
   confidence_pct: number | null;
   emotion_before: string[] | null;
   emotion_during: string[] | null;
@@ -1079,6 +1086,10 @@ export async function apiRequest<T>(
   options: RequestInit = {},
   auth = true,
 ): Promise<ApiEnvelope<T>> {
+  const mutates = Boolean(options.method && !["GET", "HEAD"].includes(options.method.toUpperCase()));
+  const feedback = mutates && !/\/auth\/(refresh|telegram-miniapp|tour-completed)/.test(path);
+  const isFa = typeof document !== "undefined" && document.documentElement.lang === "fa";
+  try {
   const headers = new Headers(options.headers || {});
   if (!headers.has("Content-Type") && options.body && !(options.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
@@ -1103,7 +1114,20 @@ export async function apiRequest<T>(
   if (!resp.ok || !parsed.success) {
     throw new Error(parsed.error?.message || `HTTP ${resp.status}`);
   }
+  if (feedback) {
+    const message = options.method === "DELETE" ? (isFa ? "حذف شد" : "Deleted successfully")
+      : /journal/.test(path) ? (isFa ? "ژورنال ذخیره شد" : "Journal saved")
+      : /unlock/.test(path) ? (isFa ? "قفل غیرفعال شد" : "Account unlocked")
+      : /cooldown/.test(path) ? (isFa ? "قفل محافظ فعال شد" : "Guard lock activated")
+      : /history-sync|calendar\/sync|request-screenshot/.test(path) ? (isFa ? "درخواست همگام‌سازی ثبت شد" : "Sync request queued")
+      : (isFa ? "عملیات با موفقیت انجام شد" : "Action completed successfully");
+    toast.success(message);
+  }
   return parsed;
+  } catch (error) {
+    if (feedback) toast.error(error instanceof Error ? error.message : (isFa ? "خطای ارتباط با سرور" : "Unable to reach the server"));
+    throw error;
+  }
 }
 
 export async function apiBlobRequest(path: string, auth = true): Promise<Blob> {
@@ -1246,6 +1270,8 @@ export const apiClient = {
       error_tags?: string[] | null;
       sl_reason?: string | null;
       tp_reason?: string | null;
+      exit_reason?: string | null;
+      exit_reason_custom?: string | null;
       notes_text?: string | null;
       checklist_snapshot?: Record<string, unknown> | null;
       completed_via?: "WEB" | "TELEGRAM" | "MT_PANEL" | "ANDROID";
